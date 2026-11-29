@@ -49,7 +49,7 @@ fn enforce_max_players_per_request(players: &[Uuid]) -> Result<(), WebsocketErro
 }
 
 fn is_fake_player(player: &Uuid) -> bool {
-	player.get_version_num() != REAL_PLAYER_UUID_VERSION
+	!matches!(player.get_version_num(), 3 | REAL_PLAYER_UUID_VERSION)
 }
 
 /// Reclaims capacity once a map is mostly holes.
