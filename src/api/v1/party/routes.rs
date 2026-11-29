@@ -388,6 +388,7 @@ async fn soundboard_mute(
 #[cfg(test)]
 mod tests {
 	use chrono::Utc;
+	use entities::sea_orm_active_enums::SharedEmotePrivacy;
 	use sea_orm::{ActiveValue::Unchanged, TryIntoModel};
 
 	use super::*;
@@ -409,6 +410,7 @@ mod tests {
 			outfits_seeded: false,
 			status_override: None,
 			eos_product_user_id_verified_at: None,
+			shared_emote_privacy: SharedEmotePrivacy::Everyone,
 		}
 	}
 

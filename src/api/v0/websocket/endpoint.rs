@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+	collections::{HashMap, HashSet, hash_map::Entry},
+	mem,
+};
 
 use aide::{
 	axum::{ApiRouter, routing::ApiMethodDocs},
@@ -17,8 +20,10 @@ use axum::{
 use chrono::{DateTime, Utc};
 use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
 use http::{Response, StatusCode};
-use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter};
-use tokio::sync::mpsc;
+use sea_orm::{
+	ColumnTrait as _, DatabaseTransaction, EntityTrait as _, Iterable as _, QueryFilter,
+};
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -27,11 +32,25 @@ use crate::api::{
 	state::{
 		ActiveEmote, ConnectionId, EquipmentPersistence, ParticleColorPersistence,
 		PlayerRuntimeState, PlaytimeSession, RealtimeConnection, RealtimeState,
-		effective_status, holds_game_connection, shows_badge,
+		Supersession, effective_status, holds_game_connection, shows_badge,
 	},
 	v0::{
 		account::{AuthenticatedPlayer, ClientKind, TokenAccess},
-		websocket::structs::{ClientBoundPacket, ServerBoundPacket, WebsocketError},
+		bonuses::{self, Discovery, refresh_bonuses, rescan_bonuses},
+		cosmetics::EmoteInfo,
+		outfits::mirror_active_outfit_particle_color,
+		social,
+		websocket::{
+			colors::{self, ColorChange, ParticleChange, SlotColors, StoredColors},
+			pet_preferences::{self, Friendships},
+			shared_emote::{
+				self, DatabaseGate, announce_stop, cancel_requests_of, release,
+			},
+			structs::{
+				ClientBoundPacket, EmoteAnchor, PetPlay, ServerBoundPacket, SharedEmote,
+				WebsocketError,
+			},
+		},
 	},
 };
 
@@ -49,7 +68,7 @@ fn enforce_max_players_per_request(players: &[Uuid]) -> Result<(), WebsocketErro
 	Ok(())
 }
 
-fn is_fake_player(player: &Uuid) -> bool {
+pub(super) fn is_fake_player(player: &Uuid) -> bool {
 	player.get_version_num() != REAL_PLAYER_UUID_VERSION
 }
 
@@ -97,58 +116,69 @@ fn drop_watchers(
 
 /// Drops cached runtime state for players that nobody watches any more and who
 /// hold no connection of their own.
-async fn prune_player_runtime(state: &ApiState, candidates: Vec<Uuid>) {
+async fn prune_player_runtime(realtime: &RealtimeState, candidates: Vec<Uuid>) {
 	if candidates.is_empty() {
 		return;
 	}
 
-	let orphaned = {
-		let watchers = state.realtime.watchers.read().await;
-		let connections_by_owner = state.realtime.connections_by_owner.read().await;
-
-		candidates
-			.into_iter()
-			.filter(|player| {
-				!watchers.contains_key(player)
-					&& !connections_by_owner.contains_key(player)
-			})
-			.collect::<Vec<_>>()
-	};
-
-	if orphaned.is_empty() {
-		return;
+	let watchers = realtime.watchers.read().await;
+	let connections_by_owner = realtime.connections_by_owner.read().await;
+	let mut player_runtime = realtime.player_runtime.write().await;
+	let mut pruned = false;
+	for player in candidates {
+		if !watchers.contains_key(&player) && !connections_by_owner.contains_key(&player) {
+			pruned |= player_runtime.remove(&player).is_some();
+		}
 	}
-
-	let mut player_runtime = state.realtime.player_runtime.write().await;
-	for player in orphaned {
-		player_runtime.remove(&player);
+	if pruned {
+		shrink_map_if_sparse(&mut player_runtime);
 	}
-	shrink_map_if_sparse(&mut player_runtime);
 }
 
-fn empty_snapshot(rejected: Vec<Uuid>, request_id: Option<u64>) -> ClientBoundPacket {
+fn empty_snapshot(
+	rejected: Vec<Uuid>,
+	request_id: Option<u64>,
+	received_at: i64,
+) -> ClientBoundPacket {
 	ClientBoundPacket::SubscriptionSnapshot {
 		equipped: HashMap::new(),
 		active_emotes: HashMap::new(),
 		active_emote_starts: HashMap::new(),
+		active_emote_anchors: HashMap::new(),
+		shared_emotes: HashMap::new(),
+		emote_definitions: HashMap::new(),
+		active_emote_definitions: HashMap::new(),
 		particle_colors: HashMap::new(),
+		colors: HashMap::new(),
+		saved_colors: None,
+		saved_colors_active: None,
+		bonuses: HashMap::new(),
+		pet_interactions_off: Vec::new(),
+		pet_interactions_friends: HashMap::new(),
 		users: Vec::new(),
 		badges: Vec::new(),
 		rejected,
 		request_id,
+		server_received_time: received_at,
+		server_time: Utc::now().timestamp_millis(),
 	}
 }
 
 #[derive(Debug, Default)]
-struct RuntimeSnapshot {
+pub(super) struct RuntimeSnapshot {
 	equipped: HashMap<Uuid, HashMap<BodySlot, i32>>,
-	active_emotes: HashMap<Uuid, i32>,
-	active_emote_starts: HashMap<Uuid, i64>,
+	pub(super) active_emotes: HashMap<Uuid, i32>,
+	pub(super) active_emote_revisions: HashMap<Uuid, (u64, EmoteInfo)>,
+	pub(super) active_emote_starts: HashMap<Uuid, i64>,
+	pub(super) active_emote_anchors: HashMap<Uuid, EmoteAnchor>,
+	pub(super) shared_emotes: HashMap<Uuid, SharedEmote>,
 	particle_colors: HashMap<Uuid, i32>,
+	colors: HashMap<Uuid, HashMap<i32, SlotColors>>,
+	pet_interactions_off: Vec<Uuid>,
 	missing: Vec<Uuid>,
 }
 
-fn read_runtime(
+pub(super) fn read_runtime(
 	player_runtime: &HashMap<Uuid, PlayerRuntimeState>,
 	players: &[Uuid],
 ) -> RuntimeSnapshot {
@@ -161,12 +191,36 @@ fn read_runtime(
 		snapshot.equipped.insert(*player, runtime.equipped.clone());
 		if let Some(emote) = runtime.active_emote {
 			snapshot.active_emotes.insert(*player, emote.emote_id);
+			if let Some(definition) = &runtime.active_emote_definition
+				&& definition.id == emote.emote_id
+			{
+				snapshot
+					.active_emote_revisions
+					.insert(*player, (emote.generation, definition.clone()));
+			}
 			snapshot
 				.active_emote_starts
 				.insert(*player, emote.started_at);
+			if let Some(anchor) = emote.anchor {
+				snapshot.active_emote_anchors.insert(*player, anchor);
+			}
+			if let Some(shared) = emote.shared {
+				snapshot.shared_emotes.insert(*player, shared);
+			}
 		}
 		if let Some(color) = runtime.particle_color {
 			snapshot.particle_colors.insert(*player, color);
+		}
+		let worn = colors::snapshot_colors(
+			&runtime.equipped,
+			&runtime.colors,
+			runtime.particle_color,
+		);
+		if !worn.is_empty() {
+			snapshot.colors.insert(*player, worn);
+		}
+		if runtime.pet_play == PetPlay::Off {
+			snapshot.pet_interactions_off.push(*player);
 		}
 	}
 	snapshot
@@ -206,12 +260,32 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		)
 }
 
+fn stamp_send_time(packet: &mut ClientBoundPacket) {
+	if let ClientBoundPacket::SubscriptionSnapshot { server_time, .. } = packet {
+		*server_time = Utc::now().timestamp_millis();
+	}
+}
+
 async fn send_packet(
 	socket: &mut WebSocket,
-	packet: ClientBoundPacket,
+	mut packet: ClientBoundPacket,
 ) -> Result<(), WebsocketError> {
+	stamp_send_time(&mut packet);
 	let serialized = serde_json::to_string(&packet)?;
 	socket.send(Message::Text(serialized.into())).await?;
+	Ok(())
+}
+
+pub(super) async fn write_confirmed<F, E>(
+	mut packet: ClientBoundPacket,
+	write: impl FnOnce(ClientBoundPacket) -> F,
+) -> Result<(), E>
+where
+	F: Future<Output = Result<(), E>>,
+{
+	let written = packet.take_write_receipt();
+	write(packet).await?;
+	written.confirm();
 	Ok(())
 }
 
@@ -338,63 +412,215 @@ async fn validate_cosmetic(
 	Ok(())
 }
 
-async fn validate_emote(
+pub(super) async fn validate_emote(
 	state: &ApiState,
 	player_id: i32,
 	emote_id: i32,
-) -> Result<(), WebsocketError> {
+) -> Result<Option<EmoteInfo>, WebsocketError> {
 	use entities::{
 		cosmetic, player_owned_cosmetic, prelude::*, sea_orm_active_enums::CosmeticType,
 	};
 
-	let owned = PlayerOwnedCosmetic::find()
+	let Some((_, Some(emote))) = PlayerOwnedCosmetic::find()
 		.filter(player_owned_cosmetic::Column::PlayerId.eq(player_id))
 		.filter(player_owned_cosmetic::Column::CosmeticId.eq(emote_id))
-		.inner_join(Cosmetic)
+		.find_also_related(Cosmetic)
 		.filter(cosmetic::Column::Type.eq(CosmeticType::Emote))
 		.one(&state.database)
 		.await?
-		.is_some();
-	if !owned {
+	else {
 		return Err(WebsocketError::UnownedEmote(emote_id));
-	}
+	};
 
-	Ok(())
+	let asset = match emote.asset_id {
+		Some(asset_id) => Asset::find_by_id(asset_id).one(&state.database).await?,
+		None => None,
+	};
+	match EmoteInfo::from_db_model(
+		&emote,
+		asset.as_ref(),
+		state.asset_cache.clone(),
+		state.s3_bucket.clone(),
+		&state.s3_public_url,
+	)
+	.await
+	{
+		Ok(definition) => {
+			remember_emote_definition(&state.realtime, definition.clone()).await;
+			Ok(Some(definition))
+		}
+		Err(error) => {
+			warn!("Could not describe emote {emote_id} for its watchers: {error}");
+			Ok(None)
+		}
+	}
+}
+
+pub(super) async fn remember_emote_definition(
+	realtime: &RealtimeState,
+	definition: EmoteInfo,
+) {
+	realtime
+		.emote_definitions
+		.write()
+		.await
+		.insert(definition.id, definition);
+}
+
+pub(super) async fn emote_definitions_for(
+	realtime: &RealtimeState,
+	active_emotes: &HashMap<Uuid, i32>,
+	revisions: HashMap<Uuid, (u64, EmoteInfo)>,
+) -> (HashMap<i32, EmoteInfo>, HashMap<Uuid, EmoteInfo>) {
+	let mut newest: HashMap<i32, (u64, EmoteInfo)> = HashMap::new();
+	for (generation, definition) in revisions.values() {
+		let replace = newest
+			.get(&definition.id)
+			.is_none_or(|(newest, _)| generation > newest);
+		if replace {
+			newest.insert(definition.id, (*generation, definition.clone()));
+		}
+	}
+	let mut by_id: HashMap<i32, EmoteInfo> = newest
+		.into_iter()
+		.map(|(emote_id, (_, definition))| (emote_id, definition))
+		.collect();
+	{
+		let definitions = realtime.emote_definitions.read().await;
+		for emote_id in active_emotes.values() {
+			if !by_id.contains_key(emote_id)
+				&& let Some(definition) = definitions.get(emote_id)
+			{
+				by_id.insert(*emote_id, definition.clone());
+			}
+		}
+	}
+	let by_player = revisions
+		.into_iter()
+		.filter(|(_, (_, definition))| by_id.get(&definition.id) != Some(definition))
+		.map(|(player, (_, definition))| (player, definition))
+		.collect();
+	(by_id, by_player)
+}
+
+async fn load_runtime(
+	state: &ApiState,
+	player: &entities::user::Model,
+) -> Result<PlayerRuntimeState, WebsocketError> {
+	state.equipment_persist.flushed().await;
+	state.particle_color_persist.flushed().await;
+
+	// The row loaded at handshake can predate a status change made since.
+	// shortcut: narrows the race to this read, not closed; lock per player if it ever matters.
+	let user = entities::prelude::User::find_by_id(player.id)
+		.one(&state.database)
+		.await?
+		.unwrap_or_else(|| player.clone());
+	let equipped = load_equipped(state, player.id).await?;
+
+	let stored_colors = match colors::load_colors(&state.database, player.id).await {
+		Ok(colors) => colors,
+		Err(error) => {
+			warn!("Unable to load cosmetic colours: {error}");
+			StoredColors::default()
+		}
+	};
+
+	let pet_play = match pet_preferences::load_play(&state.database, player.id).await {
+		Ok(play) => play,
+		Err(error) => {
+			warn!("Unable to load pet preferences: {error}");
+			PetPlay::Everyone
+		}
+	};
+
+	Ok(PlayerRuntimeState {
+		equipped,
+		active_emote: None,
+		active_emote_definition: None,
+		particle_color: user.particle_color,
+		colors: stored_colors.palettes,
+		status_override: user.status_override,
+		bonuses: Vec::new(),
+		pet_play,
+		aura_defaults: stored_colors.aura_defaults,
+		live: true,
+	})
+}
+
+pub(super) struct Attached {
+	is_first_connection: bool,
+	is_first_game_connection: bool,
+	replaced: Option<PlayerRuntimeState>,
+}
+
+pub(super) async fn attach_connection<E>(
+	realtime: &RealtimeState,
+	connection_id: ConnectionId,
+	connection: RealtimeConnection,
+	load: impl Future<Output = Result<PlayerRuntimeState, E>>,
+) -> Result<Attached, E> {
+	let owner = connection.owner;
+	let kind = connection.kind;
+	let _rules = realtime.slot_rules.read().await;
+	let _updates = realtime.player_updates.lock(owner).await;
+	let loaded = load.await?;
+
+	realtime
+		.connections
+		.write()
+		.await
+		.insert(connection_id, connection);
+	let (is_first_connection, is_first_game_connection) = {
+		let mut connections_by_owner = realtime.connections_by_owner.write().await;
+		let owner_connections = connections_by_owner.entry(owner).or_default();
+		let was_empty = owner_connections.is_empty();
+		let first_game = kind == ClientKind::Game
+			&& !holds_game_connection(
+				&*realtime.connections.read().await,
+				Some(owner_connections),
+			);
+		owner_connections.insert(connection_id);
+		(was_empty, first_game)
+	};
+
+	let replaced =
+		seed_runtime(&mut *realtime.player_runtime.write().await, owner, loaded);
+	Ok(Attached {
+		is_first_connection,
+		is_first_game_connection,
+		replaced,
+	})
 }
 
 async fn register_connection(
 	state: &ApiState,
-	player_id: i32,
-	owner: Uuid,
+	player: &entities::user::Model,
 	kind: ClientKind,
+	access: TokenAccess,
 	tx: mpsc::UnboundedSender<ClientBoundPacket>,
-	equipped: HashMap<BodySlot, i32>,
-	particle_color: Option<i32>,
-	status_override: Option<PlayerStatus>,
-) -> ConnectionId {
+) -> Result<ConnectionId, WebsocketError> {
+	let player_id = player.id;
+	let owner = player.minecraft_uuid;
 	let connection_id = Uuid::new_v4();
 
-	state.realtime.connections.write().await.insert(
+	let Attached {
+		is_first_connection,
+		is_first_game_connection,
+		replaced,
+	} = attach_connection(
+		&state.realtime,
 		connection_id,
 		RealtimeConnection {
 			owner,
 			tx,
 			subscriptions: HashSet::new(),
 			kind,
+			access,
 		},
-	);
-	let (is_first_connection, is_first_game_connection) = {
-		let mut connections_by_owner = state.realtime.connections_by_owner.write().await;
-		let owner_connections = connections_by_owner.entry(owner).or_default();
-		let was_empty = owner_connections.is_empty();
-		let first_game = kind == ClientKind::Game
-			&& !holds_game_connection(
-				&*state.realtime.connections.read().await,
-				Some(owner_connections),
-			);
-		owner_connections.insert(connection_id);
-		(was_empty, first_game)
-	};
+		load_runtime(state, player),
+	)
+	.await?;
 
 	// Playtime is in-game time only. The lock is held across the insert so a
 	// game connection closing at the same moment cannot miss this one.
@@ -419,36 +645,19 @@ async fn register_connection(
 		}
 	}
 
-	// The row loaded at handshake can predate a status change made since.
-	// shortcut: narrows the race to this read, not closed; lock per player if it ever matters.
-	let status_override = match entities::prelude::User::find_by_id(player_id)
-		.one(&state.database)
-		.await
-	{
-		Ok(Some(user)) => user.status_override,
-		Ok(None) => status_override,
-		Err(error) => {
-			warn!("Unable to reload status override: {error}");
-			status_override
-		}
-	};
-
-	{
-		let mut player_runtime = state.realtime.player_runtime.write().await;
-		player_runtime
-			.entry(owner)
-			.and_modify(|runtime| {
-				runtime.equipped = equipped.clone();
-				runtime.particle_color = particle_color;
-				runtime.status_override = status_override;
-			})
-			.or_insert_with(|| PlayerRuntimeState {
-				equipped,
-				active_emote: None,
-				particle_color,
-				status_override,
-			});
+	if let Some(previous) = replaced {
+		announce_replaced_snapshot(state, owner, previous).await;
 	}
+
+	rescan_bonuses(state, [owner], Discovery::Everything).await;
+
+	let status_override = state
+		.realtime
+		.player_runtime
+		.read()
+		.await
+		.get(&owner)
+		.and_then(|runtime| runtime.status_override);
 
 	// Notify anyone already watching this player that they came online,
 	// unless they chose to stay offline.
@@ -463,7 +672,77 @@ async fn register_connection(
 		crate::api::v1::party::on_player_online(state, owner).await;
 	}
 
-	connection_id
+	Ok(connection_id)
+}
+
+fn seed_runtime(
+	player_runtime: &mut HashMap<Uuid, PlayerRuntimeState>,
+	owner: Uuid,
+	mut loaded: PlayerRuntimeState,
+) -> Option<PlayerRuntimeState> {
+	loaded.live = true;
+	match player_runtime.entry(owner) {
+		Entry::Occupied(mut entry) if entry.get().live => {
+			entry.get_mut().status_override = loaded.status_override;
+			None
+		}
+		Entry::Occupied(mut entry) => {
+			loaded.bonuses = entry.get().bonuses.clone();
+			Some(mem::replace(entry.get_mut(), loaded))
+		}
+		Entry::Vacant(entry) => {
+			entry.insert(loaded);
+			None
+		}
+	}
+}
+
+fn stale_slots(
+	previous: &HashMap<BodySlot, i32>,
+	current: &HashMap<BodySlot, i32>,
+) -> Vec<(BodySlot, Option<i32>)> {
+	previous
+		.keys()
+		.chain(current.keys())
+		.collect::<HashSet<_>>()
+		.into_iter()
+		.filter(|slot| previous.get(*slot) != current.get(*slot))
+		.map(|slot| (slot.clone(), current.get(slot).copied()))
+		.collect()
+}
+
+async fn announce_replaced_snapshot(
+	state: &ApiState,
+	owner: Uuid,
+	previous: PlayerRuntimeState,
+) {
+	let current = state
+		.realtime
+		.player_runtime
+		.read()
+		.await
+		.get(&owner)
+		.map(|runtime| {
+			(
+				runtime.equipped.clone(),
+				runtime.particle_color,
+				runtime.pet_play,
+			)
+		});
+	let Some((equipped, particle_color, pet_play)) = current else {
+		return;
+	};
+
+	if previous.particle_color != particle_color {
+		announce_legacy_particle_color(state, owner, particle_color, false).await;
+	}
+	for (slot, cosmetic_id) in stale_slots(&previous.equipped, &equipped) {
+		announce_equipment_change(state, owner, slot, cosmetic_id, false).await;
+	}
+	if previous.pet_play != pet_play {
+		let friends = pet_friends_of(state, owner, pet_play).await;
+		announce_pet_play(&state.realtime, owner, pet_play, &friends).await;
+	}
 }
 
 async fn open_play_session(
@@ -523,23 +802,17 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 	else {
 		return;
 	};
+	let departed = state.realtime.next_emote_generation();
 
-	let mut was_last_game_connection = false;
+	let mut game_ended = false;
 	if connection.kind == ClientKind::Game {
 		let session = {
 			let mut playtime = state.realtime.playtime.write().await;
-			let game_still_connected = state
-				.realtime
-				.connections
-				.read()
-				.await
-				.values()
-				.any(|other| other.owner == connection.owner && other.kind == ClientKind::Game);
-			was_last_game_connection = !game_still_connected;
-			if game_still_connected {
-				None
-			} else {
+			game_ended = last_game_connection_closed(&state.realtime, &connection).await;
+			if game_ended {
 				playtime.remove(&connection.owner)
+			} else {
+				None
 			}
 		};
 		if let Some(session) = session {
@@ -564,22 +837,16 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		}
 	}
 
-	let owner_still_connected = {
-		let mut connections_by_owner = state.realtime.connections_by_owner.write().await;
-		if let Some(owner_connections) = connections_by_owner.get_mut(&connection.owner) {
-			owner_connections.remove(&connection_id);
-			let still_connected = !owner_connections.is_empty();
-			if !still_connected {
-				connections_by_owner.remove(&connection.owner);
-			}
-			still_connected
-		} else {
-			false
-		}
-	};
+	let owner_still_connected = detach_connection(
+		&state.realtime,
+		connection_id,
+		connection.owner,
+		game_ended,
+		departed,
+	)
+	.await;
 
 	if !owner_still_connected {
-		end_emote_on_disconnect(&state.realtime, connection.owner).await;
 		let status_override = state
 			.realtime
 			.player_runtime
@@ -596,7 +863,7 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		if effective_status(true, status_override) != PlayerStatus::Offline {
 			announce_presence(state, connection.owner, false, status_override).await;
 		}
-	} else if was_last_game_connection && !state.realtime.in_game(&connection.owner).await {
+	} else if game_ended && !state.realtime.in_game(&connection.owner).await {
 		let status_override = state
 			.realtime
 			.player_runtime
@@ -626,10 +893,56 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		orphaned.push(connection.owner);
 	}
 
-	prune_player_runtime(state, orphaned).await;
+	prune_player_runtime(&state.realtime, orphaned).await;
 }
 
-async fn watch_players(
+pub(super) async fn detach_connection(
+	realtime: &RealtimeState,
+	connection_id: ConnectionId,
+	owner: Uuid,
+	game_ended: bool,
+	departed: u64,
+) -> bool {
+	let _updates = realtime.player_updates.lock(owner).await;
+	let still_connected = {
+		let mut connections_by_owner = realtime.connections_by_owner.write().await;
+		if let Some(owner_connections) = connections_by_owner.get_mut(&owner) {
+			owner_connections.remove(&connection_id);
+			let still_connected = !owner_connections.is_empty();
+			if !still_connected {
+				connections_by_owner.remove(&owner);
+				let mut player_runtime = realtime.player_runtime.write().await;
+				if let Some(runtime) = player_runtime.get_mut(&owner) {
+					runtime.live = false;
+				}
+			}
+			still_connected
+		} else {
+			false
+		}
+	};
+
+	if game_ended || !still_connected {
+		end_emote_on_disconnect(realtime, owner, departed).await;
+	}
+
+	still_connected
+}
+
+pub(super) async fn last_game_connection_closed(
+	realtime: &RealtimeState,
+	closed: &RealtimeConnection,
+) -> bool {
+	closed.kind == ClientKind::Game
+		&& !realtime
+			.connections
+			.read()
+			.await
+			.values()
+			.any(|other| other.owner == closed.owner && other.kind == ClientKind::Game)
+}
+
+pub(super) async fn watch_players(
 	realtime: &RealtimeState,
 	connection_id: ConnectionId,
 	players: Vec<Uuid>,
@@ -674,16 +987,75 @@ async fn watch_players(
 	Some((newly_subscribed, rejected))
 }
 
+async fn unwatch_players(
+	realtime: &RealtimeState,
+	connection_id: ConnectionId,
+	players: Vec<Uuid>,
+) -> Vec<Uuid> {
+	let removed = {
+		let mut connections = realtime.connections.write().await;
+		let Some(connection) = connections.get_mut(&connection_id) else {
+			return Vec::new();
+		};
+
+		// `remove` returns false on a repeat UUID, so the result is bounded by
+		// the subscription cap rather than the request's (unvalidated) length.
+		let removed = players
+			.into_iter()
+			.filter(|player| connection.subscriptions.remove(player))
+			.collect::<Vec<_>>();
+		shrink_set_if_sparse(&mut connection.subscriptions);
+		removed
+	};
+
+	let mut watchers = realtime.watchers.write().await;
+	drop_watchers(&mut watchers, connection_id, removed)
+}
+
+pub(super) async fn unwatch_on_failure<T, E>(
+	realtime: &RealtimeState,
+	connection_id: ConnectionId,
+	newly_subscribed: Vec<Uuid>,
+	snapshot: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+	let result = snapshot.await;
+	if result.is_err() && !newly_subscribed.is_empty() {
+		let orphaned = unwatch_players(realtime, connection_id, newly_subscribed).await;
+		prune_player_runtime(realtime, orphaned).await;
+	}
+	result
+}
+
+pub(super) fn snapshot_players(
+	requester: Uuid,
+	requested_self: bool,
+	newly_subscribed: &[Uuid],
+	rejected: &[Uuid],
+) -> Vec<Uuid> {
+	let mut players = newly_subscribed.to_vec();
+	if requested_self && !players.contains(&requester) && !rejected.contains(&requester) {
+		players.push(requester);
+	}
+	players
+}
+
+pub(super) fn sends_saved_colors(requester: Uuid, snapshot_players: &[Uuid]) -> bool {
+	snapshot_players.contains(&requester)
+}
+
 async fn subscribe(
 	state: &ApiState,
+	requester: &entities::user::Model,
 	connection_id: ConnectionId,
 	players: Vec<Uuid>,
 	request_id: Option<u64>,
+	received_at: i64,
 ) -> Result<ClientBoundPacket, WebsocketError> {
+	let requested_self = players.contains(&requester.minecraft_uuid);
 	let Some((newly_subscribed, rejected)) =
 		watch_players(&state.realtime, connection_id, players).await
 	else {
-		return Ok(empty_snapshot(Vec::new(), request_id));
+		return Ok(empty_snapshot(Vec::new(), request_id, received_at));
 	};
 
 	if !rejected.is_empty() {
@@ -693,38 +1065,173 @@ async fn subscribe(
 		);
 	}
 
-	if newly_subscribed.is_empty() {
-		return Ok(empty_snapshot(rejected, request_id));
+	let players = snapshot_players(
+		requester.minecraft_uuid,
+		requested_self,
+		&newly_subscribed,
+		&rejected,
+	);
+	if players.is_empty() {
+		return Ok(empty_snapshot(rejected, request_id, received_at));
 	}
+	let subscribed = subscriptions_of(&state.realtime, connection_id).await;
 
+	unwatch_on_failure(
+		&state.realtime,
+		connection_id,
+		newly_subscribed,
+		under_slot_rules(
+			&state.realtime,
+			snapshot_of(
+				state,
+				requester,
+				&players,
+				&subscribed,
+				rejected,
+				request_id,
+				received_at,
+			),
+		),
+	)
+	.await
+}
+
+async fn subscriptions_of(realtime: &RealtimeState, connection_id: ConnectionId) -> HashSet<Uuid> {
+	realtime
+		.connections
+		.read()
+		.await
+		.get(&connection_id)
+		.map(|connection| connection.subscriptions.clone())
+		.unwrap_or_default()
+}
+
+async fn snapshot_pet_friends<F>(
+	realtime: &RealtimeState,
+	watcher: Uuid,
+	players: &[Uuid],
+	subscribed: &HashSet<Uuid>,
+	load_pairs: impl FnOnce(Vec<Uuid>, Vec<Uuid>) -> F,
+) -> Result<HashMap<Uuid, Vec<Uuid>>, WebsocketError>
+where
+	F: Future<Output = Result<Vec<(Uuid, Uuid)>, WebsocketError>>,
+{
+	let plays = {
+		let player_runtime = realtime.player_runtime.read().await;
+		players
+			.iter()
+			.chain(subscribed)
+			.filter_map(|player| {
+				let play = player_runtime.get(player)?.pet_play;
+				(play != PetPlay::Everyone).then_some((*player, play))
+			})
+			.collect::<HashMap<_, _>>()
+	};
+	let play_of = |player: Uuid| plays.get(&player).copied().unwrap_or_default();
+	let Some(scope) =
+		pet_preferences::snapshot_friend_scope(players, subscribed, watcher, play_of)
+	else {
+		return Ok(HashMap::new());
+	};
+	let friendships = Friendships::new(load_pairs(scope.focus, scope.others).await?);
+	Ok(pet_preferences::snapshot_friends(
+		players,
+		subscribed,
+		watcher,
+		play_of,
+		&friendships,
+	))
+}
+
+async fn snapshot_of(
+	state: &ApiState,
+	requester: &entities::user::Model,
+	players: &[Uuid],
+	subscribed: &HashSet<Uuid>,
+	rejected: Vec<Uuid>,
+	request_id: Option<u64>,
+	received_at: i64,
+) -> Result<ClientBoundPacket, WebsocketError> {
 	let RuntimeSnapshot {
 		mut equipped,
 		active_emotes,
+		active_emote_revisions,
 		active_emote_starts,
+		active_emote_anchors,
+		shared_emotes,
 		mut particle_colors,
+		mut colors,
+		mut pet_interactions_off,
 		missing,
 	} = read_runtime(
 		&*state.realtime.player_runtime.read().await,
-		&newly_subscribed,
+		players,
 	);
+	let (emote_definitions, active_emote_definitions) =
+		emote_definitions_for(&state.realtime, &active_emotes, active_emote_revisions).await;
 
 	let loaded_equipped = load_equipped_for_players(state, &missing).await?;
 	let loaded_profiles = load_profiles_for_players(state, &missing).await?;
+	let mut loaded_colors =
+		colors::load_colors_for_players(&state.database, &missing).await?;
+	let loaded_pet_plays =
+		pet_preferences::load_players_play(&state.database, &missing).await?;
+	let wants_saved = sends_saved_colors(requester.minecraft_uuid, players);
+	let (saved_colors, saved_colors_active) = if wants_saved {
+		let palettes = colors::load_owned_palettes(&state.database, requester.id).await?;
+		(Some(palettes.colors), Some(palettes.active))
+	} else {
+		(None, None)
+	};
+	let catalog = bonuses::catalog(state).await;
+	let now = Utc::now();
 	{
 		let mut player_runtime = state.realtime.player_runtime.write().await;
 		for (player, equipped) in &loaded_equipped {
 			let (particle_color, status_override) =
 				loaded_profiles.get(player).copied().unwrap_or_default();
-			player_runtime
-				.entry(*player)
-				.or_insert_with(|| PlayerRuntimeState {
+			let stored = loaded_colors.remove(player).unwrap_or_default();
+			let worn = colors::snapshot_colors(equipped, &stored.palettes, particle_color);
+			if !worn.is_empty() {
+				colors.insert(*player, worn);
+			}
+			let pet_play = loaded_pet_plays.get(player).copied().unwrap_or_default();
+			if pet_play == PetPlay::Off {
+				pet_interactions_off.push(*player);
+			}
+			player_runtime.entry(*player).or_insert_with(|| {
+				let bonuses = match catalog.as_ref() {
+					Some(catalog) => catalog.active(equipped.values().copied(), now),
+					None => {
+						state.realtime.bonus_retries.mark(*player);
+						Vec::new()
+					}
+				};
+				PlayerRuntimeState {
 					equipped: equipped.clone(),
 					active_emote: None,
+					active_emote_definition: None,
 					particle_color,
+					colors: stored.palettes,
 					status_override,
-				});
+					bonuses,
+					pet_play,
+					aura_defaults: stored.aura_defaults,
+					live: false,
+				}
+			});
 		}
 	}
+	let bonuses = {
+		let player_runtime = state.realtime.player_runtime.read().await;
+		players
+			.iter()
+			.filter_map(|player| {
+				let runtime = player_runtime.get(player)?;
+				(!runtime.bonuses.is_empty()).then(|| (*player, runtime.bonuses.clone()))
+			})
+			.collect()
+	};
 	equipped.extend(loaded_equipped);
 	for (player, (color, _)) in loaded_profiles {
 		if let Some(color) = color {
@@ -738,7 +1245,7 @@ async fn subscribe(
 		let connections_by_owner = state.realtime.connections_by_owner.read().await;
 		let connections = state.realtime.connections.read().await;
 		let player_runtime = state.realtime.player_runtime.read().await;
-		for &player in &newly_subscribed {
+		for &player in players {
 			let owner_connections = connections_by_owner.get(&player);
 			let connected = owner_connections.is_some();
 			let in_game = holds_game_connection(&connections, owner_connections);
@@ -753,51 +1260,86 @@ async fn subscribe(
 			}
 		}
 	}
+	let pet_interactions_friends = snapshot_pet_friends(
+		&state.realtime,
+		requester.minecraft_uuid,
+		players,
+		subscribed,
+		|focus, others| async move {
+			social::friend_pairs_among(&state.database, &focus, &others)
+				.await
+				.map_err(WebsocketError::from)
+		},
+	)
+	.await?;
 
 	Ok(ClientBoundPacket::SubscriptionSnapshot {
 		equipped,
 		active_emotes,
 		active_emote_starts,
+		active_emote_anchors,
+		shared_emotes,
+		emote_definitions,
+		active_emote_definitions,
 		particle_colors,
+		colors,
+		saved_colors,
+		saved_colors_active,
+		bonuses,
+		pet_interactions_off,
+		pet_interactions_friends,
 		users,
 		badges,
 		rejected,
 		request_id,
+		server_received_time: received_at,
+		server_time: Utc::now().timestamp_millis(),
 	})
 }
 
 async fn unsubscribe(state: &ApiState, connection_id: ConnectionId, players: Vec<Uuid>) {
-	let removed = {
-		let mut connections = state.realtime.connections.write().await;
-		let Some(connection) = connections.get_mut(&connection_id) else {
-			return;
-		};
-
-		// `remove` returns false on a repeat UUID, so the result is bounded by
-		// the subscription cap rather than the request's (unvalidated) length.
-		let removed = players
-			.into_iter()
-			.filter(|player| connection.subscriptions.remove(player))
-			.collect::<Vec<_>>();
-		shrink_set_if_sparse(&mut connection.subscriptions);
-		removed
-	};
-
-	let orphaned = {
-		let mut watchers = state.realtime.watchers.write().await;
-		drop_watchers(&mut watchers, connection_id, removed)
-	};
-
-	prune_player_runtime(state, orphaned).await;
+	let orphaned = unwatch_players(&state.realtime, connection_id, players).await;
+	prune_player_runtime(&state.realtime, orphaned).await;
 }
 
 pub(crate) async fn send_to_owner(
 	state: &ApiState,
 	owner: Uuid,
+	make_packet: impl FnMut() -> ClientBoundPacket,
+) {
+	send_to_realtime_owner(&state.realtime, owner, make_packet).await;
+}
+
+pub(crate) async fn send_to_realtime_owner(
+	realtime: &RealtimeState,
+	owner: Uuid,
 	mut make_packet: impl FnMut() -> ClientBoundPacket,
 ) {
-	let connection_ids = state
-		.realtime
+	send_to_connections_of(realtime, owner, |_| true, &mut make_packet).await;
+
+	if let Some(listeners) = realtime.delegate_listeners.read().await.get(&owner) {
+		for tx in listeners.values() {
+			let _ = tx.send(make_packet());
+		}
+	}
+}
+
+pub(crate) async fn send_to_owner_connections(
+	realtime: &RealtimeState,
+	owner: Uuid,
+	make_packet: impl FnMut() -> ClientBoundPacket,
+) {
+	send_to_connections_of(realtime, owner, RealtimeConnection::acts_as_owner, make_packet)
+		.await;
+}
+
+async fn send_to_connections_of(
+	realtime: &RealtimeState,
+	owner: Uuid,
+	include: impl Fn(&RealtimeConnection) -> bool,
+	mut make_packet: impl FnMut() -> ClientBoundPacket,
+) -> bool {
+	let connection_ids = realtime
 		.connections_by_owner
 		.read()
 		.await
@@ -805,19 +1347,16 @@ pub(crate) async fn send_to_owner(
 		.map(|connections| connections.iter().copied().collect::<Vec<_>>())
 		.unwrap_or_default();
 
-	let mut connections = state.realtime.connections.write().await;
+	let connections = realtime.connections.read().await;
+	let mut delivered = false;
 	for connection_id in connection_ids {
-		if let Some(connection) = connections.get_mut(&connection_id) {
-			let _ = connection.tx.send(make_packet());
+		if let Some(connection) = connections.get(&connection_id)
+			&& include(connection)
+		{
+			delivered |= connection.tx.send(make_packet()).is_ok();
 		}
 	}
-	drop(connections);
-
-	if let Some(listeners) = state.realtime.delegate_listeners.read().await.get(&owner) {
-		for tx in listeners.values() {
-			let _ = tx.send(make_packet());
-		}
-	}
+	delivered
 }
 
 /// Takes revoked cosmetics off whoever has them equipped, both in the live
@@ -825,6 +1364,13 @@ pub(crate) async fn send_to_owner(
 pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Vec<i32>>) {
 	use entities::{player_equipped_cosmetic, prelude::*, user};
 	use sea_orm::Condition;
+
+	let mut players = revoked.keys().copied().collect::<Vec<_>>();
+	players.sort_unstable();
+	let mut updates = Vec::with_capacity(players.len());
+	for player in players {
+		updates.push(state.realtime.player_updates.lock(player).await);
+	}
 
 	let mut cleared: HashSet<(Uuid, BodySlot)> = HashSet::new();
 	{
@@ -892,6 +1438,110 @@ pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Ve
 		broadcast_to_watchers(&state.realtime, player, packet).await;
 		send_to_owner(state, player, packet).await;
 	}
+	drop(updates);
+
+	refresh_bonuses(state, revoked.keys().copied()).await;
+}
+
+pub(crate) async fn change_allowed_slots<T, E>(
+	state: &ApiState,
+	cosmetic_id: i32,
+	allowed: &[BodySlot],
+	change: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+	let (value, players) =
+		reslot_under_rules(&state.realtime, cosmetic_id, allowed, change).await?;
+	if !players.is_empty() {
+		refresh_bonuses(state, players).await;
+	}
+	Ok(value)
+}
+
+async fn reslot_under_rules<T, E>(
+	realtime: &RealtimeState,
+	cosmetic_id: i32,
+	allowed: &[BodySlot],
+	change: impl Future<Output = Result<T, E>>,
+) -> Result<(T, Vec<Uuid>), E> {
+	let _rules = realtime.slot_rules.write().await;
+	let value = change.await?;
+	let players = clear_disallowed_slots(realtime, cosmetic_id, allowed).await;
+	Ok((value, players))
+}
+
+pub(crate) async fn under_slot_rules<T>(
+	realtime: &RealtimeState,
+	work: impl Future<Output = T>,
+) -> T {
+	let _rules = realtime.slot_rules.read().await;
+	work.await
+}
+
+async fn equip_under_rules<E>(
+	realtime: &RealtimeState,
+	validate: impl Future<Output = Result<(), E>>,
+	publish: impl Future<Output = ()>,
+) -> Result<(), E> {
+	let _rules = realtime.slot_rules.read().await;
+	validate.await?;
+	publish.await;
+	Ok(())
+}
+
+async fn clear_disallowed_slots(
+	realtime: &RealtimeState,
+	cosmetic_id: i32,
+	allowed: &[BodySlot],
+) -> Vec<Uuid> {
+	let outside = |slot: &BodySlot, id: &i32| *id == cosmetic_id && !allowed.contains(slot);
+	let mut players = realtime
+		.player_runtime
+		.read()
+		.await
+		.iter()
+		.filter(|(_, runtime)| runtime.equipped.iter().any(|(slot, id)| outside(slot, id)))
+		.map(|(player, _)| *player)
+		.collect::<Vec<_>>();
+	if players.is_empty() {
+		return Vec::new();
+	}
+	players.sort_unstable();
+
+	let mut updates = Vec::with_capacity(players.len());
+	for player in &players {
+		updates.push(realtime.player_updates.lock(*player).await);
+	}
+
+	let mut cleared = Vec::new();
+	{
+		let mut runtime = realtime.player_runtime.write().await;
+		for player in &players {
+			let Some(player_state) = runtime.get_mut(player) else {
+				continue;
+			};
+			player_state.equipped.retain(|slot, id| {
+				let keep = !outside(slot, id);
+				if !keep {
+					cleared.push((*player, slot.clone()));
+				}
+				keep
+			});
+		}
+	}
+
+	for (player, slot) in &cleared {
+		let packet = || ClientBoundPacket::PlayerCosmeticEquipped {
+			player: *player,
+			slot: slot.clone(),
+			cosmetic_id: None,
+		};
+		broadcast_to_watchers(realtime, *player, packet).await;
+		send_to_realtime_owner(realtime, *player, packet).await;
+	}
+	drop(updates);
+
+	players.retain(|player| cleared.iter().any(|(cleared, _)| cleared == player));
+	players
 }
 
 async fn publish_equipment_change(
@@ -900,13 +1550,14 @@ async fn publish_equipment_change(
 	slot: BodySlot,
 	cosmetic_id: Option<i32>,
 ) {
+	let updates = state.realtime.player_updates.lock(player).await;
 	{
 		let mut player_runtime = state.realtime.player_runtime.write().await;
-		let equipped = &mut player_runtime.entry(player).or_default().equipped;
+		let runtime = player_runtime.entry(player).or_default();
 		if let Some(cosmetic_id) = cosmetic_id {
-			equipped.insert(slot.clone(), cosmetic_id);
+			runtime.equipped.insert(slot.clone(), cosmetic_id);
 		} else {
-			equipped.remove(&slot);
+			runtime.equipped.remove(&slot);
 		}
 		state.equipment_persist.enqueue(EquipmentPersistence {
 			player,
@@ -914,8 +1565,71 @@ async fn publish_equipment_change(
 			cosmetic_id,
 		});
 	}
+	if slot == BodySlot::Aura && cosmetic_id.is_some() {
+		adopt_aura_color(state, player, &updates).await;
+	}
 
 	announce_equipment_change(state, player, slot, cosmetic_id, false).await;
+	bonuses::resolve_transition(state, player, &updates).await;
+}
+
+pub(crate) async fn adopt_aura_color(
+	state: &ApiState,
+	player: Uuid,
+	_updates: &OwnedMutexGuard<()>,
+) {
+	let adopted = {
+		let mut player_runtime = state.realtime.player_runtime.write().await;
+		player_runtime.get_mut(&player).map(colors::adopt_worn_aura)
+	};
+	let adopted = match adopted {
+		Some(adopted) => adopted,
+		None => match stored_aura_adoption(state, player).await {
+			Ok(adopted) => adopted,
+			Err(error) => {
+				warn!("Unable to adopt the saved aura colour: {error}");
+				None
+			}
+		},
+	};
+
+	if let Some(color) = adopted {
+		state
+			.particle_color_persist
+			.enqueue(ParticleColorPersistence { player, color });
+		announce_legacy_particle_color(state, player, color, true).await;
+	}
+}
+
+async fn stored_aura_adoption(
+	state: &ApiState,
+	player: Uuid,
+) -> Result<Option<Option<i32>>, sea_orm::DbErr> {
+	use entities::{player_equipped_cosmetic, prelude::*, user};
+
+	state.equipment_persist.flushed().await;
+	state.particle_color_persist.flushed().await;
+	let Some(user) = User::find()
+		.filter(user::Column::MinecraftUuid.eq(player))
+		.one(&state.database)
+		.await?
+	else {
+		return Ok(None);
+	};
+	let aura = PlayerEquippedCosmetic::find()
+		.filter(player_equipped_cosmetic::Column::PlayerId.eq(user.id))
+		.filter(player_equipped_cosmetic::Column::Slot.eq(BodySlot::Aura))
+		.one(&state.database)
+		.await?
+		.map(|equipment| equipment.cosmetic_id);
+	let stored = colors::load_colors(&state.database, user.id).await?;
+
+	Ok(colors::adopted_color(
+		user.particle_color,
+		aura,
+		&stored.palettes,
+		&stored.aura_defaults,
+	))
 }
 
 pub(crate) async fn announce_equipment_change(
@@ -934,25 +1648,181 @@ pub(crate) async fn announce_equipment_change(
 	if notify_owner {
 		send_to_owner(state, player, packet).await;
 	}
+
+	let Some(cosmetic_id) = cosmetic_id else {
+		return;
+	};
+	let worn = runtime_worn_colors(state, player, &slot, cosmetic_id).await;
+	if worn.is_some() || slot == BodySlot::Aura {
+		announce_cosmetic_colors(state, player, cosmetic_id, worn, notify_owner).await;
+	}
+}
+
+async fn runtime_worn_colors(
+	state: &ApiState,
+	player: Uuid,
+	slot: &BodySlot,
+	cosmetic_id: i32,
+) -> Option<SlotColors> {
+	let player_runtime = state.realtime.player_runtime.read().await;
+	let runtime = player_runtime.get(&player)?;
+	colors::worn_colors(slot, cosmetic_id, &runtime.colors, runtime.particle_color)
+}
+
+#[derive(Debug, Default)]
+struct Superseded {
+	particle_color: Option<Supersession<Uuid>>,
+	slots: Vec<Supersession<(Uuid, BodySlot)>>,
+}
+
+impl Superseded {
+	fn confirm(self) {
+		if let Some(particle_color) = self.particle_color {
+			particle_color.confirm();
+		}
+		for slot in self.slots {
+			slot.confirm();
+		}
+	}
+}
+
+fn supersede_particle_color(state: &ApiState, player: Uuid) -> Superseded {
+	Superseded {
+		particle_color: state.particle_color_persist.supersede(player),
+		slots: Vec::new(),
+	}
+}
+
+fn supersede_look(state: &ApiState, player: Uuid) -> Superseded {
+	let mut superseded = supersede_particle_color(state, player);
+	superseded.slots = BodySlot::iter()
+		.filter_map(|slot| state.equipment_persist.supersede((player, slot)))
+		.collect();
+	superseded
+}
+
+async fn commit_superseding(
+	txn: DatabaseTransaction,
+	superseded: Superseded,
+) -> Result<(), sea_orm::DbErr> {
+	txn.commit().await?;
+	superseded.confirm();
+	Ok(())
+}
+
+pub(crate) async fn commit_particle_color(
+	state: &ApiState,
+	player: Uuid,
+	txn: DatabaseTransaction,
+) -> Result<(), sea_orm::DbErr> {
+	let superseded = supersede_particle_color(state, player);
+	commit_superseding(txn, superseded).await
+}
+
+pub(crate) async fn commit_look(
+	state: &ApiState,
+	player: Uuid,
+	txn: DatabaseTransaction,
+) -> Result<(), sea_orm::DbErr> {
+	let superseded = supersede_look(state, player);
+	commit_superseding(txn, superseded).await
+}
+
+async fn store_legacy_particle_color(
+	txn: &DatabaseTransaction,
+	player_id: i32,
+	active_outfit_id: Option<i32>,
+	color: Option<i32>,
+) -> Result<(), sea_orm::DbErr> {
+	use entities::{prelude::*, user};
+	use sea_orm::sea_query::Expr;
+
+	User::update_many()
+		.col_expr(user::Column::ParticleColor, Expr::value(color))
+		.filter(user::Column::Id.eq(player_id))
+		.exec(txn)
+		.await?;
+	mirror_active_outfit_particle_color(txn, player_id, active_outfit_id, color).await
+}
+
+async fn lock_active_outfit(
+	txn: &DatabaseTransaction,
+	player: &entities::user::Model,
+) -> Result<Option<i32>, sea_orm::DbErr> {
+	use entities::prelude::*;
+	use sea_orm::QuerySelect;
+
+	Ok(User::find_by_id(player.id)
+		.lock_exclusive()
+		.one(txn)
+		.await?
+		.map_or(player.active_outfit_id, |user| user.active_outfit_id))
 }
 
 async fn publish_particle_color_change(
 	state: &ApiState,
-	player: Uuid,
+	player: &entities::user::Model,
 	color: Option<i32>,
-) {
+) -> Result<(), WebsocketError> {
+	let owner = player.minecraft_uuid;
+	let _updates = state.realtime.player_updates.lock(owner).await;
+	let aura = state
+		.realtime
+		.player_runtime
+		.read()
+		.await
+		.get(&owner)
+		.and_then(colors::equipped_aura);
+	let planned = store_particle_color(state, player, aura, color).await?;
+
 	{
 		let mut player_runtime = state.realtime.player_runtime.write().await;
-		player_runtime.entry(player).or_default().particle_color = color;
-		state
-			.particle_color_persist
-			.enqueue(ParticleColorPersistence { player, color });
+		colors::apply_particle_color(
+			player_runtime.entry(owner).or_default(),
+			color,
+			planned.as_ref(),
+		);
 	}
-
-	announce_particle_color_change(state, player, color, false).await;
+	announce_particle_color_change(state, owner, color, false).await;
+	Ok(())
 }
 
-pub(crate) async fn announce_particle_color_change(
+async fn store_particle_color(
+	state: &ApiState,
+	player: &entities::user::Model,
+	aura: Option<i32>,
+	color: Option<i32>,
+) -> Result<Option<ParticleChange>, sea_orm::DbErr> {
+	use sea_orm::TransactionTrait;
+
+	let txn = state.database.begin().await?;
+	let active_outfit_id = lock_active_outfit(&txn, player).await?;
+
+	let planned = match aura {
+		Some(aura) => {
+			let saved = colors::load_palette(&txn, player.id, aura).await?;
+			Some(colors::plan_particle_color(aura, saved, color))
+		}
+		None => None,
+	};
+	if let Some(planned) = &planned {
+		colors::store_colors(
+			&txn,
+			player.id,
+			planned.aura,
+			planned.stored.as_ref(),
+			true,
+			planned.active,
+		)
+		.await?;
+	}
+
+	store_legacy_particle_color(&txn, player.id, active_outfit_id, color).await?;
+	commit_particle_color(state, player.minecraft_uuid, txn).await?;
+	Ok(planned)
+}
+
+async fn announce_legacy_particle_color(
 	state: &ApiState,
 	player: Uuid,
 	color: Option<i32>,
@@ -963,6 +1833,270 @@ pub(crate) async fn announce_particle_color_change(
 	if notify_owner {
 		send_to_owner(state, player, packet).await;
 	}
+}
+
+pub(crate) async fn announce_particle_color_change(
+	state: &ApiState,
+	player: Uuid,
+	color: Option<i32>,
+	notify_owner: bool,
+) {
+	announce_legacy_particle_color(state, player, color, notify_owner).await;
+
+	let aura = {
+		let player_runtime = state.realtime.player_runtime.read().await;
+		player_runtime.get(&player).and_then(|runtime| {
+			let aura = *runtime.equipped.get(&BodySlot::Aura)?;
+			Some((aura, colors::merge_aura(runtime.colors.get(&aura), color)))
+		})
+	};
+	if let Some((aura, worn)) = aura {
+		announce_cosmetic_colors(state, player, aura, worn, notify_owner).await;
+	}
+}
+
+async fn announce_cosmetic_colors(
+	state: &ApiState,
+	player: Uuid,
+	cosmetic_id: i32,
+	colors: Option<SlotColors>,
+	notify_owner: bool,
+) {
+	let packet = || ClientBoundPacket::PlayerColorsChanged {
+		player,
+		cosmetic_id,
+		colors: colors.clone(),
+	};
+	broadcast_to_watchers(&state.realtime, player, packet).await;
+	if notify_owner {
+		send_to_owner(state, player, packet).await;
+	}
+}
+
+async fn set_cosmetic_colors(
+	state: &ApiState,
+	player: &entities::user::Model,
+	cosmetic_id: i32,
+	requested: Option<SlotColors>,
+	active: bool,
+) -> Result<ColorChange, WebsocketError> {
+	let cosmetic =
+		colors::owned_cosmetic(&state.database, player.id, cosmetic_id).await?;
+	let declared = match (&cosmetic, &requested) {
+		(Some(cosmetic), Some(_)) => {
+			colors::slots_for_asset(state, cosmetic.asset_id, &cosmetic.r#type).await?
+		}
+		_ => Vec::new(),
+	};
+	let change = colors::plan_change(
+		cosmetic_id,
+		cosmetic.as_ref(),
+		|cosmetic| colors::custom_colors_allowed(player, cosmetic),
+		requested,
+		active,
+		declared,
+	)?;
+
+	let owner = player.minecraft_uuid;
+	let _updates = state.realtime.player_updates.lock(owner).await;
+	let planned_alias = state
+		.realtime
+		.player_runtime
+		.read()
+		.await
+		.get(&owner)
+		.and_then(|runtime| colors::particle_alias(runtime, cosmetic_id, &change));
+	store_cosmetic_colors(state, player, cosmetic_id, &change, planned_alias).await?;
+
+	let (alias, worn) = {
+		let mut player_runtime = state.realtime.player_runtime.write().await;
+		let runtime = player_runtime.entry(owner).or_default();
+		let alias = colors::apply_change(runtime, cosmetic_id, &change);
+		(alias, colors::is_worn(runtime, cosmetic_id))
+	};
+
+	if let Some(color) = alias {
+		announce_legacy_particle_color(state, owner, color, false).await;
+	}
+	if worn {
+		announce_cosmetic_colors(state, owner, cosmetic_id, change.announced(), false).await;
+	} else {
+		send_to_owner_connections(&state.realtime, owner, || {
+			ClientBoundPacket::PlayerColorsChanged {
+				player: owner,
+				cosmetic_id,
+				colors: change.announced(),
+			}
+		})
+		.await;
+	}
+
+	Ok(change)
+}
+
+async fn store_cosmetic_colors(
+	state: &ApiState,
+	player: &entities::user::Model,
+	cosmetic_id: i32,
+	change: &ColorChange,
+	alias: Option<Option<i32>>,
+) -> Result<(), sea_orm::DbErr> {
+	use sea_orm::TransactionTrait;
+
+	let txn = state.database.begin().await?;
+	let active_outfit_id = lock_active_outfit(&txn, player).await?;
+	colors::store_colors(
+		&txn,
+		player.id,
+		cosmetic_id,
+		change.stored.as_ref(),
+		change.is_aura,
+		change.active,
+	)
+	.await?;
+
+	match alias {
+		Some(color) => {
+			store_legacy_particle_color(&txn, player.id, active_outfit_id, color).await?;
+			commit_particle_color(state, player.minecraft_uuid, txn).await
+		}
+		None => txn.commit().await,
+	}
+}
+
+fn particle_color_saved_reply(
+	request_id: Option<u64>,
+	color: Option<i32>,
+) -> Option<ClientBoundPacket> {
+	request_id.map(|request_id| ClientBoundPacket::ParticleColorSaved { request_id, color })
+}
+
+fn cosmetic_colors_saved_reply(
+	request_id: Option<u64>,
+	cosmetic_id: i32,
+	change: ColorChange,
+) -> Option<ClientBoundPacket> {
+	request_id.map(|request_id| ClientBoundPacket::CosmeticColorsSaved {
+		request_id,
+		cosmetic_id,
+		colors: change.stored,
+		active: change.active,
+	})
+}
+
+async fn announce_pet_play(
+	realtime: &RealtimeState,
+	player: Uuid,
+	play: PetPlay,
+	friends: &HashSet<Uuid>,
+) {
+	let connection_ids = realtime
+		.watchers
+		.read()
+		.await
+		.get(&player)
+		.map(|watchers| watchers.iter().copied().collect::<Vec<_>>())
+		.unwrap_or_default();
+
+	let mut connections = realtime.connections.write().await;
+	for connection_id in connection_ids {
+		if let Some(connection) = connections.get_mut(&connection_id) {
+			let _ = connection.tx.send(ClientBoundPacket::PlayerPetPreferencesChanged {
+				player,
+				interactions: play.allows_interactions(),
+				pet_play: play,
+				friends: pet_preferences::watcher_friends(
+					player,
+					play,
+					&connection.subscriptions,
+					connection.owner,
+					friends,
+				),
+			});
+		}
+	}
+}
+
+async fn publish_pet_preferences(
+	realtime: &RealtimeState,
+	player: Uuid,
+	play: PetPlay,
+	friends: &HashSet<Uuid>,
+) {
+	realtime
+		.player_runtime
+		.write()
+		.await
+		.entry(player)
+		.or_default()
+		.pet_play = play;
+	announce_pet_play(realtime, player, play, friends).await;
+}
+
+async fn pet_play_of(realtime: &RealtimeState, player: Uuid) -> PetPlay {
+	realtime
+		.player_runtime
+		.read()
+		.await
+		.get(&player)
+		.map(|runtime| runtime.pet_play)
+		.unwrap_or_default()
+}
+
+async fn pet_friends_of(state: &ApiState, player: Uuid, play: PetPlay) -> HashSet<Uuid> {
+	if play != PetPlay::Friends {
+		return HashSet::new();
+	}
+	match social::friends_of(&state.database, player).await {
+		Ok(friends) => friends,
+		Err(error) => {
+			warn!("Unable to load friends for pet play: {error}");
+			HashSet::new()
+		}
+	}
+}
+
+async fn change_pet_preferences<E, F, G>(
+	realtime: &RealtimeState,
+	owner: Uuid,
+	requested: PetPlay,
+	store: impl FnOnce(PetPlay) -> F,
+	friends: impl FnOnce(PetPlay) -> G,
+) -> Result<(), E>
+where
+	F: Future<Output = Result<(), E>>,
+	G: Future<Output = HashSet<Uuid>>,
+{
+	let _updates = realtime.player_updates.lock(owner).await;
+	let current = pet_play_of(realtime, owner).await;
+	let Some(play) = pet_preferences::plan_change(current, requested) else {
+		return Ok(());
+	};
+
+	store(play).await?;
+	let friends = friends(play).await;
+	publish_pet_preferences(realtime, owner, play, &friends).await;
+
+	Ok(())
+}
+
+async fn set_pet_preferences(
+	state: &ApiState,
+	player: &entities::user::Model,
+	requested: PetPlay,
+) -> Result<(), WebsocketError> {
+	change_pet_preferences(
+		&state.realtime,
+		player.minecraft_uuid,
+		requested,
+		|play| async move {
+			pet_preferences::store_play(&state.database, player.id, play)
+				.await
+				.map_err(WebsocketError::from)
+		},
+		|play| pet_friends_of(state, player.minecraft_uuid, play),
+	)
+	.await
 }
 
 pub(crate) async fn announce_presence(
@@ -994,7 +2128,7 @@ pub(crate) async fn broadcast_all(
 	}
 }
 
-async fn broadcast_to_watchers(
+pub(crate) async fn broadcast_to_watchers(
 	realtime: &RealtimeState,
 	player: Uuid,
 	mut make_packet: impl FnMut() -> ClientBoundPacket,
@@ -1015,60 +2149,148 @@ async fn broadcast_to_watchers(
 	}
 }
 
-async fn start_emote(
+pub(super) trait Clock {
+	fn now(&self) -> i64;
+}
+
+impl Clock for i64 {
+	fn now(&self) -> i64 {
+		*self
+	}
+}
+
+pub(super) struct SystemClock;
+
+impl Clock for SystemClock {
+	fn now(&self) -> i64 {
+		Utc::now().timestamp_millis()
+	}
+}
+
+pub(super) async fn start_emote(
 	realtime: &RealtimeState,
 	player: Uuid,
 	emote_id: i32,
-	started_at: i64,
-) {
-	realtime
-		.player_runtime
-		.write()
-		.await
-		.entry(player)
-		.or_default()
-		.active_emote = Some(ActiveEmote {
-		emote_id,
-		started_at,
-	});
+	emote: Option<EmoteInfo>,
+	clock: impl Clock,
+	anchor: Option<EmoteAnchor>,
+) -> i64 {
+	let _transition = realtime.emote_transitions.lock().await;
+	let started_at = clock.now();
+	let ended = {
+		let mut runtime = realtime.player_runtime.write().await;
+		let player_state = runtime.entry(player).or_default();
+		player_state.active_emote_definition = emote.clone();
+		let previous = player_state.active_emote.replace(ActiveEmote {
+			emote_id,
+			started_at,
+			anchor,
+			shared: None,
+			generation: realtime.next_emote_generation(),
+		});
+		let ended = previous.and_then(|active| active.shared);
+		if let Some(shared) = &ended {
+			release(&mut runtime, shared);
+		}
+		ended
+	};
+	if let Some(shared) = ended {
+		announce_stop(realtime, &shared).await;
+	}
 	broadcast_to_watchers(realtime, player, || ClientBoundPacket::PlayerEmoteStarted {
 		player,
 		emote_id,
 		start_time: Some(started_at),
+		anchor,
+		request_id: None,
+		emote: emote.clone(),
 	})
 	.await;
+	started_at
 }
 
-async fn stop_emote(realtime: &RealtimeState, player: Uuid, emote_id: Option<i32>) {
-	{
+fn emote_start_reply(
+	player: Uuid,
+	emote_id: i32,
+	started_at: i64,
+	anchor: Option<EmoteAnchor>,
+	request_id: Option<u64>,
+) -> Option<ClientBoundPacket> {
+	request_id.map(|request_id| ClientBoundPacket::PlayerEmoteStarted {
+		player,
+		emote_id,
+		start_time: Some(started_at),
+		anchor,
+		request_id: Some(request_id),
+		emote: None,
+	})
+}
+
+pub(super) async fn stop_emote(
+	realtime: &RealtimeState,
+	player: Uuid,
+	emote_id: Option<i32>,
+	start_time: Option<i64>,
+) {
+	let _transition = realtime.emote_transitions.lock().await;
+	let ended = {
 		let mut player_runtime = realtime.player_runtime.write().await;
 		let runtime = player_runtime.entry(player).or_default();
-		let active_id = runtime.active_emote.map(|emote| emote.emote_id);
-		if emote_id.is_some_and(|emote_id| active_id != Some(emote_id)) {
+		let active = runtime.active_emote;
+		let stale_id = emote_id
+			.is_some_and(|emote_id| active.map(|emote| emote.emote_id) != Some(emote_id));
+		let stale_start = start_time
+			.is_some_and(|start| active.map(|emote| emote.started_at) != Some(start));
+		if stale_id || stale_start {
 			return;
 		}
-		runtime.active_emote = None;
-	}
-	broadcast_to_watchers(realtime, player, || ClientBoundPacket::PlayerEmoteStopped {
-		player,
-	})
-	.await;
+		let shared = runtime.active_emote.take().and_then(|active| active.shared);
+		if let Some(shared) = &shared {
+			release(&mut player_runtime, shared);
+		}
+		shared
+	};
+	announce_ended(realtime, player, ended).await;
 }
 
-async fn end_emote_on_disconnect(realtime: &RealtimeState, player: Uuid) {
-	let ended = realtime
-		.player_runtime
-		.write()
-		.await
-		.get_mut(&player)
-		.and_then(|runtime| runtime.active_emote.take())
-		.is_some();
-	if ended {
-		broadcast_to_watchers(realtime, player, || {
-			ClientBoundPacket::PlayerEmoteStopped { player }
-		})
-		.await;
+async fn announce_ended(
+	realtime: &RealtimeState,
+	player: Uuid,
+	shared: Option<SharedEmote>,
+) {
+	match shared {
+		Some(shared) => announce_stop(realtime, &shared).await,
+		None => {
+			broadcast_to_watchers(realtime, player, || {
+				ClientBoundPacket::PlayerEmoteStopped { player }
+			})
+			.await;
+		}
 	}
+}
+
+pub(super) async fn end_emote_on_disconnect(
+	realtime: &RealtimeState,
+	player: Uuid,
+	departed: u64,
+) {
+	let _transition = realtime.emote_transitions.lock().await;
+	let ended = {
+		let mut player_runtime = realtime.player_runtime.write().await;
+		let ended = player_runtime.get_mut(&player).and_then(|runtime| {
+			runtime
+				.active_emote
+				.take_if(|active| active.generation < departed)
+		});
+		if let Some(shared) = ended.and_then(|active| active.shared) {
+			release(&mut player_runtime, &shared);
+		}
+		ended
+	};
+	if let Some(active) = ended {
+		announce_ended(realtime, player, active.shared).await;
+	}
+	cancel_requests_of(realtime, player, departed).await;
 }
 
 struct RequestError {
@@ -1100,6 +2322,7 @@ async fn handle_msg(
 	connection_id: ConnectionId,
 	msg: Result<Message, axum::Error>,
 ) -> Result<(), RequestError> {
+	let received_at = Utc::now().timestamp_millis();
 	let msg = msg.map_err(WebsocketError::from)?;
 
 	// Ignore control/keepalive frames. Ping/Pong carry an opaque payload (Ktor
@@ -1121,7 +2344,7 @@ async fn handle_msg(
 		});
 	}
 
-	handle_packet(socket, state, player, connection_id, parsed)
+	handle_packet(socket, state, player, connection_id, parsed, received_at)
 		.await
 		.map_err(|error| RequestError { error, request_id })
 }
@@ -1132,6 +2355,7 @@ async fn handle_packet(
 	player: &entities::user::Model,
 	connection_id: ConnectionId,
 	parsed: ServerBoundPacket,
+	received_at: i64,
 ) -> Result<(), WebsocketError> {
 	match parsed {
 		ServerBoundPacket::GetActiveCosmetics { players } => {
@@ -1149,36 +2373,101 @@ async fn handle_packet(
 			request_id,
 		} => {
 			enforce_max_players_per_request(&players)?;
-			let snapshot = subscribe(state, connection_id, players, request_id).await?;
+			let snapshot = subscribe(
+				state,
+				player,
+				connection_id,
+				players,
+				request_id,
+				received_at,
+			)
+			.await?;
 			send_packet(socket, snapshot).await?;
 		}
 		ServerBoundPacket::UnsubscribePlayers { players } => {
 			unsubscribe(state, connection_id, players).await;
 		}
 		ServerBoundPacket::SetEquippedCosmetic { slot, cosmetic_id } => {
-			if let Some(cosmetic_id) = cosmetic_id {
-				validate_cosmetic(state, player.id, &slot, cosmetic_id).await?;
+			let validate = async {
+				match cosmetic_id {
+					Some(cosmetic_id) => {
+						validate_cosmetic(state, player.id, &slot, cosmetic_id).await
+					}
+					None => Ok(()),
+				}
+			};
+			equip_under_rules(
+				&state.realtime,
+				validate,
+				publish_equipment_change(state, player.minecraft_uuid, slot.clone(), cosmetic_id),
+			)
+			.await?;
+		}
+		ServerBoundPacket::SetParticleColor { color, request_id } => {
+			if state.color_limit.check(player.id).await.is_some() {
+				return Err(WebsocketError::RateLimited);
 			}
-
-			publish_equipment_change(state, player.minecraft_uuid, slot, cosmetic_id)
-				.await;
+			publish_particle_color_change(state, player, color).await?;
+			if let Some(reply) = particle_color_saved_reply(request_id, color) {
+				send_packet(socket, reply).await?;
+			}
 		}
-		ServerBoundPacket::SetParticleColor { color } => {
-			publish_particle_color_change(state, player.minecraft_uuid, color).await;
+		ServerBoundPacket::SetCosmeticColors {
+			cosmetic_id,
+			colors,
+			active,
+			request_id,
+		} => {
+			if state.color_limit.check(player.id).await.is_some() {
+				return Err(WebsocketError::RateLimited);
+			}
+			let change =
+				set_cosmetic_colors(state, player, cosmetic_id, colors, active).await?;
+			if let Some(reply) = cosmetic_colors_saved_reply(request_id, cosmetic_id, change) {
+				send_packet(socket, reply).await?;
+			}
 		}
-		ServerBoundPacket::PlayEmote { emote_id } => {
-			validate_emote(state, player.id, emote_id).await?;
+		ServerBoundPacket::SetPetPreferences { interactions } => {
+			if state.pet_preference_limit.check(player.id).await.is_some() {
+				return Err(WebsocketError::RateLimited);
+			}
+			set_pet_preferences(state, player, interactions.setting()).await?;
+		}
+		ServerBoundPacket::PlayEmote {
+			emote_id,
+			anchor,
+			request_id,
+		} => {
+			let anchor = anchor
+				.map(|anchor| anchor.checked().ok_or(WebsocketError::InvalidEmoteAnchor))
+				.transpose()?;
+			let emote = validate_emote(state, player.id, emote_id).await?;
 
-			start_emote(
+			let started_at = start_emote(
 				&state.realtime,
 				player.minecraft_uuid,
 				emote_id,
-				Utc::now().timestamp_millis(),
+				emote,
+				SystemClock,
+				anchor,
 			)
 			.await;
+			if let Some(reply) = emote_start_reply(
+				player.minecraft_uuid,
+				emote_id,
+				started_at,
+				anchor,
+				request_id,
+			) {
+				send_packet(socket, reply).await?;
+			}
 		}
-		ServerBoundPacket::StopEmote { emote_id } => {
-			stop_emote(&state.realtime, player.minecraft_uuid, emote_id).await;
+		ServerBoundPacket::StopEmote {
+			emote_id,
+			start_time,
+		} => {
+			stop_emote(&state.realtime, player.minecraft_uuid, emote_id, start_time)
+				.await;
 		}
 		ServerBoundPacket::SetPartyState {
 			state: member_state,
@@ -1233,6 +2522,67 @@ async fn handle_packet(
 			crate::api::v1::party::reply_to_ping(state, player, &id, &owner, &reply)
 				.await?;
 		}
+		ServerBoundPacket::SharedEmoteRequest { emote_id, target, .. } => {
+			if state.shared_emote_limit.check(player.id).await.is_some() {
+				return Err(WebsocketError::RateLimited);
+			}
+			let gate = DatabaseGate {
+				state,
+				player_id: player.id,
+			};
+			let opened = shared_emote::request(
+				&state.realtime,
+				&gate,
+				player.minecraft_uuid,
+				target,
+				emote_id,
+				SystemClock,
+			)
+			.await?;
+			if let Some((request_id, expires_at)) = opened {
+				shared_emote::expire_later(&state.realtime, request_id, expires_at);
+			}
+		}
+		ServerBoundPacket::SharedEmoteResponse { request_id, accept } => {
+			let accepted = shared_emote::respond(
+				&state.realtime,
+				player.minecraft_uuid,
+				request_id,
+				accept,
+				Utc::now().timestamp_millis(),
+			)
+			.await?;
+			if let Some((request_id, expires_at)) = accepted {
+				shared_emote::expire_later(&state.realtime, request_id, expires_at);
+			}
+		}
+		ServerBoundPacket::SharedEmoteStart { request_id, anchor } => {
+			let gate = DatabaseGate {
+				state,
+				player_id: player.id,
+			};
+			shared_emote::start(
+				&state.realtime,
+				&gate,
+				player.minecraft_uuid,
+				request_id,
+				anchor,
+				SystemClock,
+			)
+			.await?;
+		}
+		ServerBoundPacket::SharedEmoteStop => {
+			shared_emote::stop(&state.realtime, player.minecraft_uuid).await;
+		}
+		ServerBoundPacket::SharedEmoteCancel { request_id } => {
+			shared_emote::cancel(
+				&state.realtime,
+				player.minecraft_uuid,
+				request_id,
+				Utc::now().timestamp_millis(),
+			)
+			.await;
+		}
 	}
 
 	Ok(())
@@ -1267,27 +2617,18 @@ async fn endpoint(
 	// connection unless the server picks it back.
 	ws.protocols(["bearer"]).on_upgrade(async move |mut socket| {
 		let (tx, mut rx) = mpsc::unbounded_channel();
-		let equipped = match load_equipped(&state, player.id).await {
-			Ok(equipped) => equipped,
+		let connection_id = match register_connection(&state, &player, kind, access, tx).await {
+			Ok(connection_id) => connection_id,
 			Err(error) => {
 				let _ = send_packet(&mut socket, error_packet(error, None)).await;
 				return;
 			}
 		};
-		let connection_id = register_connection(
-			&state,
-			player.id,
-			player.minecraft_uuid,
-			kind,
-			tx,
-			equipped,
-			player.particle_color,
-			player.status_override,
-		)
-		.await;
 
+		let retired = state.realtime.socket_retirements.watch(connection_id);
 		loop {
 			let result = tokio::select! {
+				() = retired.notified() => break,
 				msg = socket.recv() => {
 					let Some(msg) = msg else {
 						break;
@@ -1302,7 +2643,12 @@ async fn endpoint(
 					let Some(packet) = packet else {
 						break;
 					};
-					send_packet(&mut socket, packet).await.map_err(RequestError::from)
+					tokio::select! {
+						written = write_confirmed(packet, |packet| send_packet(&mut socket, packet)) => {
+							written.map_err(RequestError::from)
+						}
+						() = retired.notified() => break,
+					}
 				}
 			};
 
@@ -1321,6 +2667,9 @@ async fn endpoint(
 			}
 		}
 
+		rx.close();
+		drop(rx);
+		state.realtime.socket_retirements.forget(connection_id);
 		unregister_connection(&state, connection_id).await;
 	})
 }
@@ -1359,289 +2708,601 @@ fn listen_as_delegate(state: ApiState, owner: Uuid, ws: WebSocketUpgrade) -> Res
 
 #[cfg(test)]
 mod tests {
-	use std::collections::{HashMap, HashSet};
+	use std::{
+		collections::{BTreeMap, HashMap, HashSet},
+		future::Future,
+		sync::{
+			Arc, Mutex,
+			atomic::{AtomicBool, Ordering},
+		},
+	};
 
-	use tokio::sync::mpsc;
+	use chrono::Utc;
+	use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
+	use tokio::{
+		sync::{Notify, mpsc, oneshot},
+		task::yield_now,
+	};
 	use uuid::Uuid;
 
 	use super::{
-		ActiveEmote, ClientBoundPacket, ConnectionId, PlayerRuntimeState,
-		RealtimeConnection, RealtimeState, drop_watchers, end_emote_on_disconnect,
-		read_runtime, shrink_map_if_sparse, shrink_set_if_sparse, start_emote,
-		stop_emote, watch_players,
+		ActiveEmote, ClientBoundPacket, ConnectionId, EmoteAnchor, PetPlay, PlayerRuntimeState,
+		RealtimeConnection, RealtimeState, attach_connection, change_pet_preferences,
+		drop_watchers, emote_definitions_for, empty_snapshot, end_emote_on_disconnect,
+		equip_under_rules, last_game_connection_closed, pet_play_of, prune_player_runtime,
+		read_runtime, remember_emote_definition, reslot_under_rules, seed_runtime,
+		send_to_owner_connections, send_to_realtime_owner, shrink_map_if_sparse,
+		shrink_set_if_sparse, snapshot_players, stale_slots, stamp_send_time, start_emote,
+		stop_emote, under_slot_rules, unwatch_on_failure, watch_players, write_confirmed,
 	};
-	use crate::api::v0::account::ClientKind;
+	use crate::api::v0::{
+		account::{ClientKind, TokenAccess},
+		bonuses::BonusRef,
+		cosmetics::{CachedAssetInfo, EmoteInfo},
+		websocket::structs::WriteReceipt,
+	};
 
-	async fn watch(
-		realtime: &RealtimeState,
-		player: Uuid,
-	) -> mpsc::UnboundedReceiver<ClientBoundPacket> {
+	type Rx = mpsc::UnboundedReceiver<ClientBoundPacket>;
+
+	const LEDGE: EmoteAnchor = EmoteAnchor { x: 10.5, y: 70.0, z: -4.25, yaw: 90.0 };
+
+	fn emote_info(id: i32, hash: &str) -> EmoteInfo {
+		let (name, url) = (format!("Emote {id}"), Some(format!("https://objects.example/emotes/{hash}.zip")));
+		EmoteInfo { id, name, url, cached_info: CachedAssetInfo { hash: hash.to_owned() } }
+	}
+
+	fn connection_with(owner: Uuid, kind: ClientKind, access: TokenAccess) -> (RealtimeConnection, Rx) {
 		let (tx, rx) = mpsc::unbounded_channel();
-		let connection_id = Uuid::new_v4();
-		realtime.connections.write().await.insert(
-			connection_id,
-			RealtimeConnection {
-				owner: Uuid::new_v4(),
-				tx,
-				subscriptions: HashSet::from([player]),
-				kind: ClientKind::Game,
-			},
-		);
-		realtime
-			.watchers
-			.write()
-			.await
-			.entry(player)
-			.or_default()
-			.insert(connection_id);
+		let subscriptions = HashSet::new();
+		(RealtimeConnection { owner, tx, subscriptions, kind, access }, rx)
+	}
+
+	fn connection_of(owner: Uuid, kind: ClientKind) -> RealtimeConnection {
+		connection_with(owner, kind, TokenAccess::Player).0
+	}
+
+	async fn connect(rt: &RealtimeState, owner: Uuid) -> (ConnectionId, Rx) {
+		let (connection, rx) = connection_with(owner, ClientKind::Game, TokenAccess::Player);
+		let id = Uuid::new_v4();
+		rt.connections.write().await.insert(id, connection);
+		(id, rx)
+	}
+
+	async fn watch_as(rt: &RealtimeState, owner: Uuid, players: &[Uuid]) -> Rx {
+		let (id, rx) = connect(rt, owner).await;
+		rt.connections.write().await.get_mut(&id).unwrap().subscriptions.extend(players);
+		let mut watchers = rt.watchers.write().await;
+		for player in players {
+			watchers.entry(*player).or_default().insert(id);
+		}
 		rx
 	}
 
-	async fn active_emote(realtime: &RealtimeState, player: Uuid) -> Option<ActiveEmote> {
-		realtime
-			.player_runtime
-			.read()
-			.await
-			.get(&player)
-			.and_then(|runtime| runtime.active_emote)
+	async fn watch(rt: &RealtimeState, player: Uuid) -> Rx {
+		watch_as(rt, Uuid::new_v4(), &[player]).await
+	}
+
+	fn drain(rx: &mut Rx) -> Vec<ClientBoundPacket> {
+		std::iter::from_fn(|| rx.try_recv().ok()).collect()
+	}
+
+	async fn active_emote(rt: &RealtimeState, player: Uuid) -> Option<ActiveEmote> {
+		rt.player_runtime.read().await.get(&player)?.active_emote
+	}
+
+	async fn anchor_in_snapshot(rt: &RealtimeState, player: Uuid) -> Option<EmoteAnchor> {
+		let snapshot = read_runtime(&*rt.player_runtime.read().await, &[player]);
+		snapshot.active_emote_anchors.get(&player).copied()
+	}
+
+	async fn wear(rt: &RealtimeState, player: Uuid, slots: HashMap<BodySlot, i32>) {
+		rt.player_runtime.write().await.entry(player).or_default().equipped.extend(slots);
+	}
+
+	async fn settle() {
+		for _ in 0..64 {
+			yield_now().await;
+		}
+	}
+
+	fn pause() -> (oneshot::Receiver<()>, oneshot::Sender<()>, impl Future<Output = ()> + Send + 'static) {
+		let (reached_tx, reached) = oneshot::channel();
+		let (resume, resumed) = oneshot::channel::<()>();
+		let hook = async move {
+			let _ = reached_tx.send(());
+			let _ = resumed.await;
+		};
+		(reached, resume, hook)
 	}
 
 	#[tokio::test]
-	async fn records_and_broadcasts_emote_start_time() {
-		let realtime = RealtimeState::default();
-		let player = Uuid::new_v4();
-		let mut rx = watch(&realtime, player).await;
+	async fn emote_definitions_follow_the_revision_each_player_started() {
+		let rt = RealtimeState::default();
+		let (first, second, idle) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		let (original, replaced) = (emote_info(7, "old"), emote_info(7, "new"));
+		remember_emote_definition(&rt, EmoteInfo { name: "Stale".to_owned(), ..original.clone() }).await;
+		remember_emote_definition(&rt, emote_info(9, "idle")).await;
+		let mut watcher = watch(&rt, first).await;
 
-		start_emote(&realtime, player, 7, 1_700_000_000_000).await;
+		start_emote(&rt, first, 7, Some(original.clone()), 1, None).await;
+		assert!(matches!(
+			watcher.try_recv(),
+			Ok(ClientBoundPacket::PlayerEmoteStarted { emote: Some(emote), .. }) if emote == original
+		));
+		remember_emote_definition(&rt, replaced.clone()).await;
+		start_emote(&rt, second, 7, Some(replaced.clone()), 2, None).await;
 
-		assert_eq!(
-			active_emote(&realtime, player).await,
-			Some(ActiveEmote {
-				emote_id: 7,
-				started_at: 1_700_000_000_000
-			})
-		);
+		let snapshot = read_runtime(&*rt.player_runtime.read().await, &[first, second, idle]);
+		let revisions = snapshot.active_emote_revisions;
+		let (definitions, per_player) = emote_definitions_for(&rt, &snapshot.active_emotes, revisions).await;
+		assert_eq!(definitions, HashMap::from([(7, replaced)]));
+		assert_eq!(per_player, HashMap::from([(first, original)]));
+	}
+
+	#[tokio::test]
+	async fn state_published_before_a_slot_is_removed_is_cleared_with_it() {
+		for racer in ["equip", "outfit or snapshot", "connection"] {
+			let rt = RealtimeState::default();
+			let (player, kept) = (Uuid::new_v4(), Uuid::new_v4());
+			wear(&rt, kept, HashMap::from([(BodySlot::Hat, 5)])).await;
+			let mut watcher = watch(&rt, player).await;
+			let (reached, resume, hook) = pause();
+			let worn = HashMap::from([(BodySlot::Backpack, 5), (BodySlot::Hat, 6)]);
+			let task = tokio::spawn({
+				let rt = rt.clone();
+				async move {
+					match racer {
+						"equip" => {
+							let validate = async {
+								hook.await;
+								Ok::<_, ()>(())
+							};
+							equip_under_rules(&rt, validate, wear(&rt, player, worn)).await.unwrap();
+						}
+						"connection" => {
+							let load = async {
+								hook.await;
+								Ok::<_, ()>(PlayerRuntimeState { equipped: worn, ..Default::default() })
+							};
+							let connection = connection_of(player, ClientKind::Game);
+							assert!(attach_connection(&rt, Uuid::new_v4(), connection, load).await.is_ok());
+						}
+						_ => {
+							under_slot_rules(&rt, async {
+								hook.await;
+								wear(&rt, player, worn).await;
+							})
+							.await
+						}
+					}
+				}
+			});
+			reached.await.unwrap();
+
+			let reslot = tokio::spawn({
+				let rt = rt.clone();
+				async move { reslot_under_rules(&rt, 5, &[BodySlot::Hat], async { Ok::<_, ()>(()) }).await }
+			});
+			settle().await;
+			assert!(!reslot.is_finished(), "{racer}");
+			let _ = resume.send(());
+			task.await.unwrap();
+			let ((), cleared) = reslot.await.unwrap().unwrap();
+
+			assert_eq!(cleared, vec![player], "{racer}");
+			let runtime = rt.player_runtime.read().await;
+			assert_eq!(runtime[&player].equipped, HashMap::from([(BodySlot::Hat, 6)]), "{racer}");
+			assert_eq!(runtime[&player].live, racer == "connection");
+			assert_eq!(runtime[&kept].equipped, HashMap::from([(BodySlot::Hat, 5)]));
+			assert!(drain(&mut watcher).iter().any(|packet| matches!(packet,
+				ClientBoundPacket::PlayerCosmeticEquipped { slot: BodySlot::Backpack, cosmetic_id: None, .. }
+			)), "{racer}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_watch_cannot_land_between_a_prune_check_and_its_removal() {
+		let rt = RealtimeState::default();
+		let (viewer, watched) = (Uuid::new_v4(), Uuid::new_v4());
+		rt.player_runtime.write().await.insert(watched, PlayerRuntimeState::default());
+		let (connection_id, _rx) = connect(&rt, viewer).await;
+		let held = rt.player_runtime.read().await;
+
+		let prune = tokio::spawn({
+			let rt = rt.clone();
+			async move { prune_player_runtime(&rt, vec![watched]).await }
+		});
+		settle().await;
+		let watching = tokio::spawn({
+			let rt = rt.clone();
+			async move { watch_players(&rt, connection_id, vec![watched]).await }
+		});
+		settle().await;
+		assert!(!watching.is_finished());
+
+		drop(held);
+		prune.await.unwrap();
+		assert_eq!(watching.await.unwrap(), Some((vec![watched], Vec::new())));
+		assert!(!rt.player_runtime.read().await.contains_key(&watched));
+		assert!(rt.watchers.read().await[&watched].contains(&connection_id));
+	}
+
+	#[tokio::test]
+	async fn a_connection_attaching_during_a_prune_keeps_its_live_state() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		wear(&rt, owner, HashMap::from([(BodySlot::Hat, 1)])).await;
+		let held = rt.player_runtime.read().await;
+
+		let prune = tokio::spawn({
+			let rt = rt.clone();
+			async move { prune_player_runtime(&rt, vec![owner]).await }
+		});
+		settle().await;
+		let attach = tokio::spawn({
+			let rt = rt.clone();
+			async move {
+				let equipped = HashMap::from([(BodySlot::Hat, 2)]);
+				let load = async { Ok::<_, ()>(PlayerRuntimeState { equipped, ..Default::default() }) };
+				let connection = connection_of(owner, ClientKind::Game);
+				attach_connection(&rt, Uuid::new_v4(), connection, load).await.is_ok()
+			}
+		});
+		settle().await;
+
+		drop(held);
+		prune.await.unwrap();
+		assert!(attach.await.unwrap());
+		let runtime = rt.player_runtime.read().await;
+		assert!(runtime[&owner].live);
+		assert_eq!(runtime[&owner].equipped, HashMap::from([(BodySlot::Hat, 2)]));
+	}
+
+	#[tokio::test]
+	async fn private_colours_skip_delegates_and_staff_answering_as_the_owner() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		let mut receivers = Vec::new();
+		for access in [TokenAccess::Player, TokenAccess::SpecialChat] {
+			let (connection, rx) = connection_with(owner, ClientKind::Game, access);
+			let id = Uuid::new_v4();
+			rt.connections.write().await.insert(id, connection);
+			rt.connections_by_owner.write().await.entry(owner).or_default().insert(id);
+			receivers.push(rx);
+		}
+		let (tx, delegate) = mpsc::unbounded_channel();
+		rt.delegate_listeners.write().await.insert(owner, HashMap::from([(Uuid::new_v4(), tx)]));
+		receivers.push(delegate);
+		let packet = || ClientBoundPacket::PlayerColorsChanged { player: owner, cosmetic_id: 5, colors: None };
+
+		send_to_owner_connections(&rt, owner, packet).await;
+		let got = receivers.iter_mut().map(|rx| rx.try_recv().is_ok()).collect::<Vec<_>>();
+		assert_eq!(got, [true, false, false]);
+
+		send_to_realtime_owner(&rt, owner, packet).await;
+		let got = receivers.iter_mut().map(|rx| rx.try_recv().is_ok()).collect::<Vec<_>>();
+		assert_eq!(got, [true, true, true]);
+	}
+
+	#[test]
+	fn snapshots_restamp_only_the_send_time() {
+		let before = Utc::now().timestamp_millis();
+		let mut snapshot = empty_snapshot(Vec::new(), Some(1), 1_700_000_000_000);
+		let ClientBoundPacket::SubscriptionSnapshot { server_time, .. } = &mut snapshot else { unreachable!() };
+		assert!(*server_time >= before);
+		*server_time = 0;
+		stamp_send_time(&mut snapshot);
+		let after = Utc::now().timestamp_millis();
+		assert!(matches!(snapshot, ClientBoundPacket::SubscriptionSnapshot {
+			server_received_time: 1_700_000_000_000, server_time, saved_colors: None, saved_colors_active: None, ..
+		} if (before..=after).contains(&server_time)));
+	}
+
+	#[tokio::test]
+	async fn starting_an_emote_records_and_broadcasts_it() {
+		let rt = RealtimeState::default();
+		let players: [Uuid; 6] = std::array::from_fn(|_| Uuid::new_v4());
+		let [player, plain, idle, quiet, picky, unknown] = players;
+		let (connection_id, mut rx) = connect(&rt, player).await;
+		watch_players(&rt, connection_id, vec![player]).await;
+
+		start_emote(&rt, player, 7, None, 1_700_000_000_000, Some(LEDGE)).await;
+		start_emote(&rt, plain, 8, None, 2, None).await;
+		{
+			let mut runtime = rt.player_runtime.write().await;
+			runtime.entry(idle).or_default();
+			runtime.entry(quiet).or_default().pet_play = PetPlay::Off;
+			runtime.entry(picky).or_default().pet_play = PetPlay::Friends;
+		}
+
+		let anchor = Some(LEDGE);
+		let expected = ActiveEmote { emote_id: 7, started_at: 1_700_000_000_000, anchor, shared: None, generation: 1 };
+		assert_eq!(active_emote(&rt, player).await, Some(expected));
 		assert!(matches!(
 			rx.try_recv(),
 			Ok(ClientBoundPacket::PlayerEmoteStarted {
 				player: sent,
 				emote_id: 7,
 				start_time: Some(1_700_000_000_000),
-			}) if sent == player
+				anchor: Some(anchor),
+				request_id: None,
+				emote: None,
+			}) if sent == player && anchor == LEDGE
 		));
-	}
-
-	#[test]
-	fn snapshot_carries_emote_start_times() {
-		let (dancing, idle, unknown) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-		let runtime = HashMap::from([
-			(
-				dancing,
-				PlayerRuntimeState {
-					active_emote: Some(ActiveEmote {
-						emote_id: 7,
-						started_at: 1_700_000_000_000,
-					}),
-					..Default::default()
-				},
-			),
-			(idle, PlayerRuntimeState::default()),
-		]);
-
-		let snapshot = read_runtime(&runtime, &[dancing, idle, unknown]);
-
-		assert_eq!(snapshot.active_emotes, HashMap::from([(dancing, 7)]));
-		assert_eq!(
-			snapshot.active_emote_starts,
-			HashMap::from([(dancing, 1_700_000_000_000)])
-		);
+		let snapshot = read_runtime(&*rt.player_runtime.read().await, &players);
+		assert_eq!(snapshot.active_emotes, HashMap::from([(player, 7), (plain, 8)]));
+		assert_eq!(snapshot.active_emote_starts, HashMap::from([(player, 1_700_000_000_000), (plain, 2)]));
+		assert_eq!(snapshot.active_emote_anchors, HashMap::from([(player, LEDGE)]));
+		assert_eq!(snapshot.pet_interactions_off, vec![quiet]);
 		assert_eq!(snapshot.missing, vec![unknown]);
 		assert!(snapshot.equipped.contains_key(&idle));
 	}
 
 	#[tokio::test]
-	async fn stop_with_matching_emote_id_clears() {
-		let realtime = RealtimeState::default();
-		let player = Uuid::new_v4();
-		start_emote(&realtime, player, 7, 1).await;
-		let mut rx = watch(&realtime, player).await;
+	async fn stops_only_end_the_run_they_name() {
+		type Stop = Option<(Option<i32>, Option<i64>)>;
+		let cases: [(&[(i32, i64)], Stop, Option<(i32, i64)>); 10] = [
+			(&[(7, 1)], Some((Some(7), None)), None),
+			(&[(7, 1)], Some((None, None)), None),
+			(&[(7, 1), (8, 2)], Some((Some(7), None)), Some((8, 2))),
+			(&[(7, 1), (7, 2)], Some((Some(7), Some(1))), Some((7, 2))),
+			(&[(7, 1), (7, 2)], Some((Some(7), Some(2))), None),
+			(&[(7, 5)], Some((None, Some(4))), Some((7, 5))),
+			(&[(7, 5)], Some((None, Some(5))), None),
+			(&[], Some((Some(7), None)), None),
+			(&[(7, 1)], None, None),
+			(&[], None, None),
+		];
+		for (starts, stop, left) in cases {
+			let rt = RealtimeState::default();
+			let player = Uuid::new_v4();
+			rt.player_runtime.write().await.entry(player).or_default();
+			for (index, (emote, at)) in starts.iter().enumerate() {
+				start_emote(&rt, player, *emote, None, *at, (index == 0).then_some(LEDGE)).await;
+			}
+			let mut rx = watch(&rt, player).await;
 
-		stop_emote(&realtime, player, Some(7)).await;
+			match stop {
+				Some((emote_id, start_time)) => stop_emote(&rt, player, emote_id, start_time).await,
+				None => end_emote_on_disconnect(&rt, player, rt.next_emote_generation()).await,
+			}
 
-		assert_eq!(active_emote(&realtime, player).await, None);
-		assert!(matches!(
-			rx.try_recv(),
-			Ok(ClientBoundPacket::PlayerEmoteStopped { player: sent }) if sent == player
-		));
+			let active = active_emote(&rt, player).await;
+			let case = format!("{starts:?} {stop:?}");
+			assert_eq!(active.map(|active| (active.emote_id, active.started_at)), left, "{case}");
+			let anchored = left.filter(|left| Some(left) == starts.first()).map(|_| LEDGE);
+			assert_eq!(anchor_in_snapshot(&rt, player).await, anchored, "{case}");
+			let stopped = matches!(
+				rx.try_recv(),
+				Ok(ClientBoundPacket::PlayerEmoteStopped { player: sent }) if sent == player
+			);
+			assert_eq!(stopped, !starts.is_empty() && left.is_none(), "{case}");
+		}
 	}
 
 	#[tokio::test]
-	async fn stop_with_stale_emote_id_is_ignored() {
-		let realtime = RealtimeState::default();
-		let player = Uuid::new_v4();
-		start_emote(&realtime, player, 7, 1).await;
-		start_emote(&realtime, player, 8, 2).await;
-		let mut rx = watch(&realtime, player).await;
-
-		stop_emote(&realtime, player, Some(7)).await;
-
-		assert_eq!(
-			active_emote(&realtime, player).await,
-			Some(ActiveEmote {
-				emote_id: 8,
-				started_at: 2
-			})
-		);
-		assert!(rx.try_recv().is_err());
-	}
-
-	#[tokio::test]
-	async fn stop_with_emote_id_and_nothing_active_is_ignored() {
-		let realtime = RealtimeState::default();
-		let player = Uuid::new_v4();
-		let mut rx = watch(&realtime, player).await;
-
-		stop_emote(&realtime, player, Some(7)).await;
-
-		assert_eq!(active_emote(&realtime, player).await, None);
-		assert!(rx.try_recv().is_err());
-	}
-
-	#[tokio::test]
-	async fn stop_without_emote_id_clears() {
-		let realtime = RealtimeState::default();
-		let player = Uuid::new_v4();
-		start_emote(&realtime, player, 7, 1).await;
-		let mut rx = watch(&realtime, player).await;
-
-		stop_emote(&realtime, player, None).await;
-
-		assert_eq!(active_emote(&realtime, player).await, None);
-		assert!(matches!(
-			rx.try_recv(),
-			Ok(ClientBoundPacket::PlayerEmoteStopped { player: sent }) if sent == player
-		));
-	}
-
-	async fn connect(
-		realtime: &RealtimeState,
-		owner: Uuid,
-	) -> (ConnectionId, mpsc::UnboundedReceiver<ClientBoundPacket>) {
-		let (tx, rx) = mpsc::unbounded_channel();
-		let connection_id = Uuid::new_v4();
-		realtime.connections.write().await.insert(
-			connection_id,
-			RealtimeConnection {
-				owner,
-				tx,
-				subscriptions: HashSet::new(),
-				kind: ClientKind::Game,
-			},
-		);
-		(connection_id, rx)
-	}
-
-	#[tokio::test]
-	async fn partymate_subscribing_mid_emote_gets_its_start_and_later_stop() {
-		let realtime = RealtimeState::default();
+	async fn subscribing_mid_emote_snapshots_it_once_and_hears_the_stop() {
+		let rt = RealtimeState::default();
 		let (viewer, dancer) = (Uuid::new_v4(), Uuid::new_v4());
-		start_emote(&realtime, dancer, 7, 1_700_000_000_000).await;
-		let (connection_id, mut rx) = connect(&realtime, viewer).await;
+		assert_eq!(watch_players(&rt, Uuid::new_v4(), vec![dancer]).await, None);
+		assert!(rt.watchers.read().await.is_empty());
+		start_emote(&rt, dancer, 7, None, 1_700_000_000_000, None).await;
+		let (connection_id, mut rx) = connect(&rt, viewer).await;
 
-		let (newly_subscribed, rejected) =
-			watch_players(&realtime, connection_id, vec![dancer, dancer])
-				.await
-				.expect("connection should exist");
-		let snapshot =
-			read_runtime(&*realtime.player_runtime.read().await, &newly_subscribed);
-
-		assert_eq!(newly_subscribed, vec![dancer]);
-		assert!(rejected.is_empty());
+		let (newly, rejected) = watch_players(&rt, connection_id, vec![dancer, dancer]).await.unwrap();
+		let snapshot = read_runtime(&*rt.player_runtime.read().await, &newly);
+		assert_eq!((newly, rejected), (vec![dancer], Vec::new()));
 		assert_eq!(snapshot.active_emotes, HashMap::from([(dancer, 7)]));
-		assert_eq!(
-			snapshot.active_emote_starts,
-			HashMap::from([(dancer, 1_700_000_000_000)])
-		);
+		assert_eq!(snapshot.active_emote_starts, HashMap::from([(dancer, 1_700_000_000_000)]));
+		let again = watch_players(&rt, connection_id, vec![dancer]).await;
+		assert_eq!(again, Some((Vec::new(), Vec::new())));
 
-		stop_emote(&realtime, dancer, Some(7)).await;
-
+		stop_emote(&rt, dancer, Some(7), None).await;
 		assert!(matches!(
 			rx.try_recv(),
 			Ok(ClientBoundPacket::PlayerEmoteStopped { player: sent }) if sent == dancer
 		));
 	}
 
-	#[tokio::test]
-	async fn resubscribing_reports_nothing_new() {
-		let realtime = RealtimeState::default();
-		let dancer = Uuid::new_v4();
-		let (connection_id, _rx) = connect(&realtime, Uuid::new_v4()).await;
-
-		watch_players(&realtime, connection_id, vec![dancer]).await;
-		let again = watch_players(&realtime, connection_id, vec![dancer]).await;
-
-		assert_eq!(again, Some((Vec::new(), Vec::new())));
+	async fn change_pets(rt: &RealtimeState, owner: Uuid, requested: PetPlay, stored: &Arc<Mutex<Vec<PetPlay>>>) {
+		let stored = stored.clone();
+		let store = |play| async move {
+			yield_now().await;
+			stored.lock().unwrap().push(play);
+			Ok::<_, ()>(())
+		};
+		change_pet_preferences(rt, owner, requested, store, |_| async { HashSet::new() }).await.unwrap();
 	}
 
 	#[tokio::test]
-	async fn watching_needs_a_live_connection() {
-		let realtime = RealtimeState::default();
+	async fn a_pet_preference_change_waits_for_a_running_update() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		let stored = Arc::new(Mutex::new(Vec::new()));
+		let update = rt.player_updates.lock(owner).await;
 
-		let result = watch_players(&realtime, Uuid::new_v4(), vec![Uuid::new_v4()]).await;
+		let change = tokio::spawn({
+			let (rt, stored) = (rt.clone(), stored.clone());
+			async move { change_pets(&rt, owner, PetPlay::Off, &stored).await }
+		});
+		settle().await;
+		assert!(stored.lock().unwrap().is_empty());
+		assert_eq!(pet_play_of(&rt, owner).await, PetPlay::Everyone);
 
-		assert_eq!(result, None);
-		assert!(realtime.watchers.read().await.is_empty());
+		drop(update);
+		change.await.unwrap();
+		assert_eq!(*stored.lock().unwrap(), vec![PetPlay::Off]);
+		assert_eq!(pet_play_of(&rt, owner).await, PetPlay::Off);
 	}
 
 	#[tokio::test]
-	async fn player_watching_itself_receives_its_own_emote() {
-		let realtime = RealtimeState::default();
+	async fn concurrent_pet_preference_changes_keep_the_latest_choice() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		let stored = Arc::new(Mutex::new(Vec::new()));
+		change_pets(&rt, owner, PetPlay::Off, &stored).await;
+		stored.lock().unwrap().clear();
+		let (storing, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+		let first = tokio::spawn({
+			let (rt, stored, storing, release) = (rt.clone(), stored.clone(), storing.clone(), release.clone());
+			async move {
+				let store = |play| async move {
+					storing.notify_one();
+					release.notified().await;
+					stored.lock().unwrap().push(play);
+					Ok::<_, ()>(())
+				};
+				change_pet_preferences(&rt, owner, PetPlay::Friends, store, |_| async { HashSet::new() }).await
+			}
+		});
+		storing.notified().await;
+
+		let second = tokio::spawn({
+			let (rt, stored) = (rt.clone(), stored.clone());
+			async move { change_pets(&rt, owner, PetPlay::Off, &stored).await }
+		});
+		settle().await;
+		assert!(stored.lock().unwrap().is_empty());
+
+		release.notify_one();
+		first.await.unwrap().unwrap();
+		second.await.unwrap();
+		assert_eq!(*stored.lock().unwrap(), vec![PetPlay::Friends, PetPlay::Off]);
+		assert_eq!(pet_play_of(&rt, owner).await, PetPlay::Off);
+	}
+
+	#[test]
+	fn a_connection_seeds_state_without_losing_newer_live_state() {
 		let player = Uuid::new_v4();
-		let (connection_id, mut rx) = connect(&realtime, player).await;
-		watch_players(&realtime, connection_id, vec![player]).await;
+		let mut runtime = HashMap::new();
+		let from_db = PlayerRuntimeState { particle_color: Some(0x33), pet_play: PetPlay::Off, ..Default::default() };
+		assert!(seed_runtime(&mut runtime, player, from_db).is_none());
+		assert_eq!((runtime[&player].particle_color, runtime[&player].pet_play), (Some(0x33), PetPlay::Off));
+		assert!(runtime[&player].live);
 
-		start_emote(&realtime, player, 7, 1_700_000_000_000).await;
+		let live = PlayerRuntimeState {
+			equipped: HashMap::from([(BodySlot::Hat, 4)]),
+			particle_color: Some(0x11),
+			colors: HashMap::from([(4, BTreeMap::from([("fur".to_owned(), 0x22)]))]),
+			pet_play: PetPlay::Friends,
+			live: true,
+			..Default::default()
+		};
+		let mut runtime = HashMap::from([(player, live.clone())]);
+		let offline = PlayerRuntimeState { status_override: Some(PlayerStatus::Offline), ..Default::default() };
+		assert!(seed_runtime(&mut runtime, player, offline).is_none());
+		let kept = &runtime[&player];
+		assert_eq!((&kept.equipped, kept.particle_color, &kept.colors), (&live.equipped, live.particle_color, &live.colors));
+		assert_eq!((kept.pet_play, kept.status_override), (PetPlay::Friends, Some(PlayerStatus::Offline)));
 
-		assert!(matches!(
-			rx.try_recv(),
-			Ok(ClientBoundPacket::PlayerEmoteStarted {
-				player: sent,
-				emote_id: 7,
-				start_time: Some(1_700_000_000_000),
-			}) if sent == player
-		));
+		let bonuses = vec![BonusRef { id: 1, url: None, hash: "a".to_owned() }];
+		let watched = PlayerRuntimeState {
+			equipped: HashMap::from([(BodySlot::Hat, 4), (BodySlot::Cape, 5)]),
+			particle_color: Some(0x11),
+			bonuses: bonuses.clone(),
+			..Default::default()
+		};
+		let mut runtime = HashMap::from([(player, watched)]);
+		let equipped = HashMap::from([(BodySlot::Cape, 5), (BodySlot::Aura, 6)]);
+		let loaded = PlayerRuntimeState { equipped: equipped.clone(), ..Default::default() };
+		let replaced = seed_runtime(&mut runtime, player, loaded).expect("an offline snapshot is replaced");
+		let seeded = &runtime[&player];
+		assert!(seeded.live);
+		assert_eq!((&seeded.equipped, seeded.particle_color, &seeded.bonuses), (&equipped, None, &bonuses));
+		let mut stale = stale_slots(&replaced.equipped, &seeded.equipped);
+		stale.sort_by_key(|(slot, _)| format!("{slot:?}"));
+		assert_eq!(stale, vec![(BodySlot::Aura, Some(6)), (BodySlot::Hat, None)]);
 	}
 
 	#[tokio::test]
-	async fn disconnecting_mid_emote_tells_watchers_it_stopped() {
-		let realtime = RealtimeState::default();
-		let player = Uuid::new_v4();
-		start_emote(&realtime, player, 7, 1).await;
-		let mut rx = watch(&realtime, player).await;
+	async fn a_connection_loads_its_state_only_after_a_running_update_finishes() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		let update = rt.player_updates.lock(owner).await;
+		let loaded = Arc::new(AtomicBool::new(false));
 
-		end_emote_on_disconnect(&realtime, player).await;
+		let attach = tokio::spawn({
+			let (rt, loaded) = (rt.clone(), loaded.clone());
+			async move {
+				let load = async move {
+					loaded.store(true, Ordering::SeqCst);
+					Ok::<_, ()>(PlayerRuntimeState::default())
+				};
+				let connection = connection_of(owner, ClientKind::Game);
+				attach_connection(&rt, Uuid::new_v4(), connection, load).await.is_ok()
+			}
+		});
+		settle().await;
+		assert!(!loaded.load(Ordering::SeqCst));
+		assert!(rt.connections_by_owner.read().await.is_empty());
 
-		assert_eq!(active_emote(&realtime, player).await, None);
-		assert!(matches!(
-			rx.try_recv(),
-			Ok(ClientBoundPacket::PlayerEmoteStopped { player: sent }) if sent == player
-		));
+		drop(update);
+		assert!(attach.await.unwrap());
+		assert!(loaded.load(Ordering::SeqCst));
+		assert!(rt.player_runtime.read().await[&owner].live);
 	}
 
 	#[tokio::test]
-	async fn disconnecting_without_an_emote_sends_nothing() {
-		let realtime = RealtimeState::default();
+	async fn the_first_game_connection_is_reported_after_a_launcher() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		for (kind, expected) in [
+			(ClientKind::Other, (true, false)),
+			(ClientKind::Game, (false, true)),
+			(ClientKind::Game, (false, false)),
+		] {
+			let load = async { Ok::<_, ()>(PlayerRuntimeState::default()) };
+			let attached = attach_connection(&rt, Uuid::new_v4(), connection_of(owner, kind), load)
+				.await
+				.unwrap();
+			assert_eq!((attached.is_first_connection, attached.is_first_game_connection), expected);
+		}
+	}
+
+	#[tokio::test]
+	async fn only_the_last_game_connection_closing_ends_the_session() {
+		let rt = RealtimeState::default();
 		let player = Uuid::new_v4();
-		realtime
-			.player_runtime
-			.write()
-			.await
-			.insert(player, PlayerRuntimeState::default());
-		let mut rx = watch(&realtime, player).await;
+		for (owner, kind) in [(player, ClientKind::Other), (Uuid::new_v4(), ClientKind::Game)] {
+			rt.connections.write().await.insert(Uuid::new_v4(), connection_of(owner, kind));
+		}
+		assert!(last_game_connection_closed(&rt, &connection_of(player, ClientKind::Game)).await);
 
-		end_emote_on_disconnect(&realtime, player).await;
+		rt.connections.write().await.insert(Uuid::new_v4(), connection_of(player, ClientKind::Game));
+		assert!(!last_game_connection_closed(&rt, &connection_of(player, ClientKind::Game)).await);
+		assert!(!last_game_connection_closed(&rt, &connection_of(player, ClientKind::Other)).await);
+	}
 
-		assert!(rx.try_recv().is_err());
+	#[test]
+	fn subscribing_to_yourself_always_snapshots_your_account() {
+		let owner = Uuid::new_v4();
+		let other = Uuid::new_v4();
+
+		assert_eq!(snapshot_players(owner, true, &[], &[]), vec![owner]);
+		assert_eq!(snapshot_players(owner, true, &[other], &[]), vec![other, owner]);
+		assert_eq!(snapshot_players(owner, true, &[owner, other], &[]), vec![owner, other]);
+		assert_eq!(snapshot_players(owner, true, &[], &[owner]), Vec::<Uuid>::new());
+		assert_eq!(snapshot_players(owner, false, &[other], &[]), vec![other]);
+		assert_eq!(snapshot_players(owner, false, &[], &[]), Vec::<Uuid>::new());
+	}
+
+	#[tokio::test]
+	async fn only_a_failed_snapshot_undoes_its_new_watches() {
+		let rt = RealtimeState::default();
+		let (owner, watched) = (Uuid::new_v4(), Uuid::new_v4());
+		let (connection_id, _rx) = connect(&rt, owner).await;
+		watch_players(&rt, connection_id, vec![watched]).await;
+
+		let (newly, _) = watch_players(&rt, connection_id, vec![owner, watched]).await.unwrap();
+		let failed = async { Err::<(), _>("palettes did not load") };
+		assert_eq!(unwatch_on_failure(&rt, connection_id, newly, failed).await, Err("palettes did not load"));
+		assert!(!rt.watchers.read().await.contains_key(&owner));
+		assert!(rt.watchers.read().await[&watched].contains(&connection_id));
+
+		let (newly, _) = watch_players(&rt, connection_id, vec![owner, watched]).await.unwrap();
+		assert_eq!(newly, vec![owner]);
+		assert_eq!(unwatch_on_failure(&rt, connection_id, newly, async { Ok::<_, ()>(7) }).await, Ok(7));
+		assert!(rt.watchers.read().await[&owner].contains(&connection_id));
 	}
 
 	#[test]
@@ -1656,7 +3317,6 @@ mod tests {
 
 		let orphaned = drop_watchers(&mut watchers, first, [alice, bob]);
 
-		// Alice is still watched by the second connection, bob by nobody.
 		assert_eq!(orphaned, vec![bob]);
 		assert_eq!(watchers[&alice], HashSet::from([second]));
 		assert!(!watchers.contains_key(&bob));
@@ -1701,5 +3361,41 @@ mod tests {
 		shrink_set_if_sparse(&mut set);
 
 		assert!(set.capacity() < populated);
+	}
+
+	fn discovery() -> (ClientBoundPacket, oneshot::Receiver<()>) {
+		let (tx, rx) = oneshot::channel();
+		let written = WriteReceipt::on_settled(move |written| {
+			if written {
+				let _ = tx.send(());
+			}
+		});
+		let packet = ClientBoundPacket::BonusDiscovered {
+			bonus_id: 1,
+			name: "Night Watch".to_owned(),
+			cosmetic_ids: vec![10, 41],
+			written,
+		};
+		(packet, rx)
+	}
+
+	#[tokio::test]
+	async fn a_discovery_is_confirmed_only_after_the_socket_write_succeeds() {
+		let (packet, mut receipt) = discovery();
+		let mut pending_while_writing = false;
+		let result = write_confirmed(packet, |packet| {
+			pending_while_writing = matches!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+			async move {
+				assert!(matches!(packet, ClientBoundPacket::BonusDiscovered { .. }));
+				Ok::<_, ()>(())
+			}
+		})
+		.await;
+		assert!(result.is_ok() && pending_while_writing);
+		assert!(receipt.try_recv().is_ok());
+
+		let (packet, receipt) = discovery();
+		assert!(write_confirmed(packet, |_| async { Err(()) }).await.is_err());
+		assert!(receipt.await.is_err());
 	}
 }

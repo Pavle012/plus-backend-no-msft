@@ -3,6 +3,7 @@ pub(crate) mod links;
 mod login;
 pub(super) mod mods;
 mod perf;
+mod shared_emotes;
 mod status;
 
 use aide::{OperationInput, axum::ApiRouter, openapi::SecurityRequirement};
@@ -36,6 +37,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(mods::router())
 		.merge(perf::router())
 		.merge(status::router())
+		.merge(shared_emotes::router())
 }
 
 #[derive(Debug)]
