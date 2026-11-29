@@ -27,7 +27,7 @@ use crate::api::{
 	state::{
 		ActiveEmote, ConnectionId, EquipmentPersistence, ParticleColorPersistence,
 		PlayerRuntimeState, PlaytimeSession, RealtimeConnection, RealtimeState,
-		effective_status,
+		effective_status, holds_game_connection, shows_badge,
 	},
 	v0::{
 		account::{AuthenticatedPlayer, ClientKind, TokenAccess},
@@ -133,6 +133,7 @@ fn empty_snapshot(rejected: Vec<Uuid>, request_id: Option<u64>) -> ClientBoundPa
 		active_emote_starts: HashMap::new(),
 		particle_colors: HashMap::new(),
 		users: Vec::new(),
+		badges: Vec::new(),
 		rejected,
 		request_id,
 	}
@@ -284,10 +285,10 @@ async fn load_equipped_for_players(
 	Ok(equipped)
 }
 
-async fn load_particle_colors_for_players(
+async fn load_profiles_for_players(
 	state: &ApiState,
 	players: &[Uuid],
-) -> Result<HashMap<Uuid, Option<i32>>, WebsocketError> {
+) -> Result<HashMap<Uuid, (Option<i32>, Option<PlayerStatus>)>, WebsocketError> {
 	use entities::{prelude::*, user};
 
 	if players.is_empty() {
@@ -299,7 +300,7 @@ async fn load_particle_colors_for_players(
 		.all(&state.database)
 		.await?
 		.into_iter()
-		.map(|user| (user.minecraft_uuid, user.particle_color))
+		.map(|user| (user.minecraft_uuid, (user.particle_color, user.status_override)))
 		.collect())
 }
 
@@ -382,12 +383,17 @@ async fn register_connection(
 			kind,
 		},
 	);
-	let is_first_connection = {
+	let (is_first_connection, is_first_game_connection) = {
 		let mut connections_by_owner = state.realtime.connections_by_owner.write().await;
 		let owner_connections = connections_by_owner.entry(owner).or_default();
 		let was_empty = owner_connections.is_empty();
+		let first_game = kind == ClientKind::Game
+			&& !holds_game_connection(
+				&*state.realtime.connections.read().await,
+				Some(owner_connections),
+			);
 		owner_connections.insert(connection_id);
-		was_empty
+		(was_empty, first_game)
 	};
 
 	// Playtime is in-game time only. The lock is held across the insert so a
@@ -446,9 +452,11 @@ async fn register_connection(
 
 	// Notify anyone already watching this player that they came online,
 	// unless they chose to stay offline.
-	let status = effective_status(true, status_override);
-	if is_first_connection && status != PlayerStatus::Offline {
-		announce_presence(state, owner, status).await;
+	let status_changed =
+		is_first_connection && effective_status(true, status_override) != PlayerStatus::Offline;
+	let badge_changed = is_first_game_connection && !shows_badge(false, status_override);
+	if status_changed || badge_changed {
+		announce_presence(state, owner, true, status_override).await;
 	}
 
 	if is_first_connection {
@@ -516,6 +524,7 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		return;
 	};
 
+	let mut was_last_game_connection = false;
 	if connection.kind == ClientKind::Game {
 		let session = {
 			let mut playtime = state.realtime.playtime.write().await;
@@ -526,6 +535,7 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 				.await
 				.values()
 				.any(|other| other.owner == connection.owner && other.kind == ClientKind::Game);
+			was_last_game_connection = !game_still_connected;
 			if game_still_connected {
 				None
 			} else {
@@ -584,7 +594,24 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		// Notify anyone watching this player that they are now offline, unless
 		// they already appeared offline.
 		if effective_status(true, status_override) != PlayerStatus::Offline {
-			announce_presence(state, connection.owner, PlayerStatus::Offline).await;
+			announce_presence(state, connection.owner, false, status_override).await;
+		}
+	} else if was_last_game_connection && !state.realtime.in_game(&connection.owner).await {
+		let status_override = state
+			.realtime
+			.player_runtime
+			.read()
+			.await
+			.get(&connection.owner)
+			.and_then(|runtime| runtime.status_override);
+		if !shows_badge(false, status_override) {
+			let connected = state
+				.realtime
+				.connections_by_owner
+				.read()
+				.await
+				.contains_key(&connection.owner);
+			announce_presence(state, connection.owner, connected, status_override).await;
 		}
 	}
 
@@ -682,47 +709,50 @@ async fn subscribe(
 	);
 
 	let loaded_equipped = load_equipped_for_players(state, &missing).await?;
-	let loaded_particle_colors =
-		load_particle_colors_for_players(state, &missing).await?;
+	let loaded_profiles = load_profiles_for_players(state, &missing).await?;
 	{
 		let mut player_runtime = state.realtime.player_runtime.write().await;
 		for (player, equipped) in &loaded_equipped {
+			let (particle_color, status_override) =
+				loaded_profiles.get(player).copied().unwrap_or_default();
 			player_runtime
 				.entry(*player)
 				.or_insert_with(|| PlayerRuntimeState {
 					equipped: equipped.clone(),
 					active_emote: None,
-					particle_color: loaded_particle_colors.get(player).copied().flatten(),
-					status_override: None,
+					particle_color,
+					status_override,
 				});
 		}
 	}
 	equipped.extend(loaded_equipped);
-	for (player, color) in loaded_particle_colors {
+	for (player, (color, _)) in loaded_profiles {
 		if let Some(color) = color {
 			particle_colors.insert(player, color);
 		}
 	}
 
-	// A player is a live PolyPlus user if they hold a connection and have not
-	// chosen to appear offline.
-	let users = {
+	let mut users = Vec::new();
+	let mut badges = Vec::new();
+	{
 		let connections_by_owner = state.realtime.connections_by_owner.read().await;
+		let connections = state.realtime.connections.read().await;
 		let player_runtime = state.realtime.player_runtime.read().await;
-		newly_subscribed
-			.iter()
-			.copied()
-			.filter(|player| {
-				let status_override = player_runtime
-					.get(player)
-					.and_then(|runtime| runtime.status_override);
-				effective_status(
-					connections_by_owner.contains_key(player),
-					status_override,
-				) != PlayerStatus::Offline
-			})
-			.collect::<Vec<_>>()
-	};
+		for &player in &newly_subscribed {
+			let owner_connections = connections_by_owner.get(&player);
+			let connected = owner_connections.is_some();
+			let in_game = holds_game_connection(&connections, owner_connections);
+			let status_override = player_runtime
+				.get(&player)
+				.and_then(|runtime| runtime.status_override);
+			if effective_status(connected, status_override) != PlayerStatus::Offline {
+				users.push(player);
+			}
+			if shows_badge(in_game, status_override) {
+				badges.push(player);
+			}
+		}
+	}
 
 	Ok(ClientBoundPacket::SubscriptionSnapshot {
 		equipped,
@@ -730,6 +760,7 @@ async fn subscribe(
 		active_emote_starts,
 		particle_colors,
 		users,
+		badges,
 		rejected,
 		request_id,
 	})
@@ -937,13 +968,17 @@ pub(crate) async fn announce_particle_color_change(
 pub(crate) async fn announce_presence(
 	state: &ApiState,
 	player: Uuid,
-	status: PlayerStatus,
+	connected: bool,
+	status_override: Option<PlayerStatus>,
 ) {
+	let in_game = state.realtime.in_game(&player).await;
+	let status = effective_status(connected, status_override);
 	broadcast_to_watchers(&state.realtime, player, || {
 		ClientBoundPacket::PlayerPresence {
 			player,
 			online: status != PlayerStatus::Offline,
 			status,
+			badge: shows_badge(in_game, status_override),
 		}
 	})
 	.await;
