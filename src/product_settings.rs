@@ -89,6 +89,53 @@ impl Key {
 	}
 }
 
+/// Takes `key` off the storefront inside `txn`: clears its product id and list
+/// price and drops its settings. Returns the PayNow product it was sold under,
+/// which the caller deletes with [`PayNowClient::delete_product`] *before*
+/// committing, so a PayNow failure rolls this back instead of leaving rows that
+/// point at a product that no longer exists.
+pub(crate) async fn clear_listing(
+	txn: &impl ConnectionTrait,
+	key: Key,
+) -> Result<Option<String>, DbErr> {
+	use sea_orm::sea_query::Expr;
+
+	let product_id = key.product_id(txn).await?;
+
+	let cosmetics = |rows| {
+		Cosmetic::update_many()
+			.col_expr(cosmetic::Column::StoreProductId, Expr::cust("NULL"))
+			.col_expr(cosmetic::Column::BasePrice, Expr::cust("NULL"))
+			.filter(rows)
+			.exec(txn)
+	};
+	match key {
+		Key::Cosmetic(id) => {
+			cosmetics(cosmetic::Column::Id.eq(id)).await?;
+		}
+		// Variants share the group's product.
+		Key::Group(id) => {
+			cosmetics(cosmetic::Column::GroupId.eq(id)).await?;
+		}
+		Key::Bundle(id) => {
+			Bundles::update_many()
+				.col_expr(bundles::Column::StoreProductId, Expr::cust("NULL"))
+				.col_expr(bundles::Column::BasePrice, Expr::cust("NULL"))
+				.filter(bundles::Column::Id.eq(id))
+				.exec(txn)
+				.await?;
+		}
+	}
+
+	// Its purchase requirements cascade with it.
+	ProductSettings::delete_many()
+		.filter(key.settings_filter())
+		.exec(txn)
+		.await?;
+
+	Ok(product_id)
+}
+
 impl From<&bundles::Model> for Key {
 	fn from(bundle: &bundles::Model) -> Self {
 		Self::Bundle(bundle.id)

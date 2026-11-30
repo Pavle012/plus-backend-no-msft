@@ -185,7 +185,7 @@ pub(in crate::api) fn spawn_catalog_notifier(realtime: RealtimeState) -> Debounc
 	})
 }
 
-pub(super) fn notify_catalog_updated(state: &ApiState) {
+pub(in crate::api) fn notify_catalog_updated(state: &ApiState) {
 	state.catalog_updates.trigger();
 }
 

@@ -776,9 +776,9 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc32fast"
-version = "1.5.0"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -2449,8 +2449,12 @@ dependencies = [
 [[package]]
 name = "plusrenderer"
 version = "0.1.0"
-source = "git+https://github.com/Polyfrost/plusrenderer?tag=v1.1.0#d7d10b99bc0ed2418a159118075a8ee3c1095e5f"
+source = "git+https://github.com/Polyfrost/plusrenderer?tag=v1.3.1#036a879c098ccca59003f727a150f54e51e2e920"
 dependencies = [
+ "crc32fast",
+ "libm",
+ "miniz_oxide",
+ "png",
  "serde",
  "serde_json",
 ]

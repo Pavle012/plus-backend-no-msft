@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use aide::{
 	OperationIo,
-	axum::{ApiRouter, routing::get_with},
+	axum::{ApiRouter, routing::{get_with, post_with}},
 	transform::TransformOperation,
 };
 use axum::{
@@ -23,7 +23,7 @@ use serde::Deserialize;
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
 	paynow::PayNowError,
-	product_settings::{Key, SettingsInfo, infos, push},
+	product_settings::{Key, SettingsInfo, clear_listing, infos, push},
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -36,6 +36,8 @@ pub enum SettingsError {
 	Database(#[from] sea_orm::error::DbErr),
 	#[error("Saved, but PayNow rejected the update: {0}")]
 	PayNow(#[from] PayNowError),
+	#[error("PayNow could not remove the product, nothing was changed: {0}")]
+	Unlist(PayNowError),
 }
 
 impl IntoResponse for SettingsError {
@@ -45,7 +47,7 @@ impl IntoResponse for SettingsError {
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::Invalid(_) => StatusCode::BAD_REQUEST,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
-				Self::PayNow(_) => StatusCode::BAD_GATEWAY,
+				Self::PayNow(_) | Self::Unlist(_) => StatusCode::BAD_GATEWAY,
 			},
 			self,
 		)
@@ -103,10 +105,63 @@ fn every_requirement() -> bool {
 }
 
 pub(super) fn router() -> ApiRouter<ApiState> {
-	ApiRouter::new().api_route(
-		"/admin/{kind}/{id}/listing",
-		get_with(self::read, self::read_doc).put_with(self::replace, self::replace_doc),
-	)
+	ApiRouter::new()
+		.api_route(
+			"/admin/{kind}/{id}/listing",
+			get_with(self::read, self::read_doc).put_with(self::replace, self::replace_doc),
+		)
+		.api_route(
+			"/admin/{kind}/{id}/unlist",
+			post_with(self::unlist, self::unlist_doc),
+		)
+}
+
+fn unlist_doc(op: TransformOperation) -> TransformOperation {
+	op.id("unlistProduct")
+		.summary("Take a product off the store")
+		.description(
+			"Deletes the PayNow product of a cosmetic or bundle, clears its \
+			 `store_product_id` and list price, and drops its listing settings, so \
+			 it shows as not sold. The cosmetic or bundle itself is kept, and \
+			 setting a price again creates a fresh product. `kind` is `cosmetics` \
+			 or `bundles`; a variant id acts on its whole group. Already unlisted \
+			 is a no-op. Requires `MANAGE_STORE`.",
+		)
+		.tag("listings")
+		.response_with::<{ StatusCode::NO_CONTENT.as_u16() }, (), _>(|res| {
+			res.description("It is no longer sold")
+		})
+		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
+			res.description("No such cosmetic or bundle")
+		})
+		.response_with::<{ StatusCode::BAD_GATEWAY.as_u16() }, String, _>(|res| {
+			res.description("PayNow failed to delete the product; nothing was changed")
+		})
+}
+
+#[tracing::instrument(level = "debug", skip(state, _auth))]
+async fn unlist(
+	State(state): State<ApiState>,
+	_auth: Require<{ perm::MANAGE_STORE }>,
+	Path((kind, id)): Path<(Kind, i32)>,
+) -> Result<StatusCode, SettingsError> {
+	let key = key_of(&state, kind, id).await?;
+
+	let txn = state.database.begin().await?;
+	// PayNow before commit, so a failure there leaves the listing as it was.
+	if let Some(product_id) = clear_listing(&txn, key).await? {
+		state
+			.paynow
+			.client
+			.delete_product(&product_id)
+			.await
+			.map_err(SettingsError::Unlist)?;
+	}
+	txn.commit().await?;
+
+	crate::api::v0::cosmetics::notify_catalog_updated(&state);
+
+	Ok(StatusCode::NO_CONTENT)
 }
 
 fn read_doc(op: TransformOperation) -> TransformOperation {
