@@ -13,7 +13,7 @@ use crate::api::{
 	ApiState,
 	permissions::{Require, perm},
 	v0::collections::store_asset,
-	v0::cosmetics::cover::{RenderError, renders_cover},
+	v0::cosmetics::cover::{RenderError, can_skip_player, renders_cover, skips_player},
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -30,6 +30,8 @@ pub enum RenderCoverError {
 	NoAutomaticCover,
 	#[error("Bundles with a manifest.json can't get an automatic cover yet. Upload one with /set-cover")]
 	ManifestCover,
+	#[error("Emotes can't be rendered without the player")]
+	EmoteNeedsPlayer,
 	#[error("Failed to render cover: {0}")]
 	Render(String),
 	#[error("Database error: {0}")]
@@ -49,6 +51,7 @@ impl IntoResponse for RenderCoverError {
 				| Self::CoverExists
 				| Self::NameplateCover
 				| Self::NoAutomaticCover
+				| Self::EmoteNeedsPlayer
 				| Self::ManifestCover => StatusCode::BAD_REQUEST,
 				Self::Render(_) => StatusCode::BAD_GATEWAY,
 				Self::Database(_) | Self::S3(_) | Self::Store(_) => {
@@ -68,6 +71,9 @@ struct RenderCoverRequest {
 	/// Time in seconds into the emote or cosmetic animation the cover is
 	/// captured at (default 1).
 	cover_seconds: Option<f32>,
+	/// Render the cover and preview without the player model (default true for
+	/// pets, else false). Not for emotes.
+	skip_player: Option<bool>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -124,6 +130,10 @@ async fn endpoint(
 	if !renders_cover(&cosmetic.r#type) {
 		return Err(RenderCoverError::NoAutomaticCover);
 	}
+	let skip_player = skips_player(&cosmetic.r#type, body.skip_player);
+	if skip_player && !can_skip_player(&cosmetic.r#type) {
+		return Err(RenderCoverError::EmoteNeedsPlayer);
+	}
 	if cosmetic.cover_asset_id.is_some() && !body.force {
 		return Err(RenderCoverError::CoverExists);
 	}
@@ -151,6 +161,7 @@ async fn endpoint(
 		&slots,
 		cosmetic.model_variant.as_deref(),
 		body.cover_seconds,
+		skip_player,
 		data,
 	)
 	.await

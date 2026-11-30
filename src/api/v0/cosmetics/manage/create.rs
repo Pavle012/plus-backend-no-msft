@@ -36,7 +36,7 @@ use crate::{
 				color_slots::{customizable_slots, store_slots},
 				cover::{
 					PREVIEW_CONTENT_TYPE, PREVIEW_EXTENSION, RenderError, Renders,
-					render_nameplate, renders_cover,
+					can_skip_player, render_nameplate, renders_cover, skips_player,
 				},
 				effect::{EffectSlotError, check_slots},
 				engine::{BundleAnalysis, BundleKind, CosmeticBundleError, check_upload},
@@ -108,6 +108,10 @@ pub enum UploadError {
 	DuplicateVariantKey(String),
 	#[error("enabled must be true or false")]
 	InvalidEnabled,
+	#[error("skip_player must be true or false")]
+	InvalidSkipPlayer,
+	#[error("Emotes can't be rendered without the player")]
+	EmoteNeedsPlayer,
 	#[error("The cover must be a valid PNG image")]
 	InvalidCover,
 	#[error("The cover is {0}x{1} pixels, and covers are at most {MAX_COVER_SIDE}x{MAX_COVER_SIDE}")]
@@ -168,6 +172,8 @@ impl IntoResponse for UploadError {
 				| Self::InvalidAssetFrom
 				| Self::AssetFromOtherGroup
 				| Self::InvalidEnabled
+				| Self::InvalidSkipPlayer
+				| Self::EmoteNeedsPlayer
 				| Self::InvalidCover
 				| Self::CoverDimensions(..)
 				| Self::CoverTooLarge(_)
@@ -181,6 +187,15 @@ impl IntoResponse for UploadError {
 			},
 			self,
 		)
+	}
+}
+
+pub(super) fn parse_skip_player(value: &str) -> Result<Option<bool>, UploadError> {
+	match value.trim().to_ascii_lowercase().as_str() {
+		"" => Ok(None),
+		"true" | "1" => Ok(Some(true)),
+		"false" | "0" => Ok(Some(false)),
+		_ => Err(UploadError::InvalidSkipPlayer),
 	}
 }
 
@@ -357,6 +372,9 @@ struct CosmeticUploadRequest {
 	/// Optional time in seconds into the emote or cosmetic animation the cover
 	/// is captured at (default 1).
 	cover_seconds: Option<f32>,
+	/// Render the cover and preview without the player model (default true for
+	/// pets, else false). Not for emotes.
+	skip_player: Option<bool>,
 	variant_key: Option<String>,
 	asset_from: Option<i32>,
 	#[schemars(with = "Option<String>")]
@@ -413,6 +431,7 @@ async fn endpoint(
 	let mut model_variant = None;
 	let mut variant_order = 0;
 	let mut cover_seconds = None;
+	let mut skip_player = None;
 	let mut variant_key = None;
 	let mut asset_from = None;
 	let mut cover_data = None;
@@ -518,6 +537,9 @@ async fn endpoint(
 			Some("cover_seconds") => {
 				cover_seconds = field.text().await?.trim().parse::<f32>().ok();
 			}
+			Some("skip_player") => {
+				skip_player = parse_skip_player(&field.text().await?)?;
+			}
 			Some("enabled") => {
 				let value = field.text().await?;
 				match value.trim().to_ascii_lowercase().as_str() {
@@ -580,6 +602,7 @@ async fn endpoint(
 				&slots,
 				model_variant.as_deref(),
 				cover_seconds,
+				skip_player,
 				data,
 				extension,
 				content_type,
@@ -811,6 +834,7 @@ pub(super) async fn store_cosmetic_file(
 	slots: &[BodySlot],
 	model_variant: Option<&str>,
 	cover_seconds: Option<f32>,
+	skip_player: Option<bool>,
 	data: Bytes,
 	mut extension: String,
 	mut content_type: Option<String>,
@@ -818,6 +842,10 @@ pub(super) async fn store_cosmetic_file(
 ) -> Result<StoredCosmeticFile, UploadError> {
 	use entities::asset;
 
+	let skip_player = skips_player(cosmetic_type, skip_player);
+	if skip_player && !can_skip_player(cosmetic_type) {
+		return Err(UploadError::EmoteNeedsPlayer);
+	}
 	let is_emote = matches!(cosmetic_type, CosmeticType::Emote);
 	let is_nameplate = matches!(cosmetic_type, CosmeticType::Nameplate);
 	let is_bundle = is_zip(&data);
@@ -904,6 +932,7 @@ pub(super) async fn store_cosmetic_file(
 			slots,
 			model_variant,
 			cover_seconds,
+			skip_player,
 			data,
 		)
 		.await

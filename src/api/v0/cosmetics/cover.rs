@@ -76,6 +76,12 @@ struct Focus {
 	margin: f32,
 }
 
+const COSMETIC_ONLY: Focus = Focus {
+	center: Center::Anchor(&[Region::Cosmetic]),
+	fit: &[Region::Cosmetic],
+	margin: 1.6,
+};
+
 #[derive(thiserror::Error, Debug)]
 pub(super) enum RenderError {
 	#[error("Unable to fetch the default skin: {0}")]
@@ -117,8 +123,18 @@ pub(super) fn renders_cover(cosmetic_type: &CosmeticType) -> bool {
 	!matches!(cosmetic_type, CosmeticType::Effect)
 }
 
+pub(super) fn skips_player(cosmetic_type: &CosmeticType, requested: Option<bool>) -> bool {
+	requested.unwrap_or(matches!(cosmetic_type, CosmeticType::Pet))
+}
+
+/// Emotes have nothing to draw but the player.
+pub(super) fn can_skip_player(cosmetic_type: &CosmeticType) -> bool {
+	!matches!(cosmetic_type, CosmeticType::Emote)
+}
+
 /// Renders the cosmetic worn by the default player: a cover posed `seconds`
 /// into its animation or emote, and a preview of one loop when it moves.
+/// `skip_player` draws the cosmetic alone.
 #[tracing::instrument(level = "debug", skip(client, data), fields(bytes = data.len()))]
 pub(super) async fn render_cosmetic(
 	client: &Client,
@@ -126,6 +142,7 @@ pub(super) async fn render_cosmetic(
 	slots: &[BodySlot],
 	model_variant: Option<&str>,
 	seconds: Option<f32>,
+	skip_player: bool,
 	data: Vec<u8>,
 ) -> Result<Renders, RenderError> {
 	legacy_bundle(&data)?;
@@ -143,7 +160,7 @@ pub(super) async fn render_cosmetic(
 		.filter(|s| s.is_finite() && *s >= 0.0)
 		.unwrap_or(POSE_SECONDS);
 
-	spawn_blocking(move || draw(skin, arms, cosmetic_type, slot, seconds, &data)).await?
+	spawn_blocking(move || draw(skin, arms, cosmetic_type, slot, seconds, skip_player, &data)).await?
 }
 
 pub(super) async fn render_nameplate(
@@ -177,6 +194,7 @@ fn draw(
 	cosmetic_type: CosmeticType,
 	slot: Option<BodySlot>,
 	seconds: f32,
+	skip_player: bool,
 	data: &[u8],
 ) -> Result<Renders, RenderError> {
 	let Loaded {
@@ -185,8 +203,10 @@ fn draw(
 		length,
 	} = load(skin, arms, &cosmetic_type, slot.clone(), data)?;
 
+	// Hidden rather than unloaded, since cosmetics hang off its bones.
+	scene.set_visible(PLAYER, !skip_player);
 	scene.pose(seconds);
-	let camera = camera(&mut scene, &cosmetic_type, slot.as_ref());
+	let camera = camera(&mut scene, &cosmetic_type, slot.as_ref(), skip_player);
 
 	let mut cover = Cursor::new(Vec::new());
 	frames(&mut scene, &camera, &textures, &[seconds])
@@ -416,7 +436,12 @@ fn focus(cosmetic_type: &CosmeticType) -> Option<Focus> {
 }
 
 /// Level, looking at the player's middle, with the player turned and the posed scene framed.
-fn camera(scene: &mut Scene, cosmetic_type: &CosmeticType, slot: Option<&BodySlot>) -> Camera {
+fn camera(
+	scene: &mut Scene,
+	cosmetic_type: &CosmeticType,
+	slot: Option<&BodySlot>,
+	skip_player: bool,
+) -> Camera {
 	let cosmetic_type = match slot {
 		Some(BodySlot::Tail) => &CosmeticType::Backpack,
 		_ => cosmetic_type,
@@ -427,7 +452,12 @@ fn camera(scene: &mut Scene, cosmetic_type: &CosmeticType, slot: Option<&BodySlo
 		_ => YAW,
 	};
 	let world = Affine::rot_y(yaw).mul(&Affine::translation([0.0, -16.0, 0.0]));
-	let (zoom, center) = focus(cosmetic_type)
+	let focus = if skip_player {
+		Some(COSMETIC_ONLY)
+	} else {
+		focus(cosmetic_type)
+	};
+	let (zoom, center) = focus
 		.and_then(|focus| frame(scene, &world, &focus))
 		.unwrap_or((ZOOM, [0.0; 2]));
 	let distance = (4.5 + 16.5 / (FOV_Y / 2.0).to_radians().tan() / zoom).clamp(10.0, 256.0);
@@ -680,8 +710,8 @@ mod tests {
 		scene.load_player(PLAYER, Arms::Wide);
 		scene.load_cosmetic(COSMETIC, bedrock::parse_one(HAT).unwrap(), RenderSlot::Backpack, None, None);
 		scene.pose(0.0);
-		let tail = camera(&mut scene, &CosmeticType::Hat, Some(&BodySlot::Tail)).view.0;
-		assert_eq!(tail, camera(&mut scene, &CosmeticType::Backpack, None).view.0);
+		let tail = camera(&mut scene, &CosmeticType::Hat, Some(&BodySlot::Tail), false).view.0;
+		assert_eq!(tail, camera(&mut scene, &CosmeticType::Backpack, None, false).view.0);
 	}
 
 	const WAVE: &str = r#"{"animations":{"wave":{"loop":true,"animation_length":1.0,
@@ -702,7 +732,7 @@ mod tests {
 		let mut scene = Scene::default();
 		scene.load_player(PLAYER, Arms::Wide);
 		scene.pose(0.0);
-		let camera = camera(&mut scene, &CosmeticType::Emote, None);
+		let camera = camera(&mut scene, &CosmeticType::Emote, None, false);
 		let canvas = frames(&mut scene, &camera, &[Some(skin())], &[0.0]).remove(0);
 
 		let opaque = canvas.pixels().filter(|p| p.0[3] == 255).count();
@@ -726,15 +756,96 @@ mod tests {
 
 		// skinview3d's default: 4.5 + 16.5 / tan(25°) / 0.9 away, on the player's middle.
 		let [.., x, _, _, _, y, _, _, _, z] =
-			camera(&mut scene, &CosmeticType::Aura, None).view.0;
+			camera(&mut scene, &CosmeticType::Aura, None, false).view.0;
 		assert!(x.abs() < 1e-4 && (y + 16.0).abs() < 1e-4, "{x}, {y}");
 		assert!((z + 43.816).abs() < 1e-2, "{z}");
 
 		let [.., x, _, _, _, y, _, _, _, z] =
-			camera(&mut scene, &CosmeticType::Hat, None).view.0;
+			camera(&mut scene, &CosmeticType::Hat, None, false).view.0;
 		assert!(z > -43.0, "closer than the default, got {z}");
 		assert!(y < -21.0, "centred above the middle, got {y}");
 		assert!(x.abs() < 1.0, "the head stays central, got {x}");
+	}
+
+	#[test]
+	fn skipping_the_player_draws_only_the_centred_cosmetic() {
+		let mut texture = Cursor::new(Vec::new());
+		let mut pixels = RgbaImage::new(64, 64);
+		pixels.pixels_mut().for_each(|p| p.0 = [0, 0, 255, 255]);
+		pixels.write_to(&mut texture, ImageFormat::Png).unwrap();
+		let hat = zip(&[("hat.geo.json", HAT.as_bytes()), ("hat.png", texture.get_ref())]);
+
+		let cases = [
+			(CosmeticType::Hat, Some(BodySlot::Hat), hat.as_slice()),
+			(CosmeticType::Pet, Some(BodySlot::Pet), hat.as_slice()),
+			(CosmeticType::Cape, None, texture.get_ref().as_slice()),
+		];
+		for (kind, slot, data) in cases {
+			let cover = |skip_player| {
+				let renders =
+					draw(skin(), Arms::Wide, kind.clone(), slot.clone(), 0.0, skip_player, data);
+				decode(&renders.unwrap().cover).unwrap()
+			};
+			let has_skin = |image: &RgbaImage| image.pixels().any(|p| p.0[0] > 0);
+			assert!(has_skin(&cover(false)));
+
+			let alone = cover(true);
+			assert!(!has_skin(&alone), "{kind:?} is drawn without the player");
+			let (xs, ys): (Vec<u32>, Vec<u32>) = alone
+				.enumerate_pixels()
+				.filter(|(.., p)| p.0[3] > 0)
+				.map(|(x, y, _)| (x, y))
+				.unzip();
+			for (values, size) in [(xs, WIDTH), (ys, HEIGHT)] {
+				let low = *values.iter().min().expect("the cosmetic is drawn");
+				let high = *values.iter().max().unwrap();
+				assert!(low > 0 && high < size - 1, "{kind:?} fits: {low}..{high}");
+				assert!((low + high).abs_diff(size) < size / 5, "{kind:?} is centred: {low}..{high}");
+			}
+		}
+	}
+
+	#[test]
+	fn only_pets_skip_the_player_by_default() {
+		assert!(skips_player(&CosmeticType::Pet, None));
+		assert!(!skips_player(&CosmeticType::Pet, Some(false)));
+		for kind in [CosmeticType::Emote, CosmeticType::Hat] {
+			assert!(!skips_player(&kind, None));
+			assert!(skips_player(&kind, Some(true)));
+		}
+	}
+
+	#[test]
+	fn skipping_the_player_applies_to_every_preview_frame() {
+		let mut texture = Cursor::new(Vec::new());
+		let mut pixels = RgbaImage::new(64, 64);
+		pixels.pixels_mut().for_each(|p| p.0 = [0, 0, 255, 255]);
+		pixels.write_to(&mut texture, ImageFormat::Png).unwrap();
+		let spin = WAVE.replace("rightArm", "brim");
+		let hat = zip(&[
+			("hat.geo.json", HAT.as_bytes()),
+			("hat.animation.json", spin.as_bytes()),
+			("hat.png", texture.get_ref()),
+		]);
+
+		for skip_player in [false, true] {
+			let slot = Some(BodySlot::Hat);
+			let renders =
+				draw(skin(), Arms::Wide, CosmeticType::Hat, slot, 0.0, skip_player, &hat).unwrap();
+			let webp = renders.preview.expect("the hat moves");
+			let frames: Vec<Vec<u8>> = Decoder::new(&webp)
+				.unwrap()
+				.into_iter()
+				.map(|frame| frame.data().to_vec())
+				.collect();
+			assert_eq!(frames.len(), 20);
+			assert_ne!(frames[0], frames[10], "the hat turns");
+			for frame in &frames {
+				let visible = || frame.as_chunks::<4>().0.iter().filter(|p| p[3] > 0);
+				assert!(visible().any(|p| p[2] > 0), "the hat is drawn");
+				assert_eq!(visible().any(|p| p[0] > 0), !skip_player);
+			}
+		}
 	}
 
 	#[test]
@@ -753,6 +864,7 @@ mod tests {
 			CosmeticType::Emote,
 			None,
 			0.5,
+			false,
 			emote.get_ref(),
 		)
 		.unwrap();
@@ -775,6 +887,7 @@ mod tests {
 			CosmeticType::Cape,
 			None,
 			0.5,
+			false,
 			cape.get_ref(),
 		)
 		.unwrap();

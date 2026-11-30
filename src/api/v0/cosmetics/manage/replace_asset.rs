@@ -17,7 +17,7 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use super::create::{UploadError, automatic_nameplate_cover, store_cosmetic_file};
+use super::create::{UploadError, automatic_nameplate_cover, parse_skip_player, store_cosmetic_file};
 use crate::api::{
 	ApiState,
 	permissions::{Require, perm},
@@ -123,6 +123,9 @@ struct ReplaceAssetRequest {
 	cosmetic_id: i32,
 	#[schemars(with = "String")]
 	file: String,
+	/// Render the cover and preview without the player model (default true for
+	/// pets, else false). Not for emotes.
+	skip_player: Option<bool>,
 }
 
 impl OperationInput for FileUpload {
@@ -164,6 +167,7 @@ async fn endpoint(
 
 	let mut cosmetic_id = None;
 	let mut file_data = None;
+	let mut skip_player = None;
 	let mut content_type = None;
 	let mut extension = "png".to_string();
 
@@ -171,6 +175,9 @@ async fn endpoint(
 		match field.name() {
 			Some("cosmetic_id") => {
 				cosmetic_id = field.text().await?.trim().parse::<i32>().ok();
+			}
+			Some("skip_player") => {
+				skip_player = parse_skip_player(&field.text().await?)?;
 			}
 			Some("file") => {
 				if let Some(file_name) = field.file_name()
@@ -217,6 +224,7 @@ async fn endpoint(
 		&slots,
 		cosmetic.model_variant.as_deref(),
 		None,
+		skip_player,
 		data,
 		extension,
 		content_type,
