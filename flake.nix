@@ -37,7 +37,12 @@
                 stdenvSelector =
                     p: if p.stdenv.hostPlatform.isElf then p.stdenvAdapters.useMoldLinker p.stdenv else p.stdenv;
                 commonArgs = {
-                    src = craneLib.cleanCargoSource ./.;
+                    # cleanCargoSource, plus the fixtures tests embed with include_bytes!
+                    src = lib.cleanSourceWith {
+                        src = lib.cleanSource ./.;
+                        filter = path: type: lib.hasInfix "/testdata/" path || craneLib.filterCargoSources path type;
+                        name = "source";
+                    };
                     strictDeps = true;
 
                     # buildInputs = with pkgs; [
