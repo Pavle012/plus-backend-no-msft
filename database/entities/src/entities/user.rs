@@ -24,6 +24,9 @@ pub struct Model {
 	pub status_override: Option<PlayerStatus>,
 	pub eos_product_user_id_verified_at: Option<DateTimeWithTimeZone>,
 	pub shared_emote_privacy: SharedEmotePrivacy,
+	#[sea_orm(column_type = "Text", nullable, unique)]
+	pub invite_code: Option<String>,
+	pub first_login_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

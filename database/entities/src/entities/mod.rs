@@ -34,6 +34,7 @@ pub mod discount_target;
 pub mod event;
 pub mod event_claim;
 pub mod dm_delegates;
+pub mod friend_referral;
 pub mod game_sessions;
 pub mod global_chat_messages;
 pub mod group_members;

@@ -1,5 +1,6 @@
 mod block;
 mod friends;
+mod referral;
 mod relationship;
 mod requests;
 
@@ -39,6 +40,12 @@ pub enum SocialError {
 	RequestForbidden,
 	#[error("You are sending friend requests too quickly")]
 	RateLimited(Duration),
+	#[error("No player has that referral code")]
+	ReferralCodeUnknown,
+	#[error("You have already used a referral code")]
+	AlreadyReferred,
+	#[error("Referral codes can only be used shortly after first logging in")]
+	ReferralWindowClosed,
 	#[error("Unable to query database: {0}")]
 	Database(#[from] DbErr),
 }
@@ -46,13 +53,14 @@ pub enum SocialError {
 impl SocialError {
 	fn status(&self) -> StatusCode {
 		match self {
-			Self::PlayerMissing | Self::RequestMissing => StatusCode::NOT_FOUND,
+			Self::PlayerMissing | Self::RequestMissing | Self::ReferralCodeUnknown => StatusCode::NOT_FOUND,
 			Self::SelfTarget
 			| Self::NotFriends
 			| Self::AlreadyFriends
 			| Self::Blocked
-			| Self::RequestAlreadyPending => StatusCode::CONFLICT,
-			Self::RequestForbidden => StatusCode::FORBIDDEN,
+			| Self::RequestAlreadyPending
+			| Self::AlreadyReferred => StatusCode::CONFLICT,
+			Self::RequestForbidden | Self::ReferralWindowClosed => StatusCode::FORBIDDEN,
 			Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
 			Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 		}
@@ -217,6 +225,7 @@ pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 		.merge(requests::v1_router())
 		.merge(block::v1_router())
 		.merge(relationship::v1_router())
+		.merge(referral::v1_router())
 }
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {

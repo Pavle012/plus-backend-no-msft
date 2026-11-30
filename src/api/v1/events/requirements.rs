@@ -1,6 +1,6 @@
 use chrono::TimeDelta;
 use entities::{
-	game_sessions, group_messages, linked_account, play_session, prelude::*, relationships,
+	friend_referral, game_sessions, group_messages, linked_account, play_session, prelude::*, relationships,
 	sea_orm_active_enums::LinkProvider,
 };
 use schemars::JsonSchema;
@@ -30,6 +30,10 @@ enum Measure {
 	/// Friends the player has, best friends included, however long ago they
 	/// were added.
 	Friends,
+	/// Players who used the player's referral code.
+	Referrals,
+	/// The same, however long ago they used it.
+	TotalReferrals,
 	/// Seconds spent hosting a world.
 	HostWorld,
 	/// 1 once an account on `provider` is linked, so its target is 1.
@@ -120,6 +124,20 @@ impl Requirement {
 							.add(relationships::Column::UserAId.eq(player_id))
 							.add(relationships::Column::UserBId.eq(player_id)),
 					)
+					.count(db)
+					.await?,
+			)),
+			Measure::Referrals => Ok(count(
+				FriendReferral::find()
+					.filter(friend_referral::Column::ReferrerId.eq(player_id))
+					.filter(friend_referral::Column::CreatedAt.gte(from))
+					.filter(friend_referral::Column::CreatedAt.lt(to))
+					.count(db)
+					.await?,
+			)),
+			Measure::TotalReferrals => Ok(count(
+				FriendReferral::find()
+					.filter(friend_referral::Column::ReferrerId.eq(player_id))
 					.count(db)
 					.await?,
 			)),

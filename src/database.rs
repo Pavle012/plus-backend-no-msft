@@ -154,6 +154,25 @@ impl DatabaseTransactionExt for Transaction {
 	}
 }
 
+/// Not `created_at`: gifts, role grants and lookups create players who have
+/// never logged in.
+pub(crate) async fn record_first_login(
+	db: &impl ConnectionTrait,
+	player: &user::Model,
+) -> Result<(), DbErr> {
+	if player.first_login_at.is_some() {
+		return Ok(());
+	}
+
+	User::update_many()
+		.col_expr(user::Column::FirstLoginAt, Expr::current_timestamp().into())
+		.filter(user::Column::Id.eq(player.id))
+		.filter(user::Column::FirstLoginAt.is_null())
+		.exec(db)
+		.await?;
+	Ok(())
+}
+
 pub(crate) async fn record_monthly_active_login(
 	db: &impl ConnectionTrait,
 	player_id: i32,

@@ -573,6 +573,10 @@ pub enum ClientBoundPacket {
 		request_id: i32,
 		status: String,
 	},
+	/// `player` used the recipient's referral code; the two are now friends.
+	ReferralRedeemed {
+		player: Uuid,
+	},
 	FriendRemoved {
 		player: Uuid,
 	},

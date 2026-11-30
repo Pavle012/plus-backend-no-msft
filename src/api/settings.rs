@@ -26,6 +26,7 @@ pub(crate) struct Settings {
 	pub(crate) cluster_sharing: ClusterSharing,
 	pub(crate) chat: Chat,
 	pub(crate) outfits: Outfits,
+	pub(crate) referrals: Referrals,
 }
 
 /// What players may sync and share. Served to every player.
@@ -104,6 +105,21 @@ impl Default for Outfits {
 	}
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Referrals {
+	/// How long after first logging in a player may use a friend's code.
+	pub(crate) redeem_window_secs: u64,
+}
+
+impl Default for Referrals {
+	fn default() -> Self {
+		Self {
+			redeem_window_secs: 3 * DAY_SECS,
+		}
+	}
+}
+
 impl Settings {
 	fn validate(&self) -> Result<(), SettingsError> {
 		let sharing = &self.cluster_sharing;
@@ -112,6 +128,7 @@ impl Settings {
 			sharing.write_window_secs,
 			sharing.tombstone_retention_secs,
 			self.chat.special_chat_cooldown_secs,
+			self.referrals.redeem_window_secs,
 		];
 		let rules = [
 			(
@@ -283,6 +300,7 @@ mod tests {
 			json!({ "chat": { "max_message_length": 0 } }),
 			json!({ "chat": { "special_chat_cooldown_secs": u64::MAX } }),
 			json!({ "outfits": { "max_outfits": "lots" } }),
+			json!({ "referrals": { "redeem_window_secs": u64::MAX } }),
 		] {
 			assert!(patched(&defaults, patch.clone()).is_err(), "{patch}");
 		}

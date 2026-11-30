@@ -2,7 +2,6 @@ use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
 use entities::{cosmetic, discount, prelude::*, user};
-use rand::random_range;
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
@@ -23,10 +22,12 @@ use crate::{
 		},
 	},
 	pricing::{Targets, normalise_code},
-	utils::validation::valid_http_url,
+	utils::{
+		code::{CODE_ALPHABET, random_code},
+		validation::valid_http_url,
+	},
 };
 
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// 50 bits from the OS-seeded CSPRNG. The id part before it is guessable,
 /// so this alone is what keeps a code secret.
 const RANDOM_LENGTH: usize = 10;
@@ -262,7 +263,7 @@ fn code(prefix: &str, discount_id: i32) -> String {
 			break;
 		}
 	}
-	code.extend((0..RANDOM_LENGTH).map(|_| char::from(CODE_ALPHABET[random_range(0..base)])));
+	code.push_str(&random_code(RANDOM_LENGTH));
 	normalise_code(&code)
 }
 

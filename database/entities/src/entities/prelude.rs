@@ -32,6 +32,7 @@ pub use super::discount_target::Entity as DiscountTarget;
 pub use super::dm_delegates::Entity as DmDelegates;
 pub use super::event::Entity as Event;
 pub use super::event_claim::Entity as EventClaim;
+pub use super::friend_referral::Entity as FriendReferral;
 pub use super::game_sessions::Entity as GameSessions;
 pub use super::global_chat_messages::Entity as GlobalChatMessages;
 pub use super::group_members::Entity as GroupMembers;

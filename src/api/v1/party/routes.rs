@@ -411,6 +411,8 @@ mod tests {
 			status_override: None,
 			eos_product_user_id_verified_at: None,
 			shared_emote_privacy: SharedEmotePrivacy::Everyone,
+			invite_code: None,
+			first_login_at: None,
 		}
 	}
 
