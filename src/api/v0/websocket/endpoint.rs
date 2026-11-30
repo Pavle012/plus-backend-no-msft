@@ -37,7 +37,7 @@ use crate::api::{
 	v0::{
 		account::{AuthenticatedPlayer, ClientKind, TokenAccess},
 		bonuses::{self, Discovery, refresh_bonuses, rescan_bonuses},
-		cosmetics::EmoteInfo,
+		cosmetics::{EmoteInfo, may_wear},
 		outfits::mirror_active_outfit_particle_color,
 		social,
 		websocket::{
@@ -384,15 +384,14 @@ async fn validate_cosmetic(
 	slot: &BodySlot,
 	cosmetic_id: i32,
 ) -> Result<(), WebsocketError> {
-	use entities::{cosmetic_allowed_slot, player_owned_cosmetic, prelude::*};
+	use entities::{cosmetic_allowed_slot, prelude::*};
 
-	let owned = PlayerOwnedCosmetic::find()
-		.filter(player_owned_cosmetic::Column::PlayerId.eq(player_id))
-		.filter(player_owned_cosmetic::Column::CosmeticId.eq(cosmetic_id))
+	let wearable = Cosmetic::find_by_id(cosmetic_id)
+		.filter(may_wear(player_id))
 		.one(&state.database)
 		.await?
 		.is_some();
-	if !owned {
+	if !wearable {
 		return Err(WebsocketError::UnownedCosmetic(cosmetic_id));
 	}
 
@@ -417,14 +416,10 @@ pub(super) async fn validate_emote(
 	player_id: i32,
 	emote_id: i32,
 ) -> Result<Option<EmoteInfo>, WebsocketError> {
-	use entities::{
-		cosmetic, player_owned_cosmetic, prelude::*, sea_orm_active_enums::CosmeticType,
-	};
+	use entities::{cosmetic, prelude::*, sea_orm_active_enums::CosmeticType};
 
-	let Some((_, Some(emote))) = PlayerOwnedCosmetic::find()
-		.filter(player_owned_cosmetic::Column::PlayerId.eq(player_id))
-		.filter(player_owned_cosmetic::Column::CosmeticId.eq(emote_id))
-		.find_also_related(Cosmetic)
+	let Some(emote) = Cosmetic::find_by_id(emote_id)
+		.filter(may_wear(player_id))
 		.filter(cosmetic::Column::Type.eq(CosmeticType::Emote))
 		.one(&state.database)
 		.await?

@@ -2,14 +2,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use entities::{
-	asset_color_slot, cosmetic, player_cosmetic_colors, player_owned_cosmetic,
-	prelude::*,
+	asset_color_slot, cosmetic, player_cosmetic_colors, prelude::*,
 	sea_orm_active_enums::{BodySlot, CosmeticType},
 	user,
 };
 use sea_orm::{
 	ColumnTrait as _, ConnectionTrait, DbErr, EntityTrait as _, QueryFilter as _,
-	QuerySelect as _, RelationTrait as _, Set, TransactionTrait, sea_query::JoinType,
+	Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -17,7 +16,7 @@ use super::structs::WebsocketError;
 use crate::api::{
 	ApiState,
 	state::PlayerRuntimeState,
-	v0::cosmetics::color_slots::scan_stored_slots,
+	v0::cosmetics::{color_slots::scan_stored_slots, may_wear},
 };
 
 pub type SlotColors = BTreeMap<String, i32>;
@@ -350,11 +349,7 @@ pub(crate) async fn owned_cosmetic(
 	cosmetic_id: i32,
 ) -> Result<Option<cosmetic::Model>, DbErr> {
 	Cosmetic::find_by_id(cosmetic_id)
-		.join(
-			JoinType::InnerJoin,
-			cosmetic::Relation::PlayerOwnedCosmetic.def(),
-		)
-		.filter(player_owned_cosmetic::Column::PlayerId.eq(player_id))
+		.filter(may_wear(player_id))
 		.one(db)
 		.await
 }
@@ -454,12 +449,12 @@ pub(crate) async fn load_owned_palettes(
 	db: &impl ConnectionTrait,
 	player_id: i32,
 ) -> Result<OwnedPalettes, DbErr> {
-	let owned = PlayerOwnedCosmetic::find()
-		.filter(player_owned_cosmetic::Column::PlayerId.eq(player_id))
+	let owned = Cosmetic::find()
+		.filter(may_wear(player_id))
 		.all(db)
 		.await?
 		.into_iter()
-		.map(|row| row.cosmetic_id)
+		.map(|cosmetic| cosmetic.id)
 		.collect::<HashSet<_>>();
 	if owned.is_empty() {
 		return Ok(OwnedPalettes::default());

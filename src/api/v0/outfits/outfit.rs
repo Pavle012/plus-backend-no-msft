@@ -13,8 +13,8 @@ use axum::{
 	http::StatusCode,
 };
 use entities::{
-	cosmetic_allowed_slot, player_equipped_cosmetic, player_outfit,
-	player_outfit_cosmetic, player_owned_cosmetic, player_skin, prelude::*,
+	cosmetic, cosmetic_allowed_slot, player_equipped_cosmetic, player_outfit,
+	player_outfit_cosmetic, player_skin, prelude::*,
 	sea_orm_active_enums::BodySlot, user,
 };
 use schemars::JsonSchema;
@@ -36,6 +36,7 @@ use crate::api::{
 	v0::{
 		account::AuthenticatedPlayer,
 		bonuses::{deliver_discoveries, record_completions, refresh_bonuses},
+		cosmetics::may_wear,
 		websocket::{
 			announce_equipment_change, announce_particle_color_change, commit_look,
 			commit_particle_color, under_slot_rules,
@@ -165,7 +166,7 @@ fn apply_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Switch to an outfit")
 		.description(
 			"Replaces the player's equipped cosmetics with the outfit's, skipping any \
-			 that are no longer owned, sets the particle color and makes the outfit \
+			 that can no longer be worn, sets the particle color and makes the outfit \
 			 active. Changes are broadcast to websocket watchers and the player's own \
 			 connections. The client applies the outfit's skin and Mojang cape itself. \
 			 A blank outfit instead takes on the player's current cosmetics, and its \
@@ -771,21 +772,18 @@ async fn apply_outfit(
 		active.update(&txn).await?
 	};
 
-	let owned: HashSet<i32> = PlayerOwnedCosmetic::find()
-		.filter(player_owned_cosmetic::Column::PlayerId.eq(player.id))
-		.filter(
-			player_owned_cosmetic::Column::CosmeticId
-				.is_in(outfit_cosmetics.values().copied()),
-		)
+	let wearable: HashSet<i32> = Cosmetic::find()
+		.filter(may_wear(player.id))
+		.filter(cosmetic::Column::Id.is_in(outfit_cosmetics.values().copied()))
 		.all(&txn)
 		.await?
 		.into_iter()
-		.map(|row| row.cosmetic_id)
+		.map(|cosmetic| cosmetic.id)
 		.collect();
 
 	let equipped: HashMap<BodySlot, i32> = outfit_cosmetics
 		.iter()
-		.filter(|(_, cosmetic_id)| owned.contains(cosmetic_id))
+		.filter(|(_, cosmetic_id)| wearable.contains(cosmetic_id))
 		.map(|(slot, cosmetic_id)| (slot.clone(), *cosmetic_id))
 		.collect();
 

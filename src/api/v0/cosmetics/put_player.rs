@@ -26,7 +26,7 @@ use crate::api::{
 	v0::{
 		account::AuthenticatedPlayer,
 		bonuses::{deliver_discoveries, record_completions, resolve_transition},
-		cosmetics::PartialEquippedCosmetics,
+		cosmetics::{PartialEquippedCosmetics, may_wear},
 		outfits::mirror_active_outfit_slots,
 		websocket::{adopt_aura_color, announce_equipment_change},
 	},
@@ -96,8 +96,7 @@ async fn endpoint(
 	let updates = state.realtime.player_updates.lock(player.minecraft_uuid).await;
 	let recorded = {
 		use entities::{
-			cosmetic_allowed_slot, player_equipped_cosmetic, player_owned_cosmetic,
-			prelude::*,
+			cosmetic_allowed_slot, player_equipped_cosmetic, prelude::*,
 		};
 		use sea_orm::sea_query::{Expr, OnConflict};
 
@@ -113,13 +112,12 @@ async fn endpoint(
 
 		for (slot, value) in body.equipment.equipped.clone() {
 			if let Some(id) = value {
-				let owned = PlayerOwnedCosmetic::find()
-					.filter(player_owned_cosmetic::Column::PlayerId.eq(player.id))
-					.filter(player_owned_cosmetic::Column::CosmeticId.eq(id))
+				let wearable = Cosmetic::find_by_id(id)
+					.filter(may_wear(player.id))
 					.one(&txn)
 					.await?
 					.is_some();
-				if !owned {
+				if !wearable {
 					return Err(ResponseError::UnownedCosmetic { id });
 				}
 

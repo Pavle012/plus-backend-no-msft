@@ -25,7 +25,7 @@ use crate::api::{
 		account::OptionalAuthenticationExtractor,
 		cosmetics::{
 			CosmeticInfo, EmoteInfo, EquippedCosmetics, group_cosmetics, load_assets,
-			load_groups,
+			load_groups, may_wear,
 		},
 	},
 };
@@ -44,9 +44,10 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getPlayerCosmetics")
 		.summary("Get a player's cosmetic status")
 		.description(
-			"Lists a player's equipped cosmetics. Every owned cosmetic is included \
-			 only when the request is authenticated as that player; for anyone else \
-			 the listing is narrowed to what they currently wear.",
+			"Lists a player's equipped cosmetics. Every cosmetic they own, or \
+			 may wear through a role, is included only when the request is \
+			 authenticated as that player; for anyone else the listing is narrowed \
+			 to what they currently wear.",
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::BAD_REQUEST.as_u16() }, String, _>(|res| {
@@ -93,7 +94,7 @@ pub struct Response {
 	equipped: EquippedCosmetics,
 	particle_color: Option<i32>,
 	/// Rentals, by cosmetic or emote id, with when each runs out. Anything
-	/// owned and not listed is owned for good.
+	/// not listed is owned for good or wearable through a role.
 	expiring: HashMap<i32, DateTime<FixedOffset>>,
 }
 
@@ -117,7 +118,7 @@ async fn endpoint(
 		use std::collections::HashMap;
 
 		use entities::{
-			player_equipped_cosmetic, player_owned_cosmetic, prelude::*,
+			cosmetic, player_equipped_cosmetic, player_owned_cosmetic, prelude::*,
 			sea_orm_active_enums::CosmeticType, user,
 		};
 
@@ -143,27 +144,29 @@ async fn endpoint(
 				}),
 		);
 
-		let owned = PlayerOwnedCosmetic::find()
-			.filter(player_owned_cosmetic::Column::PlayerId.eq(target.id))
+		let cosmetics = Cosmetic::find()
+			.filter(may_wear(target.id))
 			.apply_if(
 				(!is_self)
 					.then(|| response.equipped.values().copied().collect::<Vec<_>>()),
-				|query, equipped| {
-					query
-						.filter(player_owned_cosmetic::Column::CosmeticId.is_in(equipped))
-				},
+				|query, equipped| query.filter(cosmetic::Column::Id.is_in(equipped)),
 			)
-			.find_also_related(Cosmetic)
 			.all(&state.database)
 			.await?;
 
-		response.expiring = owned
-			.iter()
-			.filter_map(|(row, _)| Some((row.cosmetic_id, row.expires_at?)))
+		response.expiring = PlayerOwnedCosmetic::find()
+			.filter(player_owned_cosmetic::Column::PlayerId.eq(target.id))
+			.filter(
+				player_owned_cosmetic::Column::CosmeticId
+					.is_in(cosmetics.iter().map(|cosmetic| cosmetic.id)),
+			)
+			.all(&state.database)
+			.await?
+			.into_iter()
+			.filter_map(|row| Some((row.cosmetic_id, row.expires_at?)))
 			.collect();
 
 		// No enabled check here: a cosmetic the player owns is theirs for good,
-		let cosmetics: Vec<_> = owned.into_iter().filter_map(|(_, c)| c).collect();
 		if cosmetics.is_empty() {
 			return Ok(Json(response));
 		}

@@ -12,7 +12,7 @@ use axum::{
 	response::IntoResponse,
 };
 use entities::{
-	cosmetic, cosmetic_group, player_equipped_cosmetic, player_owned_cosmetic,
+	cosmetic, cosmetic_group, player_equipped_cosmetic,
 	prelude::*, sea_orm_active_enums::BodySlot, user,
 };
 use schemars::JsonSchema;
@@ -25,7 +25,7 @@ use crate::api::{
 	state::PlayerRuntimeState,
 	v0::{
 		account::OptionalAuthenticationExtractor,
-		cosmetics::{CosmeticInfo, group_cosmetics, load_assets, load_groups},
+		cosmetics::{CosmeticInfo, group_cosmetics, load_assets, load_groups, may_wear},
 	},
 };
 
@@ -68,7 +68,7 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			"Returns the definitions of the given cosmetic variant ids in the same \
 			 shape as the cosmetic list, including variants the list leaves out. \
 			 A hidden cosmetic is only returned while someone has it equipped, or \
-			 when the request is authenticated as a player who owns it. Unknown \
+			 when the request is authenticated as a player who may wear it. Unknown \
 			 ids are left out.",
 		)
 		.tag("cosmetics")
@@ -246,14 +246,18 @@ async fn shared_hidden(
 		shared.extend(worn);
 	}
 
-	if let Some(uuid) = authenticated {
+	if let Some(uuid) = authenticated
+		&& let Some(player) = User::find()
+			.filter(user::Column::MinecraftUuid.eq(uuid))
+			.one(&state.database)
+			.await?
+	{
 		shared.extend(
-			PlayerOwnedCosmetic::find()
+			Cosmetic::find()
 				.select_only()
-				.column(player_owned_cosmetic::Column::CosmeticId)
-				.inner_join(User)
-				.filter(user::Column::MinecraftUuid.eq(uuid))
-				.filter(player_owned_cosmetic::Column::CosmeticId.is_in(hidden.to_vec()))
+				.column(cosmetic::Column::Id)
+				.filter(may_wear(player.id))
+				.filter(cosmetic::Column::Id.is_in(hidden.to_vec()))
 				.into_tuple::<i32>()
 				.all(&state.database)
 				.await?,

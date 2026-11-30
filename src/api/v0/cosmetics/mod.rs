@@ -21,23 +21,25 @@ use std::{
 
 use aide::axum::ApiRouter;
 use entities::{
-	asset, cosmetic, cosmetic_group,
+	asset, cosmetic, cosmetic_group, player_owned_cosmetic,
 	prelude::{Asset, CosmeticGroup, CosmeticGroupAllowedSlot},
-	product_settings,
+	product_settings, role,
 	sea_orm_active_enums::{BodySlot, CosmeticType},
+	user_role,
 };
 use moka::future::Cache;
 use s3::{Bucket, error::S3Error};
 use sea_orm::{
 	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-	sea_query::Query,
+	sea_query::{Expr, ExprTrait as _, Query, SelectStatement},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
 	api::{
-		ApiState, state::RealtimeState, v0::websocket::structs::ClientBoundPacket,
+		ApiState, permissions::perm, state::RealtimeState,
+		v0::websocket::structs::ClientBoundPacket,
 	},
 	utils::debounce::Debouncer,
 };
@@ -200,6 +202,38 @@ pub(in crate::api) fn in_enabled_group() -> Condition {
 					.to_owned(),
 			),
 		)
+}
+
+pub(in crate::api) fn owned_ids(player_id: i32) -> SelectStatement {
+	Query::select()
+		.column(player_owned_cosmetic::Column::CosmeticId)
+		.from(player_owned_cosmetic::Entity)
+		.and_where(player_owned_cosmetic::Column::PlayerId.eq(player_id))
+		.to_owned()
+}
+
+/// Matches cosmetics the player owns, or every cosmetic, hidden ones included,
+/// while one of their roles has `EQUIP_ANY_COSMETIC`.
+pub(in crate::api) fn may_wear(player_id: i32) -> Condition {
+	let privileged_roles = Query::select()
+		.column(role::Column::Id)
+		.from(role::Entity)
+		.and_where(
+			Expr::col(role::Column::Permissions)
+				.bit_and(perm::EQUIP_ANY_COSMETIC as i64)
+				.ne(0),
+		)
+		.to_owned();
+	let privileged = Query::select()
+		.column(user_role::Column::UserId)
+		.from(user_role::Entity)
+		.and_where(user_role::Column::UserId.eq(player_id))
+		.and_where(user_role::Column::RoleId.in_subquery(privileged_roles))
+		.to_owned();
+
+	Condition::any()
+		.add(cosmetic::Column::Id.in_subquery(owned_ids(player_id)))
+		.add(Expr::exists(privileged))
 }
 
 /// Matches cosmetics sold under a storefront product and not taken off sale.
@@ -552,14 +586,24 @@ pub(super) struct PartialEquippedCosmetics {
 pub(crate) mod tests {
 	use entities::{
 		asset, cosmetic, cosmetic_group,
+		prelude::Cosmetic,
 		sea_orm_active_enums::{AssetKind, BodySlot, CosmeticType},
 	};
+	use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
 
 	use super::{
 		BucketKey, CachedAssetInfo, Groups, PartialEquippedCosmetics, VariantInfo,
-		bucket_variants, is_redundant_variant,
+		bucket_variants, is_redundant_variant, may_wear,
 	};
 	use crate::utils::hash::sha256_hex;
+
+	#[test]
+	fn unowned_cosmetics_need_the_role_toggle() {
+		let sql = Cosmetic::find().filter(may_wear(7)).build(DbBackend::Postgres).to_string();
+		assert!(sql.contains(r#""player_owned_cosmetic"."player_id" = 7) OR EXISTS("#), "{sql}");
+		assert!(sql.contains(r#""user_role"."user_id" = 7"#), "{sql}");
+		assert!(sql.contains(r#"("permissions" & 65536) <> 0"#), "{sql}");
+	}
 
 	pub(crate) fn cosmetic(id: i32, r#type: CosmeticType) -> cosmetic::Model {
 		cosmetic::Model {

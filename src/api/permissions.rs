@@ -46,6 +46,9 @@ pub(crate) mod perm {
 	pub(crate) const MANAGE_EVENTS: u64 = 1 << 14;
 	/// Reading and answering the chats of players who delegated them to you.
 	pub(crate) const ACT_AS_DELEGATE: u64 = 1 << 15;
+	/// Wearing any cosmetic, hidden ones included, without owning it. Never implied by
+	/// `ADMINISTRATOR`.
+	pub(crate) const EQUIP_ANY_COSMETIC: u64 = 1 << 16;
 
 	/// Everything that works from the catalogue, which may therefore read it.
 	pub(crate) const CATALOG_READERS: u64 = MANAGE_STORE

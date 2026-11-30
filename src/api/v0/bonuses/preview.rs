@@ -16,13 +16,12 @@ use axum::{
 };
 use chrono::Utc;
 use entities::{
-	cosmetic, cosmetic_allowed_slot, player_owned_cosmetic, prelude::*,
+	cosmetic, cosmetic_allowed_slot, prelude::*,
 	sea_orm_active_enums::BodySlot,
 };
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Select,
-	sea_query::Query,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -32,7 +31,7 @@ use crate::api::{
 	ApiState, error_response,
 	permissions::{Require, perm},
 	rate_limit::RateLimiter,
-	v0::{account::AuthenticatedPlayer, cosmetics::in_enabled_group},
+	v0::{account::AuthenticatedPlayer, cosmetics::{in_enabled_group, may_wear}},
 };
 
 pub(crate) const MAX_PREVIEW_ITEMS: usize = 32;
@@ -98,7 +97,7 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Returns the bonus effects the given cosmetics would give if worn \
 			 together. They must fit one per slot, as when equipping, and each \
-			 must be in the catalogue or owned by the player. Nothing is \
+			 must be in the catalogue or wearable by the player. Nothing is \
 			 recorded, and the request is rate limited per player.",
 		)
 		.tag("cosmetics")
@@ -162,11 +161,6 @@ fn wearable_query(viewer: Viewer, cosmetic_ids: &[i32]) -> Select<CosmeticAllowe
 	let Viewer::Player(player_id) = viewer else {
 		return query;
 	};
-	let owned = Query::select()
-		.column(player_owned_cosmetic::Column::CosmeticId)
-		.from(player_owned_cosmetic::Entity)
-		.and_where(player_owned_cosmetic::Column::PlayerId.eq(player_id))
-		.to_owned();
 	query.filter(
 		Condition::any()
 			.add(
@@ -174,7 +168,7 @@ fn wearable_query(viewer: Viewer, cosmetic_ids: &[i32]) -> Select<CosmeticAllowe
 					.add(cosmetic::Column::Enabled.eq(true))
 					.add(in_enabled_group()),
 			)
-			.add(cosmetic::Column::Id.in_subquery(owned)),
+			.add(may_wear(player_id)),
 	)
 }
 

@@ -307,7 +307,7 @@ async fn expand_groups(
 	Ok(cosmetics.into_values().collect())
 }
 
-fn split_emotes<'a>(cosmetics: impl Iterator<Item = &'a cosmetic::Model>) -> (Vec<i32>, Vec<i32>) {
+pub(in crate::api) fn split_emotes<'a>(cosmetics: impl Iterator<Item = &'a cosmetic::Model>) -> (Vec<i32>, Vec<i32>) {
 	let (emotes, cosmetics): (Vec<_>, Vec<_>) =
 		cosmetics.partition(|cosmetic| matches!(cosmetic.r#type, CosmeticType::Emote));
 	(
