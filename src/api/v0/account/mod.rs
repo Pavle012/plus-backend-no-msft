@@ -1,5 +1,6 @@
 mod link_puid;
 pub(crate) mod links;
+mod discord_login;
 mod login;
 mod login_key;
 pub(super) mod mods;
@@ -31,6 +32,7 @@ pub const PASETO_IMPLICIT_ASSERT: Option<&[u8]> = Some(b"plus-backend");
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.merge(login::router())
+		.merge(discord_login::router())
 		.merge(login_key::router())
 		.merge(link_puid::router())
 		.merge(links::router())

@@ -1,8 +1,8 @@
-//! Per-player login keys issued through the Discord bot.
+//! Per-player login keys issued through the Discord bot or the in-game Discord sign-in.
 //!
-//! The bot registers a Minecraft name for a Discord account and receives a secret key.
-//! The player puts that key into the mod. At login the key proves the caller is the
-//! Discord account's owner, and the first login binds the key to the player's UUID.
+//! A key is registered for a Discord account and a Minecraft name. The player puts it
+//! into the mod. At login the key proves the caller is the Discord account's owner, and
+//! the first login binds the key to the player's UUID.
 
 use std::sync::OnceLock;
 
@@ -76,7 +76,7 @@ impl<S: Sync> FromRequestParts<S> for BotSecretHeader {
         }
 }
 
-fn sha256_hex(input: &str) -> String {
+pub(super) fn sha256_hex(input: &str) -> String {
         Sha256::digest(input.as_bytes())
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
@@ -116,13 +116,13 @@ fn is_unique_violation(err: &DbErr) -> bool {
 
 #[derive(thiserror::Error, Debug)]
 pub enum KeyAuthError {
-        #[error("A login key is required, get one from the Discord bot")]
+        #[error("A login key is required, sign in with Discord from the game")]
         Missing,
         #[error("Invalid login key")]
         Invalid,
         #[error("This key is registered to a different player name")]
         NameMismatch,
-        #[error("This key is bound to a different player, ask the bot for a new key to rebind")]
+        #[error("This key is bound to a different player, sign in with Discord again to rebind")]
         PlayerMismatch,
         #[error("This player is already registered to another Discord account")]
         PlayerTaken,
@@ -207,7 +207,7 @@ async fn bind(db: &DatabaseConnection, key_id: i32, user_id: i32) -> Result<(), 
 }
 
 // ---------------------------------------------------------------------------
-// Bot-facing endpoints
+// Issuing keys, shared by the bot endpoint and the Discord sign-in
 // ---------------------------------------------------------------------------
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -240,6 +240,65 @@ impl IntoResponse for BotError {
                 )
         }
 }
+
+const UPSERT_KEY: &str = "INSERT INTO login_key \
+        (discord_id, discord_name, username, username_lower, key_hash) \
+        VALUES ($1, $2, $3, $4, $5) \
+        ON CONFLICT (discord_id) DO UPDATE SET \
+                discord_name = EXCLUDED.discord_name, \
+                username = EXCLUDED.username, \
+                username_lower = EXCLUDED.username_lower, \
+                key_hash = EXCLUDED.key_hash, \
+                user_id = NULL, \
+                created_at = now(), \
+                last_login_at = NULL";
+
+/// Registers `username` for the Discord account and returns a fresh login key.
+/// Calling it again for the same Discord account replaces its key and name and
+/// clears the player binding.
+pub(super) async fn issue_key(
+        db: &DatabaseConnection,
+        discord_id: &str,
+        discord_name: Option<String>,
+        username: &str,
+) -> Result<String, BotError> {
+        let username = username.trim();
+        if !is_plausible_username(username) {
+                return Err(BotError::InvalidUsername);
+        }
+
+        let discord_id = discord_id.trim();
+        if !(1..=24).contains(&discord_id.len())
+                || !discord_id.bytes().all(|byte| byte.is_ascii_digit())
+        {
+                return Err(BotError::InvalidDiscordId);
+        }
+
+        let discord_name = discord_name.map(|name| name.chars().take(64).collect::<String>());
+
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        let key = format!("{KEY_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
+
+        let values: Vec<Value> = vec![
+                Value::from(discord_id.to_owned()),
+                Value::from(discord_name),
+                Value::from(username.to_owned()),
+                Value::from(username.to_ascii_lowercase()),
+                Value::from(sha256_hex(&key)),
+        ];
+
+        match db.execute(statement(UPSERT_KEY, values)).await {
+                Ok(_) => Ok(key),
+                // The Discord id conflict is handled by the upsert, so this is the name
+                Err(err) if is_unique_violation(&err) => Err(BotError::NameTaken),
+                Err(err) => Err(err.into()),
+        }
+}
+
+// ---------------------------------------------------------------------------
+// Bot-facing endpoints
+// ---------------------------------------------------------------------------
 
 fn check_bot_secret(provided: Option<&str>) -> Result<(), BotError> {
         let expected = bot_secret().ok_or(BotError::NotConfigured)?;
@@ -302,18 +361,6 @@ pub(super) fn router() -> ApiRouter<ApiState> {
                 )
 }
 
-const UPSERT_KEY: &str = "INSERT INTO login_key \
-        (discord_id, discord_name, username, username_lower, key_hash) \
-        VALUES ($1, $2, $3, $4, $5) \
-        ON CONFLICT (discord_id) DO UPDATE SET \
-                discord_name = EXCLUDED.discord_name, \
-                username = EXCLUDED.username, \
-                username_lower = EXCLUDED.username_lower, \
-                key_hash = EXCLUDED.key_hash, \
-                user_id = NULL, \
-                created_at = now(), \
-                last_login_at = NULL";
-
 #[tracing::instrument(level = "debug", skip_all)]
 async fn register(
         State(state): State<ApiState>,
@@ -323,39 +370,7 @@ async fn register(
         check_bot_secret(secret.as_deref())?;
 
         let username = body.username.trim().to_owned();
-        if !is_plausible_username(&username) {
-                return Err(BotError::InvalidUsername);
-        }
-
-        let discord_id = body.discord_id.trim().to_owned();
-        if !(1..=24).contains(&discord_id.len())
-                || !discord_id.bytes().all(|byte| byte.is_ascii_digit())
-        {
-                return Err(BotError::InvalidDiscordId);
-        }
-
-        let discord_name = body
-                .discord_name
-                .map(|name| name.chars().take(64).collect::<String>());
-
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        let key = format!("{KEY_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
-
-        let values: Vec<Value> = vec![
-                Value::from(discord_id),
-                Value::from(discord_name),
-                Value::from(username.clone()),
-                Value::from(username.to_ascii_lowercase()),
-                Value::from(sha256_hex(&key)),
-        ];
-
-        match state.database.execute(statement(UPSERT_KEY, values)).await {
-                Ok(_) => {}
-                // The Discord id conflict is handled by the upsert, so this is the name
-                Err(err) if is_unique_violation(&err) => return Err(BotError::NameTaken),
-                Err(err) => return Err(err.into()),
-        }
+        let key = issue_key(&state.database, &body.discord_id, body.discord_name, &username).await?;
 
         Ok(Json(RegisterResponse { key, username }))
 }

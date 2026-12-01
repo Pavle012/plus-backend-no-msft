@@ -54,6 +54,53 @@ impl DiscordOAuth {
 			redirect_uri: args.discord_redirect_uri.clone(),
 		})
 	}
+
+	pub(crate) fn authorize_url(&self, redirect_uri: &str, state: &str) -> String {
+		reqwest::Url::parse_with_params(
+			"https://discord.com/oauth2/authorize",
+			[
+				("client_id", self.client_id.as_str()),
+				("response_type", "code"),
+				("scope", "identify"),
+				("redirect_uri", redirect_uri),
+				("state", state),
+			],
+		)
+		.expect("static Discord authorize url is valid")
+		.into()
+	}
+
+	pub(crate) async fn identify(
+		&self,
+		client: &reqwest::Client,
+		code: &str,
+		redirect_uri: &str,
+	) -> Result<DiscordIdentity, reqwest::Error> {
+		let token: DiscordToken = client
+			.post("https://discord.com/api/oauth2/token")
+			.timeout(DISCORD_TIMEOUT)
+			.basic_auth(&self.client_id, Some(&self.client_secret))
+			.form(&[
+				("grant_type", "authorization_code"),
+				("code", code),
+				("redirect_uri", redirect_uri),
+			])
+			.send()
+			.await?
+			.error_for_status()?
+			.json()
+			.await?;
+
+		client
+			.get("https://discord.com/api/users/@me")
+			.timeout(DISCORD_TIMEOUT)
+			.bearer_auth(&token.access_token)
+			.send()
+			.await?
+			.error_for_status()?
+			.json()
+			.await
+	}
 }
 
 /// Pending OAuth `state` values, each mapped to the user who started the link.
@@ -119,9 +166,9 @@ struct DiscordToken {
 }
 
 #[derive(Deserialize)]
-struct DiscordUser {
-	id: String,
-	username: String,
+pub(crate) struct DiscordIdentity {
+	pub(crate) id: String,
+	pub(crate) username: String,
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -205,19 +252,9 @@ async fn start_discord(
 
 	// No `prompt=none`: the consent screen is what stops someone completing a
 	// link they were sent, which would tie their Discord to the sender.
-	let url = reqwest::Url::parse_with_params(
-		"https://discord.com/oauth2/authorize",
-		[
-			("client_id", discord.client_id.as_str()),
-			("response_type", "code"),
-			("scope", "identify"),
-			("redirect_uri", discord.redirect_uri.as_str()),
-			("state", link_state.as_str()),
-		],
-	)
-	.expect("static Discord authorize url is valid");
-
-	Ok(Json(StartLinkResponse { url: url.into() }))
+	Ok(Json(StartLinkResponse {
+		url: discord.authorize_url(&discord.redirect_uri, &link_state),
+	}))
 }
 
 #[tracing::instrument(level = "debug", skip(state, query))]
@@ -233,31 +270,8 @@ async fn discord_callback(
 		.ok_or(LinkError::InvalidState)?;
 	let code = query.code.ok_or(LinkError::Cancelled)?;
 
-	let token: DiscordToken = state
-		.client
-		.post("https://discord.com/api/oauth2/token")
-		.timeout(DISCORD_TIMEOUT)
-		.basic_auth(&discord.client_id, Some(&discord.client_secret))
-		.form(&[
-			("grant_type", "authorization_code"),
-			("code", code.as_str()),
-			("redirect_uri", discord.redirect_uri.as_str()),
-		])
-		.send()
-		.await?
-		.error_for_status()?
-		.json()
-		.await?;
-
-	let discord_user: DiscordUser = state
-		.client
-		.get("https://discord.com/api/users/@me")
-		.timeout(DISCORD_TIMEOUT)
-		.bearer_auth(&token.access_token)
-		.send()
-		.await?
-		.error_for_status()?
-		.json()
+	let discord_user = discord
+		.identify(&state.client, &code, &discord.redirect_uri)
 		.await?;
 
 	link(

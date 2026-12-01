@@ -121,6 +121,8 @@ pub(super) struct ApiState {
 	pub(super) oidc_issuer: String,
 	pub(super) oidc_signing_key: Arc<OidcSigningKey>,
 	pub(super) oidc_codes: Cache<String, AuthorizationCode>,
+	pub(super) dashboard_discord_states: Cache<String, ()>,
+	pub(super) dashboard_discord_redirect_uri: Option<String>,
 	pub(super) special_chat_targets: Vec<Uuid>,
 	pub(super) special_chat_auto_reply: Option<String>,
 	pub(super) discord: Option<DiscordOAuth>,
@@ -232,6 +234,12 @@ impl ApiState {
 			oidc_issuer: args.oidc_issuer.clone(),
 			oidc_signing_key: Arc::new(oidc_signing_key),
 			oidc_codes: oidc::new_authorization_code_cache(),
+			dashboard_discord_states: Cache::builder()
+				.time_to_live(Duration::from_secs(10 * 60))
+				.max_capacity(10_000)
+				.build(),
+			dashboard_discord_redirect_uri: (!args.dashboard_discord_redirect_uri.is_empty())
+				.then(|| args.dashboard_discord_redirect_uri.clone()),
 			special_chat_targets: args.special_chat_targets.clone(),
 			special_chat_auto_reply: args.special_chat_auto_reply.clone(),
 			discord: DiscordOAuth::from_args(args),

@@ -1,52 +1,61 @@
-//! Admin dashboard sign-in. The browser does the Microsoft and Xbox Live
-//! steps itself; Mojang's endpoints send no CORS headers, so the last hop -
-//! trading the XSTS token for a Minecraft profile - happens here.
+//! Discord sign-in for the admin dashboard.
 
 use std::time::Duration;
 
 use aide::{
 	OperationIo,
-	axum::{ApiRouter, routing::post_with},
+	axum::{
+		ApiRouter,
+		routing::{get_with, post_with},
+	},
 	transform::TransformOperation,
 };
 use axum::{
 	Json,
-	extract::{FromRequestParts, State},
+	extract::{FromRequestParts, Query, State},
 	http::{HeaderValue, StatusCode, header, request::Parts},
 	response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngCore as _;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
 	api::{
 		ApiState, permissions,
 		rate_limit::ClientAddress,
-		v0::account::{SESSION_COOKIE, TokenAccess, from_dashboard, mint_token},
+		v0::account::{SESSION_COOKIE, TokenAccess, mint_token},
 	},
 	database::DatabaseUserExt,
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60 * 12);
-const MOJANG_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum DashboardError {
 	#[error("Sign-in is only accepted from the admin dashboard")]
 	WrongOrigin,
-	#[error("Minecraft rejected that Xbox Live token")]
-	Rejected,
-	#[error("That Microsoft account does not own Minecraft")]
-	NoProfile,
+	#[error("Discord sign-in is not configured on this server")]
+	NotConfigured,
+	#[error("The dashboard OAuth callback must use this dashboard's origin")]
+	InvalidRedirect,
+	#[error("This Discord sign-in link has expired or was already used")]
+	InvalidState,
+	#[error("Discord sign-in was cancelled")]
+	Cancelled,
+	#[error("This Discord account is not bound to a player")]
+	UnboundAccount,
 	#[error("Your account has no dashboard permissions")]
 	NoPermissions,
 	#[error("Your account is blacklisted")]
 	Blacklisted,
 	#[error("Too many sign-in attempts, try again in a minute")]
 	RateLimited,
-	#[error("Unable to reach Minecraft services: {0}")]
-	Mojang(#[from] reqwest::Error),
+	#[error("Unable to reach Discord: {0}")]
+	Discord(#[from] reqwest::Error),
 	#[error("Unable to construct session token: {0}")]
 	Token(#[from] pasetors::errors::Error),
 	#[error("Unable to query database: {0}")]
@@ -57,12 +66,15 @@ impl IntoResponse for DashboardError {
 	fn into_response(self) -> Response {
 		crate::api::error_response(
 			match self {
-				Self::WrongOrigin | Self::NoPermissions | Self::Blacklisted => {
-					StatusCode::FORBIDDEN
-				}
-				Self::Rejected | Self::NoProfile => StatusCode::UNAUTHORIZED,
+				Self::WrongOrigin
+				| Self::InvalidRedirect
+				| Self::NoPermissions
+				| Self::Blacklisted => StatusCode::FORBIDDEN,
+				Self::Cancelled | Self::UnboundAccount => StatusCode::UNAUTHORIZED,
+				Self::InvalidState => StatusCode::BAD_REQUEST,
+				Self::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
 				Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-				Self::Mojang(_) => StatusCode::BAD_GATEWAY,
+				Self::Discord(_) => StatusCode::BAD_GATEWAY,
 				Self::Token(_) | Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
@@ -70,28 +82,9 @@ impl IntoResponse for DashboardError {
 	}
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct LoginRequest {
-	/// The user hash (`uhs`) from the XSTS response.
-	user_hash: String,
-	/// An XSTS token for the `rp://api.minecraftservices.com/` relying party.
-	xsts_token: String,
-}
-
-#[derive(Deserialize)]
-struct MinecraftToken {
-	access_token: String,
-}
-
-#[derive(Deserialize)]
-struct MinecraftProfile {
-	id: Uuid,
-	name: String,
-}
-
-/// Requests from a page other than the dashboard, which must not be able to
-/// set or clear its session.
-struct DashboardOrigin;
+/// Requests from a page other than the configured dashboard must not start or
+/// clear its session.
+struct DashboardOrigin(HeaderValue);
 
 impl aide::OperationInput for DashboardOrigin {}
 
@@ -102,20 +95,43 @@ impl FromRequestParts<ApiState> for DashboardOrigin {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		from_dashboard(parts, state)
-			.then_some(Self)
-			.ok_or(DashboardError::WrongOrigin)
+		let origin = parts
+			.headers
+			.get(http::header::ORIGIN)
+			.filter(|origin| state.dashboard_origins.contains(origin))
+			.ok_or(DashboardError::WrongOrigin)?;
+		Ok(Self(origin.clone()))
 	}
 }
 
-fn login_doc(op: TransformOperation) -> TransformOperation {
-	op.id("dashboardLogin")
-		.summary("Sign in to the admin dashboard")
+#[derive(Debug, Serialize, JsonSchema)]
+struct DiscordStartResponse {
+	/// Open in the browser to sign in.
+	url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DiscordCallbackQuery {
+	code: Option<String>,
+	state: String,
+	#[serde(default)]
+	error: Option<String>,
+}
+
+fn start_doc(op: TransformOperation) -> TransformOperation {
+	op.id("startDashboardDiscordLogin")
+		.summary("Start Discord sign-in to the admin dashboard")
 		.description(
-			"Trades an XSTS token for the caller's Minecraft profile and sets \
-			 an HttpOnly session cookie. Only players holding at least one \
-			 permission may sign in, and only from a dashboard origin.",
+			"Returns a Discord authorization URL. The Discord account must already \
+			 be bound to a player who has dashboard permissions.",
 		)
+		.tag("dashboard")
+}
+
+fn callback_doc(op: TransformOperation) -> TransformOperation {
+	op.id("dashboardDiscordCallback")
+		.summary("Complete Discord sign-in to the admin dashboard")
+		.description("Discord redirects the browser here after authorization.")
 		.tag("dashboard")
 }
 
@@ -125,10 +141,26 @@ fn logout_doc(op: TransformOperation) -> TransformOperation {
 		.tag("dashboard")
 }
 
+fn redirect_origin_matches(origin: &str, redirect_uri: &str) -> bool {
+	reqwest::Url::parse(redirect_uri)
+		.ok()
+		.is_some_and(|url| url.origin().ascii_serialization() == origin)
+}
+
 pub(super) fn router() -> ApiRouter<ApiState> {
 	let router = ApiRouter::new()
-		.api_route("/dashboard/login", post_with(self::login, self::login_doc))
-		.api_route("/dashboard/logout", post_with(self::logout, self::logout_doc));
+		.api_route(
+			"/dashboard/discord/start",
+			post_with(self::start_discord, self::start_doc),
+		)
+		.api_route(
+			"/dashboard/discord/callback",
+			get_with(self::discord_callback, self::callback_doc),
+		)
+		.api_route(
+			"/dashboard/logout",
+			post_with(self::logout, self::logout_doc),
+		);
 
 	#[cfg(debug_assertions)]
 	let router = router.api_route(
@@ -151,18 +183,11 @@ fn session_cookie(token: &str, max_age: Duration) -> HeaderValue {
 	.expect("paseto tokens are header safe")
 }
 
-/// Signs `uuid` in, provided they hold any permission at all.
-async fn start_session(
-	state: &ApiState,
-	uuid: Uuid,
-	username: Option<&str>,
-) -> Result<String, DashboardError> {
+/// Signs in a known player only when they still hold a dashboard role.
+async fn start_session(state: &ApiState, uuid: Uuid) -> Result<String, DashboardError> {
 	let player = entities::prelude::User::get_or_create(&state.database, uuid).await?;
 	if player.blacklisted {
 		return Err(DashboardError::Blacklisted);
-	}
-	if let Some(username) = username {
-		entities::prelude::User::set_username(&state.database, player.id, username).await?;
 	}
 
 	let roles = permissions::roles_of(&state.database, player.id).await?;
@@ -170,17 +195,22 @@ async fn start_session(
 		return Err(DashboardError::NoPermissions);
 	}
 
-	tracing::info!(%uuid, "Signed in to the dashboard");
-	Ok(mint_token(state, uuid, false, SESSION_TTL, TokenAccess::Dashboard)?)
+	tracing::info!(%uuid, "Signed in to the dashboard with Discord");
+	Ok(mint_token(
+		state,
+		uuid,
+		false,
+		SESSION_TTL,
+		TokenAccess::Dashboard,
+	)?)
 }
 
-#[tracing::instrument(level = "debug", skip_all)]
-async fn login(
+#[tracing::instrument(level = "debug", skip(state, origin))]
+async fn start_discord(
 	State(state): State<ApiState>,
-	_origin: DashboardOrigin,
+	origin: DashboardOrigin,
 	ClientAddress(address): ClientAddress,
-	Json(body): Json<LoginRequest>,
-) -> Result<Response, DashboardError> {
+) -> Result<Json<DiscordStartResponse>, DashboardError> {
 	if let Some(address) = address
 		&& state
 			.dashboard_login_limit
@@ -191,43 +221,85 @@ async fn login(
 		return Err(DashboardError::RateLimited);
 	}
 
-	let response = state
-		.client
-		.post("https://api.minecraftservices.com/authentication/login_with_xbox")
-		.timeout(MOJANG_TIMEOUT)
-		.json(&serde_json::json!({
-			"identityToken": format!("XBL3.0 x={};{}", body.user_hash, body.xsts_token),
-		}))
-		.send()
-		.await?;
-	if response.status().is_client_error() {
-		return Err(DashboardError::Rejected);
+	let discord = state
+		.discord
+		.as_ref()
+		.ok_or(DashboardError::NotConfigured)?;
+	let redirect_uri = state
+		.dashboard_discord_redirect_uri
+		.as_deref()
+		.ok_or(DashboardError::NotConfigured)?;
+	let origin = origin.0.to_str().map_err(|_| DashboardError::WrongOrigin)?;
+	if !redirect_origin_matches(origin, redirect_uri) {
+		return Err(DashboardError::InvalidRedirect);
 	}
-	let minecraft: MinecraftToken = response.error_for_status()?.json().await?;
 
-	let response = state
-		.client
-		.get("https://api.minecraftservices.com/minecraft/profile")
-		.timeout(MOJANG_TIMEOUT)
-		.bearer_auth(&minecraft.access_token)
-		.send()
-		.await?;
-	// 404 when the account has never bought the game.
-	if response.status() == StatusCode::NOT_FOUND {
-		return Err(DashboardError::NoProfile);
+	let mut bytes = [0u8; 32];
+	rand::rng().fill_bytes(&mut bytes);
+	let oauth_state = URL_SAFE_NO_PAD.encode(bytes);
+	state
+		.dashboard_discord_states
+		.insert(oauth_state.clone(), ())
+		.await;
+
+	Ok(Json(DiscordStartResponse {
+		url: discord.authorize_url(redirect_uri, &oauth_state),
+	}))
+}
+
+#[tracing::instrument(level = "debug", skip(state, query))]
+async fn discord_callback(
+	State(state): State<ApiState>,
+	Query(query): Query<DiscordCallbackQuery>,
+) -> Result<Response, DashboardError> {
+	if state
+		.dashboard_discord_states
+		.remove(&query.state)
+		.await
+		.is_none()
+	{
+		return Err(DashboardError::InvalidState);
 	}
-	let profile: MinecraftProfile = response.error_for_status()?.json().await?;
+	if query.error.is_some() {
+		return Err(DashboardError::Cancelled);
+	}
+	let code = query.code.ok_or(DashboardError::Cancelled)?;
+	let discord = state
+		.discord
+		.as_ref()
+		.ok_or(DashboardError::NotConfigured)?;
+	let redirect_uri = state
+		.dashboard_discord_redirect_uri
+		.as_deref()
+		.ok_or(DashboardError::NotConfigured)?;
+	let identity = discord.identify(&state.client, &code, redirect_uri).await?;
 
-	let token = start_session(&state, profile.id, Some(&profile.name)).await?;
+	let row = state
+		.database
+		.query_one(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"SELECT u.minecraft_uuid \
+			 FROM login_key lk \
+			 INNER JOIN \"user\" u ON u.id = lk.user_id \
+			 WHERE lk.discord_id = $1 AND lk.user_id IS NOT NULL",
+			vec![Value::from(identity.id)],
+		))
+		.await?
+		.ok_or(DashboardError::UnboundAccount)?;
+	let uuid: Uuid = row.try_get("", "minecraft_uuid")?;
+	let token = start_session(&state, uuid).await?;
 
 	Ok((
-		StatusCode::NO_CONTENT,
-		[(header::SET_COOKIE, session_cookie(&token, SESSION_TTL))],
+		StatusCode::SEE_OTHER,
+		[
+			(header::LOCATION, HeaderValue::from_static("/")),
+			(header::SET_COOKIE, session_cookie(&token, SESSION_TTL)),
+		],
 	)
 		.into_response())
 }
 
-#[tracing::instrument(level = "debug", skip_all)]
+#[tracing::instrument(level = "debug", skip(_origin))]
 async fn logout(_origin: DashboardOrigin) -> Response {
 	(
 		StatusCode::NO_CONTENT,
@@ -237,7 +309,7 @@ async fn logout(_origin: DashboardOrigin) -> Response {
 }
 
 /// Debug builds only: lets local seed scripts and a local dashboard sign in
-/// without Microsoft.
+/// without Discord.
 #[cfg(debug_assertions)]
 mod dev {
 	use super::*;
@@ -262,6 +334,31 @@ mod dev {
 		}
 	}
 
+	#[cfg(test)]
+	mod tests {
+		use super::redirect_origin_matches;
+
+		#[test]
+		fn dashboard_callback_must_use_the_same_origin() {
+			assert!(redirect_origin_matches(
+				"https://admin.example.test:8443",
+				"https://admin.example.test:8443/api/v1/dashboard/discord/callback",
+			));
+			assert!(!redirect_origin_matches(
+				"https://admin.example.test",
+				"https://admin.example.test:8443/api/v1/dashboard/discord/callback",
+			));
+			assert!(!redirect_origin_matches(
+				"https://admin.example.test",
+				"https://attacker.example.test/api/v1/dashboard/discord/callback",
+			));
+			assert!(!redirect_origin_matches(
+				"https://admin.example.test",
+				"not a url",
+			));
+		}
+	}
+
 	#[derive(Debug, Deserialize, JsonSchema)]
 	pub(super) struct DevLoginRequest {
 		player: Uuid,
@@ -271,9 +368,6 @@ mod dev {
 		game: bool,
 	}
 
-	/// Compiled out of release builds, and even then only answers this machine:
-	/// debug builds bind every interface. Also returns the token for use as a
-	/// bearer token, since scripts have no cookie jar.
 	#[tracing::instrument(level = "debug", skip(state))]
 	pub(super) async fn dev_login(
 		State(state): State<ApiState>,
@@ -286,7 +380,7 @@ mod dev {
 		let token = if body.game {
 			mint_token(&state, body.player, true, SESSION_TTL, TokenAccess::Player)?
 		} else {
-			start_session(&state, body.player, None).await?
+			start_session(&state, body.player).await?
 		};
 
 		Ok((

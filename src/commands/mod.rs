@@ -183,6 +183,13 @@ pub(crate) struct ServeArgs {
 		fallback(String::new())
 	)]
 	pub(crate) discord_redirect_uri: String,
+	/// Must point at `/api/v1/dashboard/discord/callback` and be registered with Discord
+	#[bpaf(
+		long("dashboard-discord-redirect-uri"),
+		env("DASHBOARD_DISCORD_REDIRECT_URI"),
+		fallback(String::new())
+	)]
+	pub(crate) dashboard_discord_redirect_uri: String,
 	#[bpaf(
 		long("oneclient-sync-bucket"),
 		env("ONECLIENT_SYNC_BUCKET"),
