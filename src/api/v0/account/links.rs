@@ -154,12 +154,19 @@ fn unlink_doc(op: TransformOperation) -> TransformOperation {
 		.tag("account")
 }
 
+fn unlink_discord_doc(op: TransformOperation) -> TransformOperation {
+	op.id("unlinkDiscord")
+		.summary("Unlink the caller's Discord account")
+		.tag("account")
+}
+
 pub(super) fn router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.api_route("/links", get_with(self::list, self::list_doc))
 		.api_route(
 			"/links/discord",
-			post_with(self::start_discord, self::start_discord_doc),
+			post_with(self::start_discord, self::start_discord_doc)
+				.delete_with(self::unlink_discord, self::unlink_discord_doc),
 		)
 		.api_route(
 			"/links/discord/callback",
@@ -278,7 +285,23 @@ async fn unlink(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(provider): Path<LinkProvider>,
 ) -> Result<StatusCode, LinkError> {
-	LinkedAccount::delete_by_id((player.id, provider))
+	remove_link(&state, player.id, provider).await
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+async fn unlink_discord(
+	State(state): State<ApiState>,
+	AuthenticatedPlayer(player): AuthenticatedPlayer,
+) -> Result<StatusCode, LinkError> {
+	remove_link(&state, player.id, LinkProvider::Discord).await
+}
+
+async fn remove_link(
+	state: &ApiState,
+	user_id: i32,
+	provider: LinkProvider,
+) -> Result<StatusCode, LinkError> {
+	LinkedAccount::delete_by_id((user_id, provider))
 		.exec(&state.database)
 		.await?;
 
