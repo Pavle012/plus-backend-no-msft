@@ -110,7 +110,14 @@ pub(in crate::api) async fn grant_cosmetics(
 	if !ids.is_empty() {
 		for &player_uuid in &players {
 			let player = User::get_or_create(&txn, player_uuid).await?;
-			record_grant(&txn, player.id, &ids, json!({ "reason": "admin_grant" })).await?;
+			record_grant(
+				&txn,
+				player.id,
+				&ids,
+				TransactionProvider::AdminGrant,
+				json!({ "reason": "admin_grant" }),
+			)
+			.await?;
 		}
 	}
 
@@ -214,11 +221,12 @@ pub(in crate::api) async fn grant_in(
 	txn: &DatabaseTransaction,
 	player_id: i32,
 	cosmetic_id: i32,
+	provider: TransactionProvider,
 	metadata: Value,
 ) -> Result<(Vec<i32>, Vec<i32>), GrantError> {
 	let cosmetics = expand_groups(txn, &[cosmetic_id]).await?;
 	let ids: Vec<i32> = cosmetics.iter().map(|cosmetic| cosmetic.id).collect();
-	record_grant(txn, player_id, &ids, metadata).await?;
+	record_grant(txn, player_id, &ids, provider, metadata).await?;
 	Ok(split_emotes(cosmetics.iter()))
 }
 
@@ -226,11 +234,12 @@ async fn record_grant(
 	txn: &impl ConnectionTrait,
 	player_id: i32,
 	ids: &[i32],
+	provider: TransactionProvider,
 	metadata: Value,
 ) -> Result<(), DbErr> {
 	let transaction = transaction::ActiveModel {
 		player_id: Set(player_id),
-		provider: Set(TransactionProvider::AdminGrant),
+		provider: Set(provider.clone()),
 		provider_transaction_id: Set(None),
 		status: Set(TransactionStatus::Completed),
 		raw_metadata: Set(metadata),
@@ -244,7 +253,7 @@ async fn record_grant(
 		txn,
 		player_id,
 		ids,
-		TransactionProvider::AdminGrant,
+		provider.clone(),
 		Some(transaction.id),
 		None,
 		None,
@@ -257,7 +266,7 @@ async fn record_grant(
 		player_id,
 		ids,
 		OwnershipEventKind::Granted,
-		TransactionProvider::AdminGrant,
+		provider,
 		Some(transaction.id),
 		None,
 		None,

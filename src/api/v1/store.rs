@@ -18,6 +18,7 @@ use entities::{
 	asset,
 	asset_color_slot,
 	cosmetic_allowed_slot,
+	ownership_grant,
 	prelude::*,
 	sea_orm_active_enums::*,
 	transaction,
@@ -466,6 +467,21 @@ async fn orders(
 			.map(|line| (line.transaction_id, line))
 	);
 
+	// Grants and event claims have no purchase lines; show what they handed out.
+	let mut granted = group(
+		OwnershipGrant::find()
+			.filter(
+				ownership_grant::Column::TransactionId
+					.is_in(rows.iter().map(|t| t.id).filter(|id| !lines.contains_key(id)))
+			)
+			.filter(ownership_grant::Column::TransactionLineId.is_null())
+			.order_by_asc(ownership_grant::Column::Id)
+			.all(db)
+			.await?
+			.into_iter()
+			.filter_map(|grant| Some((grant.transaction_id?, grant.cosmetic_id)))
+	);
+
 	let user_ids = rows
 		.iter()
 		.flat_map(|t| [Some(t.player_id), t.buyer])
@@ -492,11 +508,10 @@ async fn orders(
 			player: player(Some(t.player_id)),
 			// A buyer who is also the recipient is not a gift.
 			buyer: player(t.buyer.filter(|&b| b != t.player_id)),
-			lines: lines
-				.remove(&t.id)
-				.unwrap_or_default()
-				.into_iter()
-				.map(|l| OrderLine {
+			lines: match lines.remove(&t.id) {
+				Some(lines) => lines
+					.into_iter()
+					.map(|l| OrderLine {
 					recipient: player(l.recipient_id),
 					product_id: l.product_id,
 					bundle_id: l.bundle_id,
@@ -511,6 +526,26 @@ async fn orders(
 					returned_minor: l.returned_minor
 				})
 				.collect(),
+				None => granted
+					.remove(&t.id)
+					.unwrap_or_default()
+					.into_iter()
+					.map(|cosmetic_id| OrderLine {
+						product_id: String::new(),
+						bundle_id: None,
+						cosmetic_group_id: None,
+						cosmetic_id: Some(cosmetic_id),
+						recipient: None,
+						quantity: 1,
+						price_minor: 0,
+						discount_minor: 0,
+						total_minor: 0,
+						currency: t.currency.clone().unwrap_or_default(),
+						status: t.status.clone(),
+						returned_minor: 0
+					})
+					.collect()
+			},
 			id: t.id,
 			provider: t.provider,
 			provider_transaction_id: t.provider_transaction_id,

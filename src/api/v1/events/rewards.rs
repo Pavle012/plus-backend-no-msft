@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
-use entities::{cosmetic, discount, prelude::*, user};
+use entities::{
+	cosmetic, discount, prelude::*, sea_orm_active_enums::TransactionProvider, user,
+};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
@@ -182,7 +184,14 @@ pub(super) async fn grant(
 ) -> Result<Granted, EventError> {
 	match reward {
 		Reward::Cosmetic { cosmetic_id } => {
-			let (cosmetic_ids, emote_ids) = grant_in(txn, player.id, *cosmetic_id, metadata).await?;
+			let (cosmetic_ids, emote_ids) = grant_in(
+				txn,
+				player.id,
+				*cosmetic_id,
+				TransactionProvider::Event,
+				metadata,
+			)
+			.await?;
 			Ok(Granted::Cosmetic {
 				cosmetic_ids,
 				emote_ids,

@@ -19,6 +19,7 @@ use crate::{
 		PayNowClient, PayNowError, catalog,
 		models::{UpsertCoupon, UpsertProduct, UpsertSale},
 		promotions::Promotion,
+		timestamp,
 	},
 	pricing::{Amount, Targets, amount_of},
 	product_settings::Key,
@@ -459,7 +460,7 @@ pub(crate) async fn push_discount(
 		scope
 	};
 
-	let at = |time: Option<DateTimeWithTimeZone>| time.map(|at| at.to_rfc3339());
+	let at = |time: Option<DateTimeWithTimeZone>| time.map(timestamp);
 	let minimum_order_value = model.min_subtotal_minor.unwrap_or(0);
 
 	let pushed = match kind {
@@ -473,7 +474,7 @@ pub(crate) async fn push_discount(
 				minimum_order_value,
 				apply_to_product_ids: &products,
 				apply_to_tag_ids: &tags,
-				begins_at: model.starts_at.unwrap_or(model.created_at).to_rfc3339(),
+				begins_at: timestamp(model.starts_at.unwrap_or(model.created_at)),
 				ends_at: at(model.ends_at),
 			};
 			upsert(client, kind, existing.map(|(_, id)| id), &body).await?

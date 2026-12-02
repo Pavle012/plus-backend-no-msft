@@ -171,10 +171,7 @@ async fn endpoint(
 				.order_by_asc(cosmetic::Column::VariantOrder)
 				.order_by_asc(cosmetic::Column::Id)
 				.all(&state.database)
-				.await?
-				.into_iter()
-				.filter(|c| !super::is_redundant_variant(c))
-				.collect::<Vec<_>>();
+				.await?;
 
 			let group_name = CosmeticGroup::find_by_id(group_id)
 				.one(&state.database)

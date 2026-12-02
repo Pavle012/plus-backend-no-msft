@@ -353,9 +353,6 @@ async fn load_members(
 			.await?;
 
 		for cosmetic in cosmetics {
-			if super::is_redundant_variant(&cosmetic) {
-				continue;
-			}
 			members
 				.entry(bucket_key_of(&cosmetic))
 				.or_default()

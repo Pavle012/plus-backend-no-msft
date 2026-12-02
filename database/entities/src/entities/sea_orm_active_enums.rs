@@ -279,6 +279,8 @@ pub enum TransactionProvider {
 	Paynow,
 	#[sea_orm(string_value = "polyfrost")]
 	Polyfrost,
+	#[sea_orm(string_value = "event")]
+	Event,
 }
 #[derive(
 	Debug,

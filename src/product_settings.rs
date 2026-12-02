@@ -16,7 +16,7 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use crate::paynow::{PayNowClient, PayNowError, models::UpsertProduct};
+use crate::paynow::{PayNowClient, PayNowError, models::UpsertProduct, timestamp};
 
 /// Whichever row is sold as the product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -359,8 +359,8 @@ pub(crate) async fn push(
 		.update_product(
 			product_id,
 			&UpsertProduct {
-				enabled_at: Some(enabled_at.map(|at| at.to_rfc3339())),
-				enabled_until: Some(enabled_until.map(|at| at.to_rfc3339())),
+				enabled_at: Some(enabled_at.map(timestamp)),
+				enabled_until: Some(enabled_until.map(timestamp)),
 				is_gifting_disabled: Some(settings.gifting_disabled),
 				is_coupons_disabled: Some(settings.coupons_disabled),
 				..Default::default()
