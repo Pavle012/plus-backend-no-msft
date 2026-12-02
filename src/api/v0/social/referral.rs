@@ -28,7 +28,7 @@ use crate::{
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
 	},
-	pricing::normalise_code,
+	store::pricing::normalise_code,
 	utils::code::random_code,
 };
 

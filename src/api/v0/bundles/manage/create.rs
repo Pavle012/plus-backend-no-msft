@@ -18,6 +18,10 @@ use uuid::Uuid;
 use crate::{
 	api::{ApiState, permissions::{Require, perm}, v0::bundles::BundleInfo},
 	paynow::{PayNowError, catalog},
+	store::{
+		product_settings::Key,
+		storefront::push_regional_prices_or_warn,
+	},
 	utils::{hash::sha256_hex, money::to_cents},
 };
 
@@ -274,6 +278,12 @@ async fn endpoint(
 	let mut active: bundles::ActiveModel = bundle.into();
 	active.store_product_id = Set(Some(product_id));
 	let bundle = active.update(&state.database).await?;
+	push_regional_prices_or_warn(
+		&state.database,
+		&state.paynow.client,
+		Key::from(&bundle),
+	)
+	.await;
 
 	if !cosmetic_ids.is_empty() {
 		BundlesCosmetics::insert_many(cosmetic_ids.iter().map(|cosmetic_id| {

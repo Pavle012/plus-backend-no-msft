@@ -12,8 +12,11 @@ use serde::Deserialize;
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	storefront,
 	paynow::{PayNowError, catalog, models::UpsertProduct},
+	store::{
+		product_settings::Key,
+		storefront,
+	},
 	utils::money::to_cents,
 };
 
@@ -258,6 +261,12 @@ async fn endpoint(
 			.client
 			.set_product_price(&price.store_product_id, to_cents(price.base_price))
 			.await?;
+		storefront::push_regional_prices_or_warn(
+			&state.database,
+			&state.paynow.client,
+			Key::of_cosmetic(&cosmetic),
+		)
+		.await;
 	}
 
 	if let Some(enabled) = body.enabled

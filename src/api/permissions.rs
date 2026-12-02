@@ -55,7 +55,8 @@ pub(crate) mod perm {
 		| MANAGE_COSMETICS
 		| GRANT_COSMETICS
 		| MANAGE_DISCOUNTS
-		| MANAGE_REFERRALS;
+		| MANAGE_REFERRALS
+		| VIEW_ORDERS;
 }
 
 /// Whether `granted` covers every flag in `required`.

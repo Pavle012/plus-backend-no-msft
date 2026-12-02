@@ -1,9 +1,13 @@
 mod daily;
+mod gift_codes;
 mod kinds;
 mod requirements;
 mod rewards;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+	collections::{HashMap, HashSet},
+	time::Duration,
+};
 
 use aide::{
 	OperationIo,
@@ -20,7 +24,7 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use entities::{event, event_claim, prelude::*};
+use entities::{event, event_claim, prelude::*, sea_orm_active_enums::TransactionProvider};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
@@ -65,6 +69,14 @@ pub enum EventError {
 	RequirementsNotMet,
 	#[error("Events can only be used in-game")]
 	NotInGame,
+	#[error("No gift code matches that")]
+	UnknownCode,
+	#[error("Another gift code already uses that code")]
+	CodeTaken,
+	#[error("That gift code has been fully redeemed")]
+	UsedUp,
+	#[error("Too many attempts, try again later")]
+	RateLimited(Duration),
 	#[error("Stored event is malformed: {0}")]
 	Malformed(#[from] JsonError),
 	#[error(transparent)]
@@ -80,12 +92,13 @@ impl IntoResponse for EventError {
 		let status = match self {
 			Self::Grant(error) => return error.into_response(),
 			Self::Coupon(error) => return error.into_response(),
-			Self::NotFound | Self::NoSlot => StatusCode::NOT_FOUND,
+			Self::NotFound | Self::NoSlot | Self::UnknownCode => StatusCode::NOT_FOUND,
 			Self::Invalid(_) | Self::NotYetAvailable | Self::RequirementsNotMet => {
 				StatusCode::BAD_REQUEST
 			}
-			Self::Expired => StatusCode::GONE,
-			Self::AlreadyClaimed | Self::SlugTaken => StatusCode::CONFLICT,
+			Self::Expired | Self::UsedUp => StatusCode::GONE,
+			Self::AlreadyClaimed | Self::SlugTaken | Self::CodeTaken => StatusCode::CONFLICT,
+			Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
 			Self::NotInGame => StatusCode::FORBIDDEN,
 			Self::Malformed(_) | Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 		};
@@ -171,6 +184,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/admin/events/{id}/claims", get_with(self::claims, self::claims_doc))
 		.api_route("/events", get_with(self::active, self::active_doc))
 		.api_route("/events/{id}/claim/{slot}", post_with(self::claim, self::claim_doc))
+		.merge(gift_codes::router())
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -436,7 +450,7 @@ async fn claim(
 
 	let txn = state.database.begin().await?;
 	let metadata = json!({ "reason": "event", "event_id": id, "slot": key });
-	let granted = grant(&txn, &player, slot.reward, metadata).await?;
+	let granted = grant(&txn, &player, slot.reward, TransactionProvider::Event, metadata).await?;
 	EventClaim::insert(event_claim::ActiveModel {
 		event_id: Set(id),
 		user_id: Set(player.id),
@@ -466,6 +480,21 @@ fn view(event: event::Model) -> Result<EventView, EventError> {
 		ends_at: event.ends_at,
 		config: from_value(event.config)?,
 	})
+}
+
+/// Each slot that ever opens, by key, with its window cut to the event's.
+pub(super) fn slot_windows(
+	event: &event::Model,
+) -> Result<Vec<(String, DateTimeWithTimeZone, DateTimeWithTimeZone)>, JsonError> {
+	let config: EventConfig = from_value(event.config.clone())?;
+	Ok(config
+		.kind
+		.slots()
+		.into_iter()
+		.map(|slot| slot.within(event.starts_at, event.ends_at))
+		.filter(|slot| slot.ever_opens())
+		.map(|slot| (slot.key, slot.opens_at, slot.closes_at))
+		.collect())
 }
 
 fn slug_conflict(error: DbErr) -> EventError {

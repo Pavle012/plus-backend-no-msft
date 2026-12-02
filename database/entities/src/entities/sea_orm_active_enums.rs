@@ -281,6 +281,8 @@ pub enum TransactionProvider {
 	Polyfrost,
 	#[sea_orm(string_value = "event")]
 	Event,
+	#[sea_orm(string_value = "gift_code")]
+	GiftCode,
 }
 #[derive(
 	Debug,

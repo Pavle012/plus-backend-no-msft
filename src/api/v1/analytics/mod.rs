@@ -1,27 +1,41 @@
 mod activity;
 mod catalog;
 mod clients;
+mod countries;
 mod daily;
+mod engagement;
+mod events;
 mod health;
 mod linked_accounts;
+mod links;
 mod monetization;
 mod mods;
+mod notes;
+mod orders;
 mod overview;
 mod perf;
 mod realtime;
 mod retention;
 mod sessions;
 
+use std::collections::HashMap;
+
 use aide::{
 	OperationIo,
-	axum::{ApiRouter, routing::get_with},
+	axum::{
+		ApiRouter,
+		routing::{get_with, post_with},
+	},
 };
 use axum::{http::StatusCode, response::IntoResponse};
 use chrono::{Days, NaiveDate};
+use entities::{cosmetic, cosmetic_group, prelude::*, transaction};
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, EntityTrait, QueryFilter as _, Select,
+	ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, QueryFilter as _,
+	QuerySelect as _, Select,
 	prelude::DateTimeWithTimeZone,
+	sea_query::{Alias, Expr, Func, SimpleExpr},
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +44,7 @@ use crate::{
 		ApiState,
 		permissions::{Require, perm},
 	},
+	database::{PURCHASE_PROVIDERS, SALE_STATUSES},
 	utils::time::start_of_day,
 };
 
@@ -56,6 +71,8 @@ pub enum AnalyticsError {
 	Storage(#[from] s3::error::S3Error),
 	#[error("Not found")]
 	NotFound,
+	#[error("{0}")]
+	InvalidNote(&'static str),
 }
 
 impl IntoResponse for AnalyticsError {
@@ -66,7 +83,8 @@ impl IntoResponse for AnalyticsError {
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::InvalidPeriod { .. }
 				| Self::PeriodTooLong { .. }
-				| Self::TooManyPoints { .. } => StatusCode::BAD_REQUEST,
+				| Self::TooManyPoints { .. }
+				| Self::InvalidNote(_) => StatusCode::BAD_REQUEST,
 			},
 			self,
 		)
@@ -126,7 +144,58 @@ fn filter_date_period<E: EntityTrait>(
 	select
 }
 
-fn resolve_series_bounds(
+/// Midnight UTC after `end`, the exclusive bound of a period ending on it.
+fn end_exclusive(end: NaiveDate) -> DateTimeWithTimeZone {
+	start_of_day(end.succ_opt().unwrap_or(end))
+}
+
+/// Every order a player placed through a storefront, refunded or not.
+fn purchases() -> Select<Transaction> {
+	Transaction::find()
+		.filter(transaction::Column::Provider.is_in(PURCHASE_PROVIDERS))
+		.filter(transaction::Column::Status.is_in(SALE_STATUSES))
+}
+
+/// When a sale is booked. Rows from before `completed_at` existed fall back
+/// to creation.
+fn booked_at() -> SimpleExpr {
+	Func::coalesce([
+		Expr::col((transaction::Entity, transaction::Column::CompletedAt)).into(),
+		Expr::col((transaction::Entity, transaction::Column::CreatedAt)).into(),
+	])
+	.into()
+}
+
+fn utc_day(at: SimpleExpr) -> SimpleExpr {
+	SimpleExpr::from(Func::cust(Alias::new("timezone")).arg("UTC").arg(at))
+		.cast_as(Alias::new("date"))
+}
+
+/// Current names of these cosmetic groups and cosmetics.
+async fn item_names(
+	db: &DatabaseConnection,
+	group_ids: impl IntoIterator<Item = i32>,
+	cosmetic_ids: impl IntoIterator<Item = i32>,
+) -> Result<(HashMap<i32, String>, HashMap<i32, Option<String>>), DbErr> {
+	let groups = CosmeticGroup::find()
+		.filter(cosmetic_group::Column::Id.is_in(group_ids))
+		.select_only()
+		.columns([cosmetic_group::Column::Id, cosmetic_group::Column::Name])
+		.into_tuple::<(i32, String)>()
+		.all(db)
+		.await?;
+	let cosmetics = Cosmetic::find()
+		.filter(cosmetic::Column::Id.is_in(cosmetic_ids))
+		.select_only()
+		.columns([cosmetic::Column::Id, cosmetic::Column::Name])
+		.into_tuple::<(i32, Option<String>)>()
+		.all(db)
+		.await?;
+
+	Ok((groups.into_iter().collect(), cosmetics.into_iter().collect()))
+}
+
+pub(super) fn resolve_series_bounds(
 	period: AnalyticsPeriod,
 	today: NaiveDate,
 ) -> Result<(NaiveDate, NaiveDate), AnalyticsError> {
@@ -161,6 +230,14 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/analytics/retention",
 			get_with(retention::retention_endpoint, retention::retention_doc),
+		)
+		.api_route(
+			"/analytics/retention/engagement",
+			get_with(engagement::engagement_endpoint, engagement::engagement_doc),
+		)
+		.api_route(
+			"/analytics/countries",
+			get_with(countries::countries_endpoint, countries::countries_doc),
 		)
 		.api_route(
 			"/analytics/activity",
@@ -213,6 +290,32 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/analytics/realtime",
 			get_with(realtime::realtime_endpoint, realtime::realtime_doc),
+		)
+		.api_route(
+			"/analytics/orders",
+			get_with(orders::orders_endpoint, orders::orders_doc),
+		)
+		.api_route(
+			"/analytics/events",
+			get_with(events::events_endpoint, events::events_doc),
+		)
+		.api_route(
+			"/analytics/events/{id}",
+			get_with(events::event_endpoint, events::event_doc),
+		)
+		.api_route("/analytics/links", get_with(links::links_endpoint, links::links_doc))
+		.api_route(
+			"/analytics/markers",
+			get_with(notes::markers_endpoint, notes::markers_doc),
+		)
+		.api_route(
+			"/analytics/notes",
+			post_with(notes::create_note_endpoint, notes::create_note_doc),
+		)
+		.api_route(
+			"/analytics/notes/{id}",
+			post_with(notes::update_note_endpoint, notes::update_note_doc)
+				.delete_with(notes::delete_note_endpoint, notes::delete_note_doc),
 		)
 }
 

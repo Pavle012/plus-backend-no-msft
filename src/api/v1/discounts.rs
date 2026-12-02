@@ -19,19 +19,27 @@ use axum::{
 	http::StatusCode,
 	response::IntoResponse,
 };
-use chrono::{DateTime, FixedOffset};
-use entities::{discount, discount_target, prelude::*};
+use chrono::{DateTime, FixedOffset, Utc};
+use entities::{
+	discount, discount_target, event_claim, gift_code_redemption, prelude::*, referral,
+};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
-	Set, TransactionTrait,
+	ActiveValue, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, Order,
+	QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Set, TransactionTrait,
+	prelude::DateTimeWithTimeZone,
+	sea_query::{
+		Alias, Expr, Func, NullOrdering, SelectStatement, SimpleExpr, extension::postgres::{PgBinOper, PgExpr as _},
+	},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	pricing::{Targets, normalise_code},
-	storefront,
+	store::{
+		pricing::{Targets, normalise_code},
+		storefront,
+	},
 	utils::pagination::{NumberedPage, PageQuery, fetch_page},
 };
 
@@ -52,7 +60,7 @@ pub enum DiscountError {
 	#[error("Database error: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 	#[error("Saved, but not on PayNow: {0}")]
-	Storefront(#[from] crate::storefront::SyncError),
+	Storefront(#[from] crate::store::storefront::SyncError),
 	#[error("PayNow refused to delete it, so it was kept: {0}")]
 	PayNow(#[from] crate::paynow::PayNowError),
 }
@@ -221,6 +229,54 @@ pub struct ListFilter {
 	/// left out.
 	#[serde(default)]
 	kind: Option<Kind>,
+	/// Part of the name, code or description, ignoring case.
+	search: Option<String>,
+	status: Option<DiscountStatus>,
+	source: Option<Source>,
+	/// The next five keep discounts that list it as a target, plus those that
+	/// apply to everything. Tags and collections a cosmetic is in are not
+	/// followed.
+	cosmetic_id: Option<i32>,
+	cosmetic_group_id: Option<i32>,
+	bundle_id: Option<i32>,
+	collection_id: Option<i32>,
+	tag_id: Option<i32>,
+	#[serde(default)]
+	sort: Sort,
+}
+
+/// Where a discount stands now. `active` is what checkout would apply,
+/// before the per-player limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscountStatus {
+	Active,
+	Scheduled,
+	Expired,
+	/// Running, but `max_redemptions` is used up.
+	Exhausted,
+	Disabled,
+}
+
+/// Event rewards and gift codes create one coupon per player, referrals
+/// link their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+	Manual,
+	Event,
+	Referral,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+	#[default]
+	Newest,
+	Oldest,
+	MostRedeemed,
+	/// Soonest `ends_at` first, open-ended last.
+	EndingSoonest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -247,8 +303,9 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listDiscounts")
 		.summary("List sales and coupons")
 		.description(
-			"Lists the discounts the backend prices with, newest first, paged \
-			 by `nb` per 1-indexed `page`. These drive the sale price the \
+			"Lists the discounts the backend prices with, paged by `nb` per \
+			 1-indexed `page` and narrowed by any of the query fields. These \
+			 drive the sale price the \
 			 client mod shows and the coupon codes checkout accepts. Requires \
 			 `MANAGE_DISCOUNTS`.",
 		)
@@ -302,13 +359,7 @@ async fn list(
 	Query(filter): Query<ListFilter>,
 	Query(page): Query<PageQuery>,
 ) -> Result<Json<NumberedPage<DiscountView>>, DiscountError> {
-	let mut query = Discount::find().order_by_desc(discount::Column::Id);
-	query = match filter.kind {
-		Some(Kind::Sale) => query.filter(discount::Column::Code.is_null()),
-		Some(Kind::Coupon) => query.filter(discount::Column::Code.is_not_null()),
-		None => query,
-	};
-
+	let query = filtered(&filter, Utc::now().fixed_offset());
 	let rows = fetch_page(query, &state.database, page).await?;
 	let mut targets = targets_for(&state, rows.items.iter().map(|row| row.id)).await?;
 
@@ -316,6 +367,139 @@ async fn list(
 		let own = targets.remove(&row.id).unwrap_or_default();
 		view(row, own)
 	})))
+}
+
+fn filtered(filter: &ListFilter, now: DateTimeWithTimeZone) -> Select<Discount> {
+	let mut query = Discount::find();
+	query = match filter.kind {
+		Some(Kind::Sale) => query.filter(discount::Column::Code.is_null()),
+		Some(Kind::Coupon) => query.filter(discount::Column::Code.is_not_null()),
+		None => query,
+	};
+	if let Some(search) = filter.search.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+		let pattern = format!("%{}%", escape_like(search));
+		query = query.filter(
+			Condition::any()
+				.add(Expr::col((Discount, discount::Column::Name)).ilike(pattern.as_str()))
+				.add(Expr::col((Discount, discount::Column::Code)).ilike(pattern.as_str()))
+				.add(Expr::col((Discount, discount::Column::Description)).ilike(pattern.as_str())),
+		);
+	}
+	if let Some(status) = filter.status {
+		query = query.filter(status_condition(status, now));
+	}
+	query = match filter.source {
+		Some(Source::Event) => query.filter(event_coupon()),
+		Some(Source::Referral) => query.filter(discount::Column::Id.in_subquery(referral_discounts())),
+		Some(Source::Manual) => query
+			.filter(event_coupon().not())
+			.filter(discount::Column::Id.not_in_subquery(referral_discounts())),
+		None => query,
+	};
+	for (column, id) in [
+		(discount_target::Column::CosmeticId, filter.cosmetic_id),
+		(discount_target::Column::CosmeticGroupId, filter.cosmetic_group_id),
+		(discount_target::Column::BundleId, filter.bundle_id),
+		(discount_target::Column::CollectionId, filter.collection_id),
+		(discount_target::Column::TagId, filter.tag_id),
+	] {
+		let Some(id) = id else { continue };
+		let targeted = DiscountTarget::find()
+			.select_only()
+			.column(discount_target::Column::DiscountId)
+			.filter(column.eq(id))
+			.into_query();
+		query = query.filter(
+			Condition::any()
+				.add(discount::Column::AppliesToAll.eq(true))
+				.add(discount::Column::Id.in_subquery(targeted)),
+		);
+	}
+	query = match filter.sort {
+		Sort::Newest => query.order_by_desc(discount::Column::Id),
+		Sort::Oldest => query.order_by_asc(discount::Column::Id),
+		Sort::MostRedeemed => query
+			.order_by_desc(discount::Column::Redemptions)
+			.order_by_desc(discount::Column::Id),
+		Sort::EndingSoonest => query
+			.order_by_with_nulls(discount::Column::EndsAt, Order::Asc, NullOrdering::Last)
+			.order_by_desc(discount::Column::Id),
+	};
+
+	query
+}
+
+fn escape_like(text: &str) -> String {
+	text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// The same live checks pricing makes, so `active` matches checkout.
+fn status_condition(status: DiscountStatus, now: DateTimeWithTimeZone) -> Condition {
+	let enabled = discount::Column::Enabled.eq(true);
+	let running = Condition::any()
+		.add(discount::Column::EndsAt.is_null())
+		.add(discount::Column::EndsAt.gt(now));
+	let used_up = Expr::col(discount::Column::Redemptions).gte(Expr::col(discount::Column::MaxRedemptions));
+	match status {
+		DiscountStatus::Active => Condition::all()
+			.add(enabled)
+			.add(
+				Condition::any()
+					.add(discount::Column::StartsAt.is_null())
+					.add(discount::Column::StartsAt.lte(now)),
+			)
+			.add(running)
+			.add(
+				Condition::any()
+					.add(discount::Column::MaxRedemptions.is_null())
+					.add(used_up.not()),
+			),
+		DiscountStatus::Scheduled => Condition::all()
+			.add(enabled)
+			.add(discount::Column::StartsAt.gt(now)),
+		DiscountStatus::Expired => Condition::all()
+			.add(enabled)
+			.add(discount::Column::EndsAt.lte(now)),
+		DiscountStatus::Exhausted => Condition::all().add(enabled).add(running).add(used_up),
+		DiscountStatus::Disabled => Condition::all().add(discount::Column::Enabled.eq(false)),
+	}
+}
+
+/// A coupon an event claim or gift code redemption created, found in its
+/// `granted`.
+fn event_coupon() -> SimpleExpr {
+	let reward = Func::cust(Alias::new("jsonb_build_object"))
+		.arg("type")
+		.arg("coupon")
+		.arg("discount_id")
+		.arg(Expr::col((Discount, discount::Column::Id)));
+	let claimed = EventClaim::find()
+		.select_only()
+		.expr(Expr::val(1))
+		.filter(
+			Expr::col((EventClaim, event_claim::Column::Granted))
+				.binary(PgBinOper::Contains, reward.clone()),
+		)
+		.into_query();
+	let redeemed = GiftCodeRedemption::find()
+		.select_only()
+		.expr(Expr::val(1))
+		.filter(
+			Expr::col((GiftCodeRedemption, gift_code_redemption::Column::Granted)).binary(
+				PgBinOper::Contains,
+				Func::cust(Alias::new("jsonb_build_array")).arg(reward),
+			),
+		)
+		.into_query();
+	Expr::exists(claimed).or(Expr::exists(redeemed))
+}
+
+fn referral_discounts() -> SelectStatement {
+	Referral::find()
+		.select_only()
+		.column(referral::Column::DiscountId)
+		.filter(referral::Column::DiscountId.is_not_null())
+		.into_query()
 }
 
 #[tracing::instrument(level = "debug", skip(state, _auth))]

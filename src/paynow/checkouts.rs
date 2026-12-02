@@ -1,8 +1,8 @@
-use std::{collections::HashMap, net::IpAddr};
+use std::collections::HashMap;
 
 use super::{
 	PayNowClient, PayNowError,
-	client::Retry,
+	client::{Customer, Retry},
 	models::{CheckoutSession, CreateCheckout, CreateCheckoutLine},
 };
 
@@ -14,7 +14,7 @@ pub(crate) struct NewCheckout<'a> {
 	pub return_url: &'a str,
 	pub cancel_url: &'a str,
 	pub metadata: HashMap<String, String>,
-	pub customer_ip: Option<IpAddr>,
+	pub customer: Customer<'a>,
 }
 
 impl PayNowClient {
@@ -33,7 +33,7 @@ impl PayNowClient {
 				promo_codes: checkout.promo_codes,
 			},
 			Retry::ConnectOnly,
-			checkout.customer_ip,
+			checkout.customer,
 		)
 		.await
 	}

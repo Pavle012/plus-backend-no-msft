@@ -1,3 +1,4 @@
+mod admin_players;
 mod analytics;
 mod dashboard;
 mod discounts;
@@ -9,11 +10,13 @@ mod oneclient;
 pub(super) mod party;
 mod paynow;
 mod player_cosmetics;
+mod pricing;
 mod referrals;
 mod roles;
 mod settings;
 mod special_chat;
 mod store;
+mod subscriptions;
 mod tokens;
 
 pub(super) use oneclient::{MAX_UNCOMPRESSED_BYTES, SyncStorage, spawn_sync_sweeper};
@@ -44,7 +47,10 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(dashboard::router())
 		.merge(special_chat::router())
 		.merge(store::router())
+		.merge(subscriptions::router())
 		.merge(player_cosmetics::router())
+		.merge(pricing::router())
+		.merge(admin_players::router())
 		.merge(hello::router())
 		.merge(tokens::router())
 		.merge(analytics::setup_router().await)

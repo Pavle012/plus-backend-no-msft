@@ -14,9 +14,11 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 
 use crate::{
-	api::{ApiState, v0::bundles::BundleInfo},
-	pricing::display::bundle_sales,
-	product_settings::{self, Key},
+	api::{ApiState, buyer::BuyerRegion, v0::bundles::BundleInfo},
+	store::{
+		pricing::{RegionalPrices, display::bundle_sales},
+		product_settings::{self, Key},
+	},
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -47,6 +49,9 @@ pub struct ViewResponse {
 	cosmetics: Vec<i32>,
 	/// The ids of the emotes contained in the bundle.
 	emotes: Vec<i32>,
+	/// The pricing region the prices are for. Absent at the standard price.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	region: Option<String>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -66,6 +71,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
+	buyer: BuyerRegion,
 	Path(id): Path<i32>,
 ) -> Result<Json<ViewResponse>, ViewError> {
 	use entities::{
@@ -103,17 +109,24 @@ async fn endpoint(
 
 	let key = Key::from(&bundle);
 	let mut settings = product_settings::infos(&state.database, &[key]).await?;
-	let sale = bundle_sales(&state.database, std::slice::from_ref(&bundle), &settings)
-		.await?
-		.remove(&bundle.id);
+	let prices = RegionalPrices::load(&state.database, buyer.region, &[key]).await?;
+	let sale = bundle_sales(
+		&state.database,
+		std::slice::from_ref(&bundle),
+		&settings,
+		&prices,
+	)
+	.await?
+	.remove(&bundle.id);
 
 	Ok(Json(ViewResponse {
 		bundle: BundleInfo {
 			sale,
 			settings: settings.remove(&key),
-			..bundle.into()
+			..BundleInfo::priced(bundle, &prices)
 		},
 		cosmetics,
 		emotes,
+		region: prices.region_name(),
 	}))
 }

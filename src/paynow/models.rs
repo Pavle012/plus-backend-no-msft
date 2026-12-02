@@ -81,6 +81,11 @@ pub(crate) struct UpsertProduct<'a> {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub allow_subscription: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub subscription_interval_value: Option<i32>,
+	/// `day`, `week`, `month` or `year`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub subscription_interval_scale: Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub is_hidden: Option<bool>,
 	/// Storefront tag ids. Sent whole: PayNow replaces the set rather than
 	/// merging, so a partial list would silently untag the product.
@@ -104,6 +109,9 @@ pub(crate) struct CreateCheckoutLine {
 	/// Set only when the buyer is not the receiving player.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub gift_to_customer_id: Option<String>,
+	/// Never with a gift.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub subscription: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,6 +166,24 @@ pub(crate) struct UpsertCoupon<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct PricingRegion {
+	pub id: String,
+	pub name: String,
+	#[serde(default)]
+	pub country_codes: Vec<String>,
+}
+
+/// A region on the store or on one product.
+#[derive(Debug, Serialize)]
+pub(crate) struct UpdatePricingRegion<'a> {
+	pub currency: &'a str,
+	pub enabled: bool,
+	/// In `currency`'s minor units. Product regions only.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub price: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct Created {
 	pub id: String,
 }
@@ -178,6 +204,8 @@ pub(crate) struct OrderLine {
 	pub id: String,
 	pub product_id: String,
 	#[serde(default)]
+	pub product_name: Option<String>,
+	#[serde(default)]
 	pub quantity: i32,
 	#[serde(default)]
 	pub price: i64,
@@ -194,6 +222,12 @@ pub(crate) struct OrderLine {
 	/// The PayNow sale that priced this line, if any.
 	#[serde(default)]
 	pub sale_id: Option<String>,
+	#[serde(default)]
+	pub subscription_id: Option<String>,
+	#[serde(default)]
+	pub subscription_interval_value: Option<i32>,
+	#[serde(default)]
+	pub subscription_interval_scale: Option<String>,
 	/// Present on the order read back from the API, absent on the webhook.
 	#[serde(default)]
 	pub refunded_amount: Option<i64>,
@@ -205,12 +239,35 @@ pub(crate) struct OrderLine {
 pub(crate) struct Order {
 	pub id: String,
 	pub status: String,
+	/// `one_time`, `subscription_initial`, `subscription_renewal`, ...
+	#[serde(default, rename = "type")]
+	pub kind: Option<String>,
+	#[serde(default)]
+	pub subscription_id: Option<String>,
 	#[serde(default)]
 	pub currency: Option<String>,
 	#[serde(default)]
 	pub discount_amount: i64,
 	#[serde(default)]
+	pub subtotal_amount: Option<i64>,
+	#[serde(default)]
+	pub tax_amount: Option<i64>,
+	#[serde(default)]
+	pub tax_inclusive: Option<bool>,
+	#[serde(default)]
 	pub total_amount: i64,
+	#[serde(default)]
+	pub billing_email: Option<String>,
+	#[serde(default)]
+	pub billing_name: Option<String>,
+	/// `billing_country` on the management API.
+	#[serde(default, alias = "billing_country")]
+	pub billing_address_country: Option<String>,
+	/// Kept as text: a malformed timestamp must not fail the grant.
+	#[serde(default)]
+	pub created_at: Option<String>,
+	#[serde(default)]
+	pub completed_at: Option<String>,
 	#[serde(default)]
 	pub customer: Option<Customer>,
 	#[serde(default)]
@@ -221,9 +278,61 @@ pub(crate) struct Order {
 	pub applied_coupons: Vec<AppliedCoupon>,
 }
 
+/// The body of an `ON_SUBSCRIPTION_*` webhook.
 #[derive(Debug, Deserialize)]
+pub(crate) struct PayNowSubscription {
+	pub id: String,
+	pub status: String,
+	#[serde(default)]
+	pub billing_cycle_sequence: i32,
+	pub product_id: String,
+	#[serde(default)]
+	pub customer: Option<Customer>,
+	#[serde(default)]
+	pub checkout: Option<CheckoutSummary>,
+	/// Kept as text: a malformed timestamp must not fail the mirror.
+	#[serde(default)]
+	pub current_period_start: Option<String>,
+	#[serde(default)]
+	pub current_period_end: Option<String>,
+	#[serde(default)]
+	pub canceled_at: Option<String>,
+	#[serde(default)]
+	pub cancel_reason: Option<String>,
+	/// Not documented on the webhook.
+	#[serde(default)]
+	pub cancel_at_period_end: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CancelSubscription {
+	pub cancel_at_period_end: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PortalFlow<'a> {
+	SubscriptionCancel { subscription_id: &'a str },
+	SubscriptionPaymentMethodUpdate { subscription_id: &'a str },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CreatePortalSession<'a> {
+	pub flow: PortalFlow<'a>,
+	pub return_url: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PortalSession {
+	#[serde(default)]
+	pub url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct AppliedCoupon {
 	pub coupon_id: String,
+	#[serde(default)]
+	pub usage_amount: i64,
 }
 
 #[derive(Debug, Deserialize)]

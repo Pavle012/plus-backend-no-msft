@@ -56,6 +56,7 @@ use crate::{
 	},
 	commands::ServeArgs,
 	paynow::PayNowClient,
+	store::pricing::RegionCache,
 	utils::debounce::Debouncer,
 };
 
@@ -97,6 +98,8 @@ const PLAY_RESPONSE_WINDOW: Duration = Duration::from_secs(60);
 const PLAY_RESPONSES_PER_WINDOW: u32 = 30;
 const HOSTED_JOIN_WINDOW: Duration = Duration::from_secs(60);
 const HOSTED_JOINS_PER_WINDOW: u32 = 10;
+const GIFT_CODE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const GIFT_CODES_PER_WINDOW: u32 = 10;
 const SHARED_EMOTE_WINDOW: Duration = Duration::from_secs(60);
 const SHARED_EMOTES_PER_WINDOW: u32 = 20;
 const PING_WINDOW: Duration = Duration::from_secs(4);
@@ -160,6 +163,7 @@ pub(super) struct ApiState {
 	pub(super) play_together_limit: RateLimiter<i32>,
 	pub(super) play_response_limit: RateLimiter<i32>,
 	pub(super) hosted_join_limit: RateLimiter<i32>,
+	pub(super) gift_code_limit: RateLimiter<i32>,
 	pub(super) shared_emote_limit: RateLimiter<i32>,
 	pub(super) ping_limit: RateLimiter<i32>,
 	pub(super) ping_clear_limit: RateLimiter<i32>,
@@ -170,6 +174,7 @@ pub(super) struct ApiState {
 	pub(super) bonus_catalog: BonusCatalog,
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
+	pub(super) pricing_regions: RegionCache,
 }
 
 #[derive(Clone)]
@@ -329,6 +334,11 @@ impl ApiState {
 				HOSTED_JOINS_PER_WINDOW,
 				HOSTED_JOIN_WINDOW,
 			),
+			gift_code_limit: lockouts.limiter(
+				"gift_codes",
+				GIFT_CODES_PER_WINDOW,
+				GIFT_CODE_WINDOW,
+			),
 			shared_emote_limit: lockouts.limiter(
 				"shared_emotes",
 				SHARED_EMOTES_PER_WINDOW,
@@ -362,6 +372,7 @@ impl ApiState {
 				BONUS_PREVIEW_WINDOW,
 			),
 			color_slot_scans: Cache::builder().max_capacity(COLOR_SLOT_SCANS).build(),
+			pricing_regions: RegionCache::new(),
 			s3_public_url: args.s3_public_url.trim_end_matches('/').into(),
 			s3_bucket,
 			database,

@@ -23,6 +23,7 @@ pub struct Model {
 	pub for_sale: bool,
 	pub requires_all: bool,
 	pub expires_after_days: Option<i32>,
+	pub subscription_months: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

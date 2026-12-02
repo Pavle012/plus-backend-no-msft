@@ -41,6 +41,15 @@ impl Key {
 			.or(row.bundle_id.map(Self::Bundle))
 	}
 
+	/// As `(cosmetic_id, cosmetic_group_id, bundle_id)`.
+	pub(crate) fn columns(self) -> (Option<i32>, Option<i32>, Option<i32>) {
+		match self {
+			Self::Cosmetic(id) => (Some(id), None, None),
+			Self::Group(id) => (None, Some(id), None),
+			Self::Bundle(id) => (None, None, Some(id)),
+		}
+	}
+
 	fn of_line(line: &SoldCount) -> Option<Self> {
 		line.cosmetic_id
 			.map(Self::Cosmetic)
@@ -307,6 +316,8 @@ pub struct SettingsInfo {
 	pub requires_all: bool,
 	/// A rental: owned for this many days from purchase.
 	pub expires_after_days: Option<i32>,
+	/// Sold only as a subscription billing every this many months.
+	pub subscription_months: Option<i32>,
 }
 
 pub(crate) async fn infos(
@@ -335,6 +346,7 @@ pub(crate) async fn infos(
 				requires: settings.requirements,
 				requires_all: model.requires_all,
 				expires_after_days: model.expires_after_days,
+				subscription_months: model.subscription_months,
 			};
 			(key, info)
 		})
@@ -355,14 +367,19 @@ pub(crate) async fn push(
 	} else {
 		(None, Some(Utc::now().fixed_offset()))
 	};
+	let months = settings.subscription_months;
 	client
 		.update_product(
 			product_id,
 			&UpsertProduct {
 				enabled_at: Some(enabled_at.map(timestamp)),
 				enabled_until: Some(enabled_until.map(timestamp)),
-				is_gifting_disabled: Some(settings.gifting_disabled),
+				is_gifting_disabled: Some(settings.gifting_disabled || months.is_some()),
 				is_coupons_disabled: Some(settings.coupons_disabled),
+				allow_one_time_purchase: Some(months.is_none()),
+				allow_subscription: Some(months.is_some()),
+				subscription_interval_value: months,
+				subscription_interval_scale: months.map(|_| "month"),
 				..Default::default()
 			},
 		)
@@ -390,6 +407,7 @@ mod tests {
 				for_sale: true,
 				requires_all,
 				expires_after_days: None,
+				subscription_months: None,
 			},
 			requirements,
 		}

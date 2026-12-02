@@ -20,6 +20,7 @@ use entities::{
 	cosmetic_allowed_slot,
 	ownership_grant,
 	prelude::*,
+	product_settings,
 	sea_orm_active_enums::*,
 	transaction,
 	transaction_line,
@@ -28,6 +29,8 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait,
+	ConnectionTrait,
+	DbErr,
 	EntityTrait,
 	sea_query::NullOrdering,
 	PaginatorTrait,
@@ -35,6 +38,7 @@ use sea_orm::{
 	QueryOrder
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
@@ -82,7 +86,7 @@ fn catalog_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Every cosmetic, variant group and bundle, including disabled ones and \
 			 cosmetics that were uploaded but never made into a product (no \
-			 `store_product_id`). Needs any catalogue permission: `MANAGE_STORE`, `MANAGE_COSMETICS`, `GRANT_COSMETICS`, `MANAGE_DISCOUNTS` or `MANAGE_REFERRALS`."
+			 `store_product_id`). Needs any catalogue permission: `MANAGE_STORE`, `MANAGE_COSMETICS`, `GRANT_COSMETICS`, `MANAGE_DISCOUNTS`, `MANAGE_REFERRALS` or `VIEW_ORDERS`."
 		)
 		.tag("store")
 }
@@ -96,7 +100,9 @@ fn orders_doc(op: TransformOperation) -> TransformOperation {
 			 each line. `player` narrows it to one player's orders, as buyer or \
 			 recipient, by UUID or username; `provider`, `status`, `min_amount` / \
 			 `max_amount` (minor units, orders without an amount drop out) and \
-			 `from` / `to` (RFC 3339) narrow it further. Requires `VIEW_ORDERS`."
+			 `from` / `to` (RFC 3339) narrow it further. Billing details, tax and \
+			 coupons are null on orders from before they were stored, until \
+			 `backfill-orders` fills them. Requires `VIEW_ORDERS`."
 		)
 		.tag("store")
 }
@@ -167,6 +173,8 @@ struct CatalogBundle {
 	base_price: Option<f32>,
 	cover_url: Option<String>,
 	cosmetic_ids: Vec<i32>,
+	/// Set on subscription plans: the billing interval.
+	subscription_months: Option<i32>,
 	created_at: String
 }
 
@@ -179,6 +187,14 @@ async fn catalog(
 	let cosmetics = Cosmetic::find().all(db).await?;
 	let groups = CosmeticGroup::find().all(db).await?;
 	let bundles = Bundles::find().all(db).await?;
+	let mut plans: HashMap<i32, i32> = ProductSettings::find()
+		.filter(product_settings::Column::BundleId.is_not_null())
+		.filter(product_settings::Column::SubscriptionMonths.is_not_null())
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|row| Some((row.bundle_id?, row.subscription_months?)))
+		.collect();
 
 	let asset_ids = cosmetics
 		.iter()
@@ -282,6 +298,7 @@ async fn catalog(
 			.map(|b| CatalogBundle {
 				cover_url: url(b.asset_id),
 				cosmetic_ids: contents.remove(&b.id).unwrap_or_default(),
+				subscription_months: plans.remove(&b.id),
 				id: b.id,
 				name: b.name,
 				description: b.description,
@@ -341,10 +358,46 @@ struct OrdersResponse {
 	total_pages: u64
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-struct Player {
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub(super) struct PlayerRef {
 	uuid: Uuid,
 	username: Option<String>
+}
+
+pub(super) async fn players_by_id(
+	db: &impl ConnectionTrait,
+	ids: impl IntoIterator<Item = i32>
+) -> Result<HashMap<i32, PlayerRef>, DbErr> {
+	Ok(User::find()
+		.filter(user::Column::Id.is_in(ids))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|row| {
+			(row.id, PlayerRef {
+				uuid: row.minecraft_uuid,
+				username: row.username
+			})
+		})
+		.collect())
+}
+
+/// A UUID or username, as a signed-in player. `None` for no such player.
+pub(super) async fn find_by_name_or_uuid(
+	state: &ApiState,
+	player: &str
+) -> Result<Option<user::Model>, DbErr> {
+	let uuid = match Uuid::parse_str(player) {
+		Ok(uuid) => uuid,
+		Err(_) => match resolve_username(state, player).await {
+			Ok(profile) => profile.id,
+			Err(_) => return Ok(None)
+		}
+	};
+	User::find()
+		.filter(user::Column::MinecraftUuid.eq(uuid))
+		.one(&state.database)
+		.await
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -354,9 +407,9 @@ struct Order {
 	provider_transaction_id: Option<String>,
 	status: TransactionStatus,
 	/// Who the order was for.
-	player: Option<Player>,
+	player: Option<PlayerRef>,
 	/// Who paid, when that was someone else: a gift.
-	buyer: Option<Player>,
+	buyer: Option<PlayerRef>,
 	amount_minor: Option<i64>,
 	discount_minor: Option<i64>,
 	currency: Option<String>,
@@ -364,23 +417,43 @@ struct Order {
 	refunded_at: Option<String>,
 	charged_back_at: Option<String>,
 	created_at: String,
+	/// Before tax, after discounts. Null on orders from before it was stored.
+	subtotal_minor: Option<i64>,
+	tax_minor: Option<i64>,
+	/// Whether `tax_minor` is inside `amount_minor` rather than added to it.
+	tax_inclusive: Option<bool>,
+	billing_name: Option<String>,
+	billing_email: Option<String>,
+	billing_country: Option<String>,
+	/// PayNow's `applied_coupons`: `[{ coupon_id, usage_amount }]`.
+	applied_coupons: Option<Value>,
+	referral_code: Option<String>,
+	ordered_at: Option<String>,
+	completed_at: Option<String>,
 	lines: Vec<OrderLine>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct OrderLine {
+pub(super) struct OrderLine {
+	/// Null for a cosmetic a grant handed out.
+	id: Option<i64>,
 	product_id: String,
 	bundle_id: Option<i32>,
 	cosmetic_group_id: Option<i32>,
 	cosmetic_id: Option<i32>,
-	recipient: Option<Player>,
+	recipient: Option<PlayerRef>,
 	quantity: i32,
 	price_minor: i64,
 	discount_minor: i64,
+	subtotal_minor: i64,
+	tax_minor: i64,
 	total_minor: i64,
 	currency: String,
 	status: TransactionStatus,
-	returned_minor: i64
+	returned_minor: i64,
+	returned_at: Option<String>,
+	product_name: Option<String>,
+	sale_id: Option<String>
 }
 
 #[tracing::instrument(level = "debug", skip(state, _auth))]
@@ -433,17 +506,7 @@ async fn orders(
 		.map(str::trim)
 		.filter(|p| !p.is_empty())
 	{
-		let uuid = match Uuid::parse_str(player) {
-			Ok(uuid) => uuid,
-			Err(_) =>
-				resolve_username(&state, player)
-					.await
-					.map_err(|_| StoreError::UnknownPlayer)?
-					.id,
-		};
-		let user = User::find()
-			.filter(user::Column::MinecraftUuid.eq(uuid))
-			.one(db)
+		let user = find_by_name_or_uuid(&state, player)
 			.await?
 			.ok_or(StoreError::UnknownPlayer)?;
 		select = select.filter(
@@ -488,19 +551,8 @@ async fn orders(
 		.chain(lines.values().flatten().map(|l| l.recipient_id))
 		.flatten()
 		.collect::<HashSet<_>>();
-	let players: HashMap<i32, user::Model> = User::find()
-		.filter(user::Column::Id.is_in(user_ids))
-		.all(db)
-		.await?
-		.into_iter()
-		.map(|u| (u.id, u))
-		.collect();
-	let player = |id: Option<i32>| {
-		id.and_then(|id| players.get(&id)).map(|u| Player {
-			uuid: u.minecraft_uuid,
-			username: u.username.clone()
-		})
-	};
+	let players = players_by_id(db, user_ids).await?;
+	let player = |id: Option<i32>| id.and_then(|id| players.get(&id).cloned());
 
 	let orders = rows
 		.into_iter()
@@ -509,28 +561,13 @@ async fn orders(
 			// A buyer who is also the recipient is not a gift.
 			buyer: player(t.buyer.filter(|&b| b != t.player_id)),
 			lines: match lines.remove(&t.id) {
-				Some(lines) => lines
-					.into_iter()
-					.map(|l| OrderLine {
-					recipient: player(l.recipient_id),
-					product_id: l.product_id,
-					bundle_id: l.bundle_id,
-					cosmetic_group_id: l.cosmetic_group_id,
-					cosmetic_id: l.cosmetic_id,
-					quantity: l.quantity,
-					price_minor: l.price_minor,
-					discount_minor: l.discount_minor,
-					total_minor: l.total_minor,
-					currency: l.currency,
-					status: l.status,
-					returned_minor: l.returned_minor
-				})
-				.collect(),
+				Some(lines) => lines.into_iter().map(|l| line_view(l, &players)).collect(),
 				None => granted
 					.remove(&t.id)
 					.unwrap_or_default()
 					.into_iter()
 					.map(|cosmetic_id| OrderLine {
+						id: None,
 						product_id: String::new(),
 						bundle_id: None,
 						cosmetic_group_id: None,
@@ -539,10 +576,15 @@ async fn orders(
 						quantity: 1,
 						price_minor: 0,
 						discount_minor: 0,
+						subtotal_minor: 0,
+						tax_minor: 0,
 						total_minor: 0,
 						currency: t.currency.clone().unwrap_or_default(),
 						status: t.status.clone(),
-						returned_minor: 0
+						returned_minor: 0,
+						returned_at: None,
+						product_name: None,
+						sale_id: None
 					})
 					.collect()
 			},
@@ -556,7 +598,17 @@ async fn orders(
 			refunded_minor: t.refunded_minor,
 			refunded_at: t.refunded_at.map(|at| at.to_rfc3339()),
 			charged_back_at: t.charged_back_at.map(|at| at.to_rfc3339()),
-			created_at: t.created_at.to_rfc3339()
+			created_at: t.created_at.to_rfc3339(),
+			subtotal_minor: t.subtotal_minor,
+			tax_minor: t.tax_minor,
+			tax_inclusive: t.tax_inclusive,
+			billing_name: t.billing_name,
+			billing_email: t.billing_email,
+			billing_country: t.billing_country,
+			applied_coupons: t.applied_coupons,
+			referral_code: t.referral_code,
+			ordered_at: t.ordered_at.map(|at| at.to_rfc3339()),
+			completed_at: t.completed_at.map(|at| at.to_rfc3339())
 		})
 		.collect();
 
@@ -567,7 +619,33 @@ async fn orders(
 	}))
 }
 
-fn group<V>(pairs: impl Iterator<Item = (i32, V)>) -> HashMap<i32, Vec<V>> {
+pub(super) fn line_view(
+	line: transaction_line::Model,
+	players: &HashMap<i32, PlayerRef>
+) -> OrderLine {
+	OrderLine {
+		id: Some(line.id),
+		recipient: line.recipient_id.and_then(|id| players.get(&id).cloned()),
+		product_id: line.product_id,
+		bundle_id: line.bundle_id,
+		cosmetic_group_id: line.cosmetic_group_id,
+		cosmetic_id: line.cosmetic_id,
+		quantity: line.quantity,
+		price_minor: line.price_minor,
+		discount_minor: line.discount_minor,
+		subtotal_minor: line.subtotal_minor,
+		tax_minor: line.tax_minor,
+		total_minor: line.total_minor,
+		currency: line.currency,
+		status: line.status,
+		returned_minor: line.returned_minor,
+		returned_at: line.returned_at.map(|at| at.to_rfc3339()),
+		product_name: line.product_name,
+		sale_id: line.sale_id
+	}
+}
+
+pub(super) fn group<V>(pairs: impl Iterator<Item = (i32, V)>) -> HashMap<i32, Vec<V>> {
 	let mut map: HashMap<i32, Vec<V>> = HashMap::new();
 	for (key, value) in pairs {
 		map.entry(key).or_default().push(value);

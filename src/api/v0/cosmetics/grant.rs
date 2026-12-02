@@ -35,7 +35,7 @@ use crate::{
 		v0::websocket::{send_to_owner_connections, structs::ClientBoundPacket, unequip_revoked},
 	},
 	database::{DatabaseUserExt, record_ownership_events},
-	ownership::{self, Settled},
+	store::ownership::{self, Settled, Term},
 };
 
 const MAX_PLAYERS: usize = 500;
@@ -256,7 +256,7 @@ async fn record_grant(
 		provider.clone(),
 		Some(transaction.id),
 		None,
-		None,
+		Term::Permanent,
 	)
 	.await?;
 	ownership::settle(txn, player_id, ids).await?;

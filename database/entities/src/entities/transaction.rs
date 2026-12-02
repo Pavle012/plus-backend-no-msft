@@ -27,12 +27,34 @@ pub struct Model {
 	pub charged_back_at: Option<DateTimeWithTimeZone>,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub referral_code: Option<String>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub billing_email: Option<String>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub billing_name: Option<String>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub billing_country: Option<String>,
+	pub subtotal_minor: Option<i64>,
+	pub tax_minor: Option<i64>,
+	pub tax_inclusive: Option<bool>,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub applied_coupons: Option<Json>,
+	pub ordered_at: Option<DateTimeWithTimeZone>,
+	pub completed_at: Option<DateTimeWithTimeZone>,
+	pub subscription_id: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
 	#[sea_orm(has_many = "super::player_owned_cosmetic::Entity")]
 	PlayerOwnedCosmetic,
+	#[sea_orm(
+		belongs_to = "super::subscription::Entity",
+		from = "Column::SubscriptionId",
+		to = "super::subscription::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	Subscription,
 	#[sea_orm(has_many = "super::transaction_line::Entity")]
 	TransactionLine,
 	#[sea_orm(
@@ -56,6 +78,12 @@ pub enum Relation {
 impl Related<super::player_owned_cosmetic::Entity> for Entity {
 	fn to() -> RelationDef {
 		Relation::PlayerOwnedCosmetic.def()
+	}
+}
+
+impl Related<super::subscription::Entity> for Entity {
+	fn to() -> RelationDef {
+		Relation::Subscription.def()
 	}
 }
 

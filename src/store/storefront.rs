@@ -7,10 +7,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use entities::{bundles, collections, cosmetic, discount, prelude::*, tags, tags_cosmetic};
+use chrono::Utc;
+use entities::{
+	bundles, collections, cosmetic, discount, prelude::*, pricing_region,
+	product_region_price, tags, tags_cosmetic,
+};
 use sea_orm::{
-	ActiveModelTrait as _, ColumnTrait as _, DbErr, EntityTrait, QueryFilter as _, Set,
-	prelude::*,
+	ActiveModelTrait as _, ActiveValue, ColumnTrait as _, DbErr, EntityTrait,
+	QueryFilter as _, Set, prelude::*, sea_query::OnConflict,
 };
 use tracing::{debug, warn};
 
@@ -21,8 +25,13 @@ use crate::{
 		promotions::Promotion,
 		timestamp,
 	},
-	pricing::{Amount, Targets, amount_of},
-	product_settings::Key,
+	store::{
+		pricing::{
+			Amount, Targets, amount_of, override_filter, override_key, regional_minor,
+		},
+		product_settings::Key,
+	},
+	utils::money::to_cents,
 };
 
 /// Prices are stored in USD; `provision-paynow` refuses any other store.
@@ -389,6 +398,174 @@ async fn tag_links(
 		.collect())
 }
 
+/// Refreshes PayNow's regions' names and countries; a new one arrives
+/// disabled. Returns how many it saw.
+pub(crate) async fn pull_regions(
+	db: &impl ConnectionTrait,
+	client: &PayNowClient,
+) -> Result<usize, SyncError> {
+	let regions = client.pricing_regions().await?;
+	let count = regions.len();
+	if regions.is_empty() {
+		return Ok(0);
+	}
+
+	let now = Utc::now().fixed_offset();
+	PricingRegion::insert_many(regions.into_iter().map(|region| {
+		pricing_region::ActiveModel {
+			paynow_region_id: Set(region.id),
+			name: Set(region.name),
+			country_codes: Set(region
+				.country_codes
+				.iter()
+				.map(|country| country.to_ascii_uppercase())
+				.collect()),
+			multiplier_bp: ActiveValue::NotSet,
+			enabled: ActiveValue::NotSet,
+			updated_at: Set(now),
+		}
+	}))
+	.on_conflict(
+		OnConflict::column(pricing_region::Column::PaynowRegionId)
+			.update_columns([
+				pricing_region::Column::Name,
+				pricing_region::Column::CountryCodes,
+				pricing_region::Column::UpdatedAt,
+			])
+			.to_owned(),
+	)
+	.exec_without_returning(db)
+	.await?;
+
+	Ok(count)
+}
+
+/// Every provisioned product's PayNow id and USD list price.
+pub(crate) async fn priced_products(
+	db: &impl ConnectionTrait,
+) -> Result<HashMap<Key, (String, i64)>, DbErr> {
+	let mut products: HashMap<Key, (String, i64)> = HashMap::new();
+	for row in Cosmetic::find()
+		.filter(cosmetic::Column::StoreProductId.is_not_null())
+		.filter(cosmetic::Column::BasePrice.is_not_null())
+		.all(db)
+		.await?
+	{
+		if let (Some(product_id), Some(price)) =
+			(row.store_product_id.clone(), row.base_price)
+		{
+			products
+				.entry(Key::of_cosmetic(&row))
+				.or_insert((product_id, to_cents(price)));
+		}
+	}
+	for row in Bundles::find()
+		.filter(bundles::Column::StoreProductId.is_not_null())
+		.filter(bundles::Column::BasePrice.is_not_null())
+		.all(db)
+		.await?
+	{
+		if let (Some(product_id), Some(price)) =
+			(row.store_product_id.clone(), row.base_price)
+		{
+			products.insert(Key::from(&row), (product_id, to_cents(price)));
+		}
+	}
+
+	Ok(products)
+}
+
+/// Pushes one product's price in every enabled region. A disabled region's
+/// override was switched off with it.
+pub(crate) async fn push_regional_prices(
+	db: &impl ConnectionTrait,
+	client: &PayNowClient,
+	key: Key,
+) -> Result<(), SyncError> {
+	let Some((product_id, base_minor)) = priced_products(db).await?.remove(&key) else {
+		return Ok(());
+	};
+
+	let overrides: HashMap<String, i64> = ProductRegionPrice::find()
+		.filter(override_filter(key))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|row| (row.paynow_region_id, row.price_minor))
+		.collect();
+
+	for region in PricingRegion::find()
+		.filter(pricing_region::Column::Enabled.eq(true))
+		.all(db)
+		.await?
+	{
+		let price = regional_minor(
+			base_minor,
+			region.multiplier_bp,
+			overrides.get(&region.paynow_region_id).copied(),
+		);
+		client
+			.update_product_region(&product_id, &region.paynow_region_id, Some(price))
+			.await?;
+	}
+
+	Ok(())
+}
+
+/// The same, but a failure only warns.
+pub(crate) async fn push_regional_prices_or_warn(
+	db: &impl ConnectionTrait,
+	client: &PayNowClient,
+	key: Key,
+) {
+	if let Err(error) = push_regional_prices(db, client, key).await {
+		warn!(
+			?key,
+			"Unable to push regional prices to the storefront; \
+			 provision-paynow --sync-regions will repair it: {error}"
+		);
+	}
+}
+
+/// Pushes one region and every product's price in it. Returns how many
+/// products failed.
+pub(crate) async fn push_region(
+	db: &impl ConnectionTrait,
+	client: &PayNowClient,
+	region_id: &str,
+) -> Result<usize, SyncError> {
+	let Some(region) = PricingRegion::find_by_id(region_id).one(db).await? else {
+		return Ok(0);
+	};
+	client
+		.update_store_region(&region.paynow_region_id, region.enabled)
+		.await?;
+
+	let overrides: HashMap<Key, i64> = ProductRegionPrice::find()
+		.filter(product_region_price::Column::PaynowRegionId.eq(region_id))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|row| Some((override_key(&row)?, row.price_minor)))
+		.collect();
+
+	let mut failed = 0;
+	for (key, (product_id, base_minor)) in priced_products(db).await? {
+		let price = region.enabled.then(|| {
+			regional_minor(base_minor, region.multiplier_bp, overrides.get(&key).copied())
+		});
+		if let Err(error) = client
+			.update_product_region(&product_id, region_id, price)
+			.await
+		{
+			failed += 1;
+			warn!(?key, region = region_id, "Unable to push regional price: {error}");
+		}
+	}
+
+	Ok(failed)
+}
+
 /// Which PayNow promotion a discount is: a coupon when it has a code.
 pub(crate) fn promotion_of(model: &discount::Model) -> Promotion {
 	if model.code.is_some() {
@@ -538,7 +715,7 @@ pub(crate) async fn collection_deleted(
 		.filter(discount::Column::Id.is_in(discount_ids.to_vec()))
 		.all(db)
 		.await?;
-	let mut targets = crate::pricing::targets_by_discount(db, &discounts).await?;
+	let mut targets = crate::store::pricing::targets_by_discount(db, &discounts).await?;
 	for discount in discounts {
 		let own = targets.remove(&discount.id).unwrap_or_default();
 		let previous = discount.clone();

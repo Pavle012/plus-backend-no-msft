@@ -8,11 +8,8 @@ use crate::commands::backend_args;
 mod api;
 mod commands;
 mod database;
-mod ownership;
 mod paynow;
-mod pricing;
-mod product_settings;
-mod storefront;
+mod store;
 mod utils;
 
 #[tokio::main]
@@ -37,6 +34,9 @@ async fn main() {
 		commands::Subcommand::Serve(args) => api::start(args).await,
 		commands::Subcommand::ProvisionPaynow(args) => {
 			commands::provision::run(args).await;
+		}
+		commands::Subcommand::BackfillOrders(args) => {
+			commands::backfill_orders::run(args).await;
 		}
 	}
 }

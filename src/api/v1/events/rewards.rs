@@ -23,7 +23,7 @@ use crate::{
 			DiscountBody, enabled_by_default, insert, mirror, validate as validate_discount,
 		},
 	},
-	pricing::{Targets, normalise_code},
+	store::pricing::{Targets, normalise_code},
 	utils::{
 		code::{CODE_ALPHABET, random_code},
 		validation::valid_http_url,
@@ -180,6 +180,7 @@ pub(super) async fn grant(
 	txn: &DatabaseTransaction,
 	player: &user::Model,
 	reward: &Reward,
+	provider: TransactionProvider,
 	metadata: Value,
 ) -> Result<Granted, EventError> {
 	match reward {
@@ -188,7 +189,7 @@ pub(super) async fn grant(
 				txn,
 				player.id,
 				*cosmetic_id,
-				TransactionProvider::Event,
+				provider,
 				metadata,
 			)
 			.await?;
@@ -201,7 +202,7 @@ pub(super) async fn grant(
 			let expires_at = coupon
 				.valid_days
 				.map(|days| Utc::now().fixed_offset() + Duration::days(days.into()));
-			let description = format!("Event reward for {}: {metadata}", player.minecraft_uuid);
+			let description = format!("Reward for {}: {metadata}", player.minecraft_uuid);
 			// Saved first so the code can be built from its id.
 			let model = insert(txn, &coupon.discount(expires_at, Some(description)), None).await?;
 			let discount_id = model.id;

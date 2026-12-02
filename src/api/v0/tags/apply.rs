@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	storefront::sync_cosmetic_tags_or_warn,
+	store::storefront::sync_cosmetic_tags_or_warn,
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]

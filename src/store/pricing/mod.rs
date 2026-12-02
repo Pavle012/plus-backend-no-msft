@@ -8,9 +8,14 @@
 
 mod load;
 pub(crate) mod display;
+mod region;
 
 pub(crate) use load::{
 	LiveDiscount, by_paynow_ids, live_rules, normalise_code, redeem, targets_by_discount,
+};
+pub(crate) use region::{
+	Region, RegionCache, RegionalPrices, UNIT_MULTIPLIER_BP, override_filter,
+	override_key, regional_minor,
 };
 use entities::discount;
 
@@ -96,6 +101,9 @@ impl Targets {
 
 impl Rule {
 	fn covers(&self, line: &Sellable) -> bool {
+		if line.discounts_disabled {
+			return false;
+		}
 		if self.code.is_some() && line.coupons_disabled {
 			return false;
 		}
@@ -129,6 +137,8 @@ pub(crate) struct Sellable {
 	pub cosmetic_group_id: Option<i32>,
 	pub bundle_id: Option<i32>,
 	pub coupons_disabled: bool,
+	/// Neither sales nor coupons, as for a subscription.
+	pub discounts_disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,6 +419,18 @@ mod tests {
 
 		let quoted = quote(&[line], &[sale(1, Amount::Percent(10)), code], "usd");
 		assert_eq!(quoted.discount_minor, 100);
+	}
+
+	#[test]
+	fn a_subscription_takes_no_sale_and_no_coupon() {
+		let mut plan = line("a", 1000);
+		plan.discounts_disabled = true;
+		let mut code = sale(2, Amount::Percent(100));
+		code.code = Some("FREE".to_owned());
+
+		let quoted = quote(&[plan], &[sale(1, Amount::Percent(10)), code], "usd");
+		assert_eq!(quoted.discount_minor, 0);
+		assert_eq!(quoted.total_minor, 1000);
 	}
 
 	#[test]

@@ -75,7 +75,7 @@ async fn endpoint(
 
 	// After the commit, and not worth failing the request over: the collection
 	// is gone either way, and provisioning repairs PayNow.
-	if let Err(error) = crate::storefront::collection_deleted(
+	if let Err(error) = crate::store::storefront::collection_deleted(
 		&state.database,
 		&state.paynow.client,
 		id,

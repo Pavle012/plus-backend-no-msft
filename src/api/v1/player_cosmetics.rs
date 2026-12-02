@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	permissions::{Require, perm},
+	permissions::{Require, RequireAny, perm},
 	state::PlayerRuntimeState,
 	v0::{
 		bonuses::BonusRef,
@@ -76,7 +76,7 @@ fn lookup_player_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminLookupPlayer")
 		.summary("Find a signed-in player by username")
 		.description(
-			"Resolves a case-insensitive exact username to the UUID of a player 			 the backend already knows. Read only: it never asks Mojang and never 			 creates a player. When several players have held the name, the 			 newest one wins. Requires `MANAGE_COSMETICS`."
+			"Resolves a case-insensitive exact username to the UUID of a player 			 the backend already knows. Read only: it never asks Mojang and never 			 creates a player. When several players have held the name, the 			 newest one wins. Requires `MANAGE_COSMETICS` or `VIEW_PLAYERS`."
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::BAD_REQUEST.as_u16() }, String, _>(|res| {
@@ -109,7 +109,7 @@ fn lookup_name(raw: &str) -> Result<&str, PlayerCosmeticsError> {
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn lookup_player(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_COSMETICS }>,
+	_auth: RequireAny<{ perm::MANAGE_COSMETICS | perm::VIEW_PLAYERS }>,
 	Query(query): Query<LookupQuery>
 ) -> Result<Json<PlayerLookup>, PlayerCosmeticsError> {
 	let name = lookup_name(&query.name)?;

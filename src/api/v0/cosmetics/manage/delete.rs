@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
 	paynow::PayNowError,
-	product_settings::{Key, clear_listing},
+	store::product_settings::{Key, clear_listing},
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]

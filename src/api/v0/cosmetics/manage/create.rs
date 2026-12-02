@@ -53,6 +53,10 @@ use crate::{
 		},
 	},
 	paynow::{PayNowError, catalog},
+	store::{
+		product_settings::Key,
+		storefront::push_regional_prices_or_warn,
+	},
 	utils::{
 		hash::sha256_hex,
 		money::to_cents,
@@ -767,7 +771,14 @@ async fn endpoint(
 
 			let mut active: cosmetic::ActiveModel = model.into();
 			active.store_product_id = Set(Some(product_id));
-			active.update(&state.database).await?
+			let model = active.update(&state.database).await?;
+			push_regional_prices_or_warn(
+				&state.database,
+				&state.paynow.client,
+				Key::of_cosmetic(&model),
+			)
+			.await;
+			model
 		}
 		_ => model,
 	};

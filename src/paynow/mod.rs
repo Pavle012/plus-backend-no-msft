@@ -6,12 +6,14 @@ mod customers;
 pub(crate) mod models;
 mod orders;
 mod products;
+mod regions;
+mod subscriptions;
 mod tags;
 pub(crate) mod webhook;
 
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 
-pub(crate) use client::{DEFAULT_API_BASE, PayNowClient, PayNowError};
+pub(crate) use client::{Customer, DEFAULT_API_BASE, PayNowClient, PayNowError};
 
 /// PayNow answers a 500 to any offset but `Z`.
 pub(crate) fn timestamp(at: DateTime<FixedOffset>) -> String {

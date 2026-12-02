@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
 	api::{
 		ApiState,
+		buyer::BuyerRegion,
 		v0::{
 			cosmetics::{
 				preview_urls,
@@ -40,8 +41,13 @@ use crate::{
 			tags::{CosmeticTags, TagInfo, tags_for_cosmetics},
 		},
 	},
-	pricing::display::{SaleInfo, cosmetic_sales},
-	product_settings::{self, Key, SettingsInfo},
+	store::{
+		pricing::{
+			RegionalPrices,
+			display::{SaleInfo, cosmetic_sales},
+		},
+		product_settings::{self, Key, SettingsInfo},
+	},
 	utils::{pagination::MAX_PAGE_SIZE, serde::deserialize_comma_list},
 };
 
@@ -127,6 +133,7 @@ struct CosmeticSearchInfo {
 	description: Option<String>,
 	collection: Option<i32>,
 	r#type: CosmeticType,
+	/// The list price in the buyer's pricing region, in USD.
 	base_price: Option<f32>,
 	/// The sale this cosmetic is currently in, if any. `base_price` stays the
 	/// list price so the client can strike it through.
@@ -195,6 +202,9 @@ struct Pagination {
 pub struct SearchResponse {
 	results: Vec<CosmeticSearchInfo>,
 	pagination: Pagination,
+	/// The pricing region the prices are for. Absent at the standard price.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	region: Option<String>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -404,6 +414,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
+	buyer: BuyerRegion,
 	Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchResponse>, SearchError> {
 	let nb = query.nb.min(MAX_PAGE_SIZE);
@@ -486,7 +497,9 @@ async fn endpoint(
 		.collect();
 	let keys: Vec<Key> = representatives.iter().map(Key::of_cosmetic).collect();
 	let mut settings = product_settings::infos(&state.database, &keys).await?;
-	let mut sales = cosmetic_sales(&state.database, &representatives, &settings).await?;
+	let prices = RegionalPrices::load(&state.database, buyer.region, &keys).await?;
+	let mut sales =
+		cosmetic_sales(&state.database, &representatives, &settings, &prices).await?;
 
 	let mut results: Vec<CosmeticSearchInfo> = Vec::with_capacity(page.len());
 	for row in &page {
@@ -513,15 +526,22 @@ async fn endpoint(
 		let sale = sales.remove(&representative.id);
 		let settings = settings.remove(&Key::of_cosmetic(&representative));
 
-		results.push(CosmeticSearchInfo::from_cosmetic(
-			representative,
-			name,
-			tags,
-			variants,
-			sale,
-			settings,
-			&previews,
-		));
+		let base_price = prices.list_price(
+			Key::of_cosmetic(&representative),
+			representative.base_price,
+		);
+		results.push(CosmeticSearchInfo {
+			base_price,
+			..CosmeticSearchInfo::from_cosmetic(
+				representative,
+				name,
+				tags,
+				variants,
+				sale,
+				settings,
+				&previews,
+			)
+		});
 	}
 
 	let pagination = Pagination {
@@ -534,6 +554,7 @@ async fn endpoint(
 	Ok(Json(SearchResponse {
 		results,
 		pagination,
+		region: prices.region_name(),
 	}))
 }
 

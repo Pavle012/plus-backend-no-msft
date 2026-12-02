@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
@@ -8,6 +10,7 @@ use entities::{analytics_daily, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{ColumnTrait as _, EntityTrait, QueryFilter as _, QueryOrder as _};
 use serde::Serialize;
+use serde_json::from_value;
 
 use super::{
 	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, resolve_series_bounds,
@@ -27,7 +30,9 @@ pub(super) fn daily_doc(op: TransformOperation) -> TransformOperation {
 			 before it. Ranges longer than 1000 days are rejected.\n\nRows are produced \
 			 by a background job, so the most recent days may lag. `computed_through` \
 			 reports the last day the job considers final; use `/analytics/health` to \
-			 check whether it is keeping up.",
+			 check whether it is keeping up.\n\nWithout `VIEW_REVENUE`, \
+			 `cosmetics_acquired_paid`, `cosmetics_acquired_free`, `transactions_*` \
+			 and `gift_transactions` are null.",
 		)
 		.tag("analytics")
 }
@@ -43,8 +48,8 @@ pub(super) struct DailyResponse {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct DailyPoint {
-	// The `transactions_*` and `gift_transactions` counts are sales figures:
-	// null without VIEW_REVENUE.
+	// The paid/free acquisition splits, `transactions_*` and
+	// `gift_transactions` are sales figures: null without VIEW_REVENUE.
 	day: NaiveDate,
 	dau: i32,
 	wau: i32,
@@ -57,9 +62,11 @@ pub(super) struct DailyPoint {
 	playtime_seconds: i64,
 	sessions: i32,
 	cosmetics_acquired: i32,
-	cosmetics_acquired_paid: i32,
-	cosmetics_acquired_free: i32,
+	cosmetics_acquired_paid: Option<i32>,
+	cosmetics_acquired_free: Option<i32>,
 	cosmetics_acquired_granted: i32,
+	/// Keyed by `provider`, as on orders.
+	cosmetics_acquired_by_provider: HashMap<String, i64>,
 	transactions_completed: Option<i32>,
 	transactions_refunded: Option<i32>,
 	transactions_partially_refunded: Option<i32>,
@@ -78,6 +85,8 @@ pub(super) struct DailyPoint {
 
 impl DailyPoint {
 	fn hide_sales(&mut self) {
+		self.cosmetics_acquired_paid = None;
+		self.cosmetics_acquired_free = None;
 		self.transactions_completed = None;
 		self.transactions_refunded = None;
 		self.transactions_partially_refunded = None;
@@ -100,9 +109,11 @@ impl From<analytics_daily::Model> for DailyPoint {
 			playtime_seconds: row.playtime_seconds,
 			sessions: row.sessions,
 			cosmetics_acquired: row.cosmetics_acquired,
-			cosmetics_acquired_paid: row.cosmetics_acquired_paid,
-			cosmetics_acquired_free: row.cosmetics_acquired_free,
+			cosmetics_acquired_paid: Some(row.cosmetics_acquired_paid),
+			cosmetics_acquired_free: Some(row.cosmetics_acquired_free),
 			cosmetics_acquired_granted: row.cosmetics_acquired_granted,
+			cosmetics_acquired_by_provider: from_value(row.cosmetics_acquired_by_provider)
+				.unwrap_or_default(),
 			transactions_completed: Some(row.transactions_completed),
 			transactions_refunded: Some(row.transactions_refunded),
 			transactions_partially_refunded: Some(row.transactions_partially_refunded),

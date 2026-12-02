@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use entities::{
 	cosmetic, cosmetic_ownership_event, daily_login, daily_playtime, monthly_active_login,
@@ -14,7 +16,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::utils::time::current_utc_month;
+use crate::{paynow::models::Order, utils::time::current_utc_month};
 
 pub(crate) trait DatabaseUserExt {
 	/// Gets a [user::Model] given a specific Minecraft UUID, or else inserts a
@@ -37,6 +39,63 @@ pub(crate) struct OrderCharge {
 	pub amount_minor: Option<i64>,
 	pub currency: Option<String>,
 	pub discount_minor: Option<i64>,
+	pub subtotal_minor: Option<i64>,
+	pub tax_minor: Option<i64>,
+	pub tax_inclusive: Option<bool>,
+	pub billing_email: Option<String>,
+	pub billing_name: Option<String>,
+	pub billing_country: Option<String>,
+	pub applied_coupons: Option<serde_json::Value>,
+	pub ordered_at: Option<DateTime<Utc>>,
+	pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl OrderCharge {
+	pub(crate) fn apply(self, model: &mut transaction::ActiveModel) {
+		model.amount_minor = Set(self.amount_minor);
+		model.currency = Set(self.currency);
+		model.discount_minor = Set(self.discount_minor);
+		model.subtotal_minor = Set(self.subtotal_minor);
+		model.tax_minor = Set(self.tax_minor);
+		model.tax_inclusive = Set(self.tax_inclusive);
+		model.billing_email = Set(self.billing_email);
+		model.billing_name = Set(self.billing_name);
+		model.billing_country = Set(self.billing_country);
+		model.applied_coupons = Set(self.applied_coupons);
+		model.ordered_at = Set(self.ordered_at.map(|at| at.fixed_offset()));
+		model.completed_at = Set(self.completed_at.map(|at| at.fixed_offset()));
+	}
+}
+
+impl From<&Order> for OrderCharge {
+	fn from(order: &Order) -> Self {
+		OrderCharge {
+			amount_minor: Some(order.total_amount),
+			currency: order.currency.clone(),
+			discount_minor: Some(order.discount_amount),
+			subtotal_minor: order.subtotal_amount,
+			tax_minor: order.tax_amount,
+			tax_inclusive: order.tax_inclusive,
+			billing_email: non_empty(order.billing_email.as_deref()),
+			billing_name: non_empty(order.billing_name.as_deref()),
+			billing_country: non_empty(order.billing_address_country.as_deref()),
+			applied_coupons: serde_json::to_value(&order.applied_coupons).ok(),
+			ordered_at: parse_time(order.created_at.as_deref()),
+			completed_at: parse_time(order.completed_at.as_deref()),
+		}
+	}
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+	value
+		.map(str::trim)
+		.filter(|value| !value.is_empty())
+		.map(str::to_owned)
+}
+
+/// Lenient, so a malformed timestamp cannot fail a webhook.
+pub(crate) fn parse_time<T: FromStr>(value: Option<&str>) -> Option<T> {
+	value?.parse().ok()
 }
 
 pub(crate) trait DatabaseTransactionExt {
@@ -108,19 +167,19 @@ impl DatabaseTransactionExt for Transaction {
 	) -> Result<transaction::Model, DbErr> {
 		// Insert first rather than find-then-insert: two deliveries for the
 		// same order can both miss the find.
-		Transaction::insert(transaction::ActiveModel {
+		let mut insert = transaction::ActiveModel {
 			player_id: ActiveValue::Set(player_id),
 			provider: ActiveValue::Set(provider.clone()),
 			provider_transaction_id: ActiveValue::Set(Some(order_id.to_string())),
 			status: ActiveValue::Set(TransactionStatus::Completed),
 			buyer: ActiveValue::Set(buyer_id),
 			raw_metadata: ActiveValue::Set(raw_metadata),
-			amount_minor: ActiveValue::Set(charged.amount_minor),
-			currency: ActiveValue::Set(charged.currency.clone()),
-			discount_minor: ActiveValue::Set(charged.discount_minor),
 			referral_code: ActiveValue::Set(referral_code.clone()),
 			..Default::default()
-		})
+		};
+		charged.clone().apply(&mut insert);
+
+		Transaction::insert(insert)
 		.on_conflict(
 			OnConflict::column(transaction::Column::ProviderTransactionId)
 				.do_nothing()
@@ -145,9 +204,7 @@ impl DatabaseTransactionExt for Transaction {
 		}
 
 		let mut update: transaction::ActiveModel = existing.into();
-		update.amount_minor = Set(charged.amount_minor);
-		update.currency = Set(charged.currency);
-		update.discount_minor = Set(charged.discount_minor);
+		charged.apply(&mut update);
 		update.referral_code = Set(referral_code);
 
 		update.update(db).await
@@ -228,27 +285,22 @@ pub(crate) async fn record_daily_login(
 	Ok(())
 }
 
-/// A player's first login, for a query grouped by player.
-pub(crate) fn first_login_at() -> SimpleExpr {
-	Func::min(Expr::col(monthly_active_login::Column::FirstLoginAt)).into()
-}
-
 /// `player_id` of every player whose first login falls in `[start, end)`.
 /// Lookups, gifts and grants create users too, so `user.created_at`
 /// overcounts real players and misdates their start.
 pub(crate) fn first_logins(
 	start: Option<DateTimeWithTimeZone>,
 	end: Option<DateTimeWithTimeZone>,
-) -> Select<MonthlyActiveLogin> {
-	let mut query = MonthlyActiveLogin::find()
+) -> Select<User> {
+	let mut query = User::find()
 		.select_only()
-		.column(monthly_active_login::Column::PlayerId)
-		.group_by(monthly_active_login::Column::PlayerId);
+		.column_as(user::Column::Id, "player_id")
+		.filter(user::Column::FirstLoginAt.is_not_null());
 	if let Some(start) = start {
-		query = query.having(Expr::expr(first_login_at()).gte(start));
+		query = query.filter(user::Column::FirstLoginAt.gte(start));
 	}
 	if let Some(end) = end {
-		query = query.having(Expr::expr(first_login_at()).lt(end));
+		query = query.filter(user::Column::FirstLoginAt.lt(end));
 	}
 	query
 }
@@ -263,6 +315,21 @@ pub(crate) async fn count_first_logins(
 
 /// Days before the last one in a monthly active window, so 30 in all.
 pub(crate) const MONTHLY_WINDOW: u64 = 29;
+
+/// Transactions that are purchases rather than grants or event rewards.
+pub(crate) const PURCHASE_PROVIDERS: [TransactionProvider; 3] = [
+	TransactionProvider::Stripe,
+	TransactionProvider::Paynow,
+	TransactionProvider::Polyfrost,
+];
+
+/// Statuses of a transaction that went through, refunded or not.
+pub(crate) const SALE_STATUSES: [TransactionStatus; 4] = [
+	TransactionStatus::Completed,
+	TransactionStatus::Refunded,
+	TransactionStatus::PartiallyRefunded,
+	TransactionStatus::Chargeback,
+];
 
 /// `player_id` of every player with playtime on a day in `[from, to]`.
 pub(crate) fn active_players(
@@ -293,6 +360,15 @@ pub(crate) fn owned_cosmetic_key() -> SimpleExpr {
 	.into()
 }
 
+/// Distinct (player, [owned_cosmetic_key]) pairs, for a select joined to `cosmetic`.
+pub(crate) fn acquired_count() -> SimpleExpr {
+	Expr::expr(Func::count_distinct(Expr::tuple([
+		Expr::col((ownership_grant::Entity, ownership_grant::Column::PlayerId)).into(),
+		owned_cosmetic_key(),
+	])))
+	.into()
+}
+
 /// Distinct (player, [owned_cosmetic_key]) pairs granted, so a group's variants
 /// count once. Grants are kept after a refund, so a sale stays counted.
 pub(crate) async fn count_acquired(
@@ -302,14 +378,7 @@ pub(crate) async fn count_acquired(
 	let count = select
 		.join(JoinType::InnerJoin, ownership_grant::Relation::Cosmetic.def())
 		.select_only()
-		.column_as(
-			Expr::expr(Func::count_distinct(Expr::tuple([
-				Expr::col((ownership_grant::Entity, ownership_grant::Column::PlayerId))
-					.into(),
-				owned_cosmetic_key(),
-			]))),
-			"count",
-		)
+		.column_as(acquired_count(), "count")
 		.into_tuple::<i64>()
 		.one(db)
 		.await?;
@@ -627,4 +696,31 @@ async fn upsert_daily_playtime(
 	.await?;
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn blank_and_malformed_order_details_are_dropped() {
+		let order: Order = serde_json::from_value(serde_json::json!({
+			"id": "1",
+			"status": "completed",
+			"billing_name": " ",
+			"created_at": "2026-11-01T10:00:00Z",
+			"completed_at": "not a date",
+			"applied_coupons": [{ "coupon_id": "c1", "usage_amount": 100 }],
+		}))
+		.expect("webhook order parses");
+
+		let charge = OrderCharge::from(&order);
+		assert_eq!(charge.billing_name, None);
+		assert!(charge.ordered_at.is_some());
+		assert_eq!(charge.completed_at, None);
+		assert_eq!(
+			charge.applied_coupons,
+			Some(serde_json::json!([{ "coupon_id": "c1", "usage_amount": 100 }]))
+		);
+	}
 }

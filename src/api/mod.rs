@@ -1,5 +1,6 @@
 mod permissions;
 mod api_tokens;
+mod buyer;
 mod docs;
 mod eos;
 mod lockouts;

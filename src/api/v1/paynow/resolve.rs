@@ -5,7 +5,11 @@ use sea_orm::{DbErr, prelude::*, sea_query::Query};
 use tracing::error;
 
 use crate::{
-	api::v0::cosmetics::in_enabled_group, pricing::Sellable, product_settings::Key,
+	api::v0::cosmetics::in_enabled_group,
+	store::{
+		pricing::{RegionalPrices, Sellable},
+		product_settings::Key,
+	},
 	utils::money::to_cents,
 };
 
@@ -53,9 +57,9 @@ impl Product {
 		}
 	}
 
-	/// The list price, in USD minor units, or `None` for a product nothing
-	/// priced — which cannot be sold and is rejected before checkout.
-	pub(super) fn list_minor(&self) -> Option<i64> {
+	/// The buyer's list price, in USD minor units, or `None` for a product
+	/// nothing priced — which cannot be sold and is rejected before checkout.
+	pub(super) fn list_minor(&self, prices: &RegionalPrices) -> Option<i64> {
 		let major = match self {
 			Product::Bundle { bundle, .. } => bundle.base_price,
 			// Variants share one product, so the price is the group's.
@@ -65,7 +69,7 @@ impl Product {
 			Product::Cosmetic(cosmetic) => cosmetic.base_price,
 		};
 
-		major.map(to_cents)
+		major.map(|major| prices.list_minor(self.key(), to_cents(major)))
 	}
 
 	/// How this product looks to the pricing rules.
@@ -74,6 +78,7 @@ impl Product {
 		product_id: &str,
 		tags: &[i32],
 		coupons_disabled: bool,
+		prices: &RegionalPrices,
 	) -> Sellable {
 		let cosmetic_ids = self.cosmetics().iter().map(|c| c.id).collect();
 
@@ -89,13 +94,14 @@ impl Product {
 
 		Sellable {
 			product_id: product_id.to_owned(),
-			list_minor: self.list_minor().unwrap_or_default(),
+			list_minor: self.list_minor(prices).unwrap_or_default(),
 			collection,
 			tags: tags.to_vec(),
 			cosmetic_ids,
 			cosmetic_group_id,
 			bundle_id,
 			coupons_disabled,
+			discounts_disabled: false,
 		}
 	}
 }

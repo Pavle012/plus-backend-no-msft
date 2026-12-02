@@ -8,7 +8,10 @@ use tracing::{info, warn};
 use crate::{
 	commands::ProvisionPaynowArgs,
 	paynow::{PayNowClient, PayNowError, catalog},
-	product_settings::{self, Key},
+	store::{
+		product_settings::{self, Key},
+		storefront::{pull_regions, push_region, push_regional_prices_or_warn},
+	},
 	utils::money::to_cents,
 };
 
@@ -24,11 +27,13 @@ struct Totals {
 	tagged: usize,
 	settings: usize,
 	discounts: usize,
+	regions: usize,
 	failed: usize,
 }
 
 /// One sellable thing: a cosmetic group, a lone cosmetic, or a bundle.
 struct Listing {
+	key: Key,
 	slug: String,
 	name: String,
 	description: Option<String>,
@@ -84,6 +89,9 @@ pub(crate) async fn run(args: ProvisionPaynowArgs) {
 	if args.sync_settings && !args.dry_run {
 		sync_settings(&database, &client, &mut totals).await;
 	}
+	if args.sync_regions && !args.dry_run {
+		sync_regions(&database, &client, &mut totals).await;
+	}
 	// After tags: a discount scoped to a tag needs it on PayNow first.
 	if args.sync_discounts && !args.dry_run {
 		sync_discounts(&database, &client, &mut totals).await;
@@ -96,6 +104,7 @@ pub(crate) async fn run(args: ProvisionPaynowArgs) {
 		tagged = totals.tagged,
 		settings = totals.settings,
 		discounts = totals.discounts,
+		regions = totals.regions,
 		skipped = totals.skipped,
 		failed = totals.failed,
 		dry_run = args.dry_run,
@@ -140,7 +149,7 @@ async fn sync_tags(
 
 	// One pass: variants share a product, so pushing per cosmetic would send
 	// the same set once per variant.
-	let pushed = match crate::storefront::sync_cosmetic_tags(database, client, &cosmetic_ids)
+	let pushed = match crate::store::storefront::sync_cosmetic_tags(database, client, &cosmetic_ids)
 		.await
 	{
 		Ok(pushed) => pushed,
@@ -154,7 +163,7 @@ async fn sync_tags(
 	};
 
 	pushed
-		+ match crate::storefront::sync_bundle_tags(database, client, &bundle_ids).await {
+		+ match crate::store::storefront::sync_bundle_tags(database, client, &bundle_ids).await {
 			Ok(pushed) => pushed,
 			Err(error) => {
 				totals.failed += 1;
@@ -177,7 +186,7 @@ async fn sync_discounts(
 			return;
 		}
 	};
-	let mut targets = match crate::pricing::targets_by_discount(database, &rows).await {
+	let mut targets = match crate::store::pricing::targets_by_discount(database, &rows).await {
 		Ok(targets) => targets,
 		Err(error) => {
 			warn!("Unable to read discount targets: {error}");
@@ -192,13 +201,53 @@ async fn sync_discounts(
 		// Passed as its own previous version, so an existing copy is updated
 		// rather than duplicated.
 		let previous = row.clone();
-		match crate::storefront::push_and_store(database, client, Some(&previous), row, &own)
+		match crate::store::storefront::push_and_store(database, client, Some(&previous), row, &own)
 			.await
 		{
 			Ok(_) => totals.discounts += 1,
 			Err(error) => {
 				totals.failed += 1;
 				warn!(discount = id, "Unable to push discount: {error}");
+			}
+		}
+	}
+}
+
+/// Pulls PayNow's regions, then pushes each to the store and every product.
+async fn sync_regions(
+	database: &DatabaseConnection,
+	client: &PayNowClient,
+	totals: &mut Totals,
+) {
+	match pull_regions(database, client).await {
+		Ok(count) => info!(count, "Pulled pricing regions"),
+		Err(error) => {
+			warn!("Unable to pull pricing regions: {error}");
+			totals.failed += 1;
+			return;
+		}
+	}
+
+	let regions = match PricingRegion::find().all(database).await {
+		Ok(rows) => rows,
+		Err(error) => {
+			warn!("Unable to read pricing regions: {error}");
+			totals.failed += 1;
+			return;
+		}
+	};
+
+	for region in regions {
+		let id = region.paynow_region_id;
+		info!(region = %id, enabled = region.enabled, "Pushing pricing region");
+		match push_region(database, client, &id).await {
+			Ok(failed) => {
+				totals.regions += 1;
+				totals.failed += failed;
+			}
+			Err(error) => {
+				totals.failed += 1;
+				warn!(region = %id, "Unable to push pricing region: {error}");
 			}
 		}
 	}
@@ -265,6 +314,9 @@ async fn provision(
 			client
 				.set_product_price(&product_id, listing.price_minor)
 				.await?;
+			if !args.sync_regions {
+				push_regional_prices_or_warn(database, client, listing.key).await;
+			}
 		}
 		totals.synced += 1;
 		return Ok(());
@@ -306,6 +358,9 @@ async fn provision(
 	}
 
 	write_back(database, &listing, &product_id).await?;
+	if !args.sync_regions {
+		push_regional_prices_or_warn(database, client, listing.key).await;
+	}
 
 	Ok(())
 }
@@ -368,6 +423,7 @@ async fn collect(database: &DatabaseConnection) -> Result<Vec<Listing>, DbErr> {
 		match cosmetic.group_id {
 			Some(group_id) => by_group.entry(group_id).or_default().push(cosmetic),
 			None => listings.push(Listing {
+				key: Key::Cosmetic(cosmetic.id),
 				slug: catalog::cosmetic_slug(cosmetic.id),
 				name: cosmetic
 					.name
@@ -390,6 +446,7 @@ async fn collect(database: &DatabaseConnection) -> Result<Vec<Listing>, DbErr> {
 		let group = groups.get(&group_id);
 
 		listings.push(Listing {
+			key: Key::Group(group_id),
 			slug: catalog::cosmetic_group_slug(group_id),
 			name: group
 				.map(|group| group.name.clone())
@@ -414,6 +471,7 @@ async fn collect(database: &DatabaseConnection) -> Result<Vec<Listing>, DbErr> {
 		.await?
 	{
 		listings.push(Listing {
+			key: Key::Bundle(bundle.id),
 			slug: catalog::bundle_slug(bundle.id),
 			name: bundle.name.clone(),
 			description: bundle.description.clone(),

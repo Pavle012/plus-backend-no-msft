@@ -20,6 +20,7 @@ use std::{
 };
 
 use aide::axum::ApiRouter;
+use axum::http::{HeaderValue, header};
 use entities::{
 	asset, cosmetic, cosmetic_group, player_owned_cosmetic,
 	prelude::{Asset, CosmeticGroup, CosmeticGroupAllowedSlot},
@@ -35,6 +36,7 @@ use sea_orm::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::{
 	api::{
@@ -56,8 +58,13 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 				.merge(put_player::router())
 				.merge(manage::router())
 				.merge(grant::router())
-				.merge(search::router())
-				.merge(view::router()),
+				// Priced for the caller's region.
+				.merge(search::router().merge(view::router()).layer(
+					SetResponseHeaderLayer::overriding(
+						header::CACHE_CONTROL,
+						HeaderValue::from_static("private"),
+					),
+				)),
 		)
 		.merge(list::router())
 }

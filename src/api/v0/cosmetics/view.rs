@@ -24,11 +24,17 @@ use serde::Serialize;
 use super::preview_urls;
 use crate::api::{
 	ApiState,
+	buyer::BuyerRegion,
 	v0::tags::{CosmeticTags, tags_for_cosmetics},
 };
 use crate::{
-	pricing::display::{SaleInfo, cosmetic_sales},
-	product_settings::{self, Key, SettingsInfo},
+	store::{
+		pricing::{
+			RegionalPrices,
+			display::{SaleInfo, cosmetic_sales},
+		},
+		product_settings::{self, Key, SettingsInfo},
+	},
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -61,11 +67,16 @@ pub struct ViewResponse {
 	description: Option<String>,
 	collection: Option<i32>,
 	r#type: CosmeticType,
+	/// The list price in the buyer's pricing region, in USD.
 	base_price: Option<f32>,
 	/// The sale this cosmetic is currently in, if any. `base_price` stays the
 	/// list price so the client can strike it through.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	sale: Option<SaleInfo>,
+	/// The pricing region `base_price` and `sale` are for. Absent at the
+	/// standard price.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	region: Option<String>,
 	/// When and to whom this can be sold. Absent when nothing restricts it.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	settings: Option<SettingsInfo>,
@@ -136,6 +147,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
+	buyer: BuyerRegion,
 	Path(id): Path<i32>,
 ) -> Result<Json<ViewResponse>, ViewError> {
 	if let Some(cosmetic) = Cosmetic::find_by_id(id)
@@ -153,10 +165,12 @@ async fn endpoint(
 
 		let key = Key::of_cosmetic(&cosmetic);
 		let mut settings = product_settings::infos(&state.database, &[key]).await?;
+		let prices = RegionalPrices::load(&state.database, buyer.region, &[key]).await?;
 		let sale = cosmetic_sales(
 			&state.database,
 			slice::from_ref(&cosmetic),
 			&settings,
+			&prices,
 		)
 		.await?
 		.remove(&cosmetic.id);
@@ -195,10 +209,15 @@ async fn endpoint(
 		// Still viewable by owners and old links, just not buyable.
 		let for_sale = cosmetic.store_product_id.is_some()
 			&& settings.as_ref().is_none_or(|settings| settings.for_sale);
-		let (store_product_id, base_price, sale) = if for_sale {
-			(cosmetic.store_product_id, cosmetic.base_price, sale)
+		let (store_product_id, base_price, sale, region) = if for_sale {
+			(
+				cosmetic.store_product_id,
+				prices.list_price(key, cosmetic.base_price),
+				sale,
+				prices.region_name(),
+			)
 		} else {
-			(None, None, None)
+			(None, None, None, None)
 		};
 
 		Ok(Json(ViewResponse {
@@ -212,6 +231,7 @@ async fn endpoint(
 			r#type: cosmetic.r#type,
 			base_price,
 			sale,
+			region,
 			settings,
 			asset_id: cosmetic.asset_id,
 			cover_asset_id: cosmetic.cover_asset_id,
