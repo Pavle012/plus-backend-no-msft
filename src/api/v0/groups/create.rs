@@ -180,8 +180,9 @@ async fn delegations(
 }
 
 const PARTY_GROUP_NAME: &str = "Party";
+const SUPPORT_GROUP_NAME: &str = "Support";
 
-async fn summarize(
+pub(crate) async fn summarize(
 	state: &ApiState,
 	group: groups::Model,
 	viewer_id: i32,
@@ -249,7 +250,11 @@ async fn summarize(
 }
 
 fn display_name(kind: &GroupKind, name: Option<String>) -> Option<String> {
-	name.or_else(|| (*kind == GroupKind::Party).then(|| PARTY_GROUP_NAME.to_string()))
+	name.or_else(|| match kind {
+		GroupKind::Party => Some(PARTY_GROUP_NAME.to_string()),
+		GroupKind::Support => Some(SUPPORT_GROUP_NAME.to_string()),
+		_ => None,
+	})
 }
 
 pub(crate) async fn get_or_create_dm_group(

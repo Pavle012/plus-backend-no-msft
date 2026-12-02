@@ -1,8 +1,8 @@
 mod create;
 mod members;
-mod messages;
+pub(crate) mod messages;
 
-pub(crate) use create::get_or_create_dm_group;
+pub(crate) use create::{GroupSummary, get_or_create_dm_group, summarize};
 
 use std::time::Duration;
 
@@ -185,6 +185,10 @@ pub enum GroupError {
 		"Party chat members follow the party, leave or kick through the party instead"
 	)]
 	PartyManaged,
+	#[error("The Support chat cannot be renamed, left or have members changed")]
+	SupportManaged,
+	#[error("Messages in the Support chat cannot be edited or deleted")]
+	SupportMessagesFinal,
 	#[error("That group is full")]
 	GroupFull,
 	#[error("That player is already a member of this group")]
@@ -225,6 +229,8 @@ impl IntoResponse for GroupError {
 				| Self::DmImmutable
 				| Self::SpecialChatImmutable
 				| Self::PartyManaged
+				| Self::SupportManaged
+				| Self::SupportMessagesFinal
 				| Self::GroupFull
 				| Self::AlreadyMember
 				| Self::NotSpecialChatGroup
@@ -243,7 +249,7 @@ impl IntoResponse for GroupError {
 	}
 }
 
-pub(super) async fn find_user_by_uuid(
+pub(crate) async fn find_user_by_uuid(
 	state: &ApiState,
 	uuid: uuid::Uuid,
 ) -> Result<entities::user::Model, GroupError> {
@@ -256,7 +262,7 @@ pub(super) async fn find_user_by_uuid(
 		.ok_or(GroupError::PlayerMissing)
 }
 
-pub(super) async fn load_group(
+pub(crate) async fn load_group(
 	state: &ApiState,
 	group_id: i32,
 ) -> Result<entities::groups::Model, GroupError> {
@@ -325,6 +331,7 @@ pub(super) fn member_cap(kind: &GroupKind) -> usize {
 		GroupKind::Dm => MAX_DM_MEMBERS,
 		GroupKind::Group => MAX_GROUP_MEMBERS,
 		GroupKind::Party => MAX_PARTY_GROUP_MEMBERS,
+		GroupKind::Support => MAX_GROUP_MEMBERS,
 	}
 }
 

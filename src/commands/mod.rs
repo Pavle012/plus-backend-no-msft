@@ -196,6 +196,12 @@ pub(crate) struct ServeArgs {
 		optional
 	)]
 	pub(crate) special_chat_auto_reply: Option<String>,
+	/// Minecraft UUID of the shared Support account; support chats are disabled when unset
+	#[bpaf(long("support-account-uuid"), env("SUPPORT_ACCOUNT_UUID"), argument::<uuid::Uuid>("UUID"), optional)]
+	pub(crate) support_account_uuid: Option<uuid::Uuid>,
+	/// Shared secret the support bridge authenticates `/v1/support` with
+	#[bpaf(long("support-bridge-token"), env("SUPPORT_BRIDGE_TOKEN"), argument::<String>("TOKEN"), optional)]
+	pub(crate) support_bridge_token: Option<String>,
 	/// OAuth2 application used to link Discord accounts; linking is disabled when unset
 	#[bpaf(long("discord-client-id"), env("DISCORD_CLIENT_ID"), fallback(String::new()))]
 	pub(crate) discord_client_id: String,

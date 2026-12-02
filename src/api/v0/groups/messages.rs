@@ -11,11 +11,11 @@ use axum::{
 	http::StatusCode,
 };
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::sea_orm_active_enums::SessionInviteStatus;
+use entities::sea_orm_active_enums::{GroupKind, SessionInviteStatus};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-	Set,
+	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+	QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -59,10 +59,15 @@ async fn load_invite_info(
 
 async fn require_not_blocked_by_members(
 	state: &ApiState,
-	group_id: i32,
+	group: &entities::groups::Model,
 	player_id: i32,
 ) -> Result<(), GroupError> {
-	let others = member_ids(state, group_id)
+	// Blocking the Support account must not lock a player out of support.
+	if group.kind == GroupKind::Support {
+		return Ok(());
+	}
+
+	let others = member_ids(state, group.id)
 		.await?
 		.into_iter()
 		.filter(|id| *id != player_id);
@@ -257,6 +262,60 @@ async fn list(
 	))
 }
 
+/// Persists a message and pushes it to every member and delegate except
+/// `sent_by_id` (or `sender` when sent directly).
+pub(crate) async fn deliver(
+	state: &ApiState,
+	group: &entities::groups::Model,
+	sender: &entities::user::Model,
+	sent_by_id: Option<i32>,
+	content: &str,
+	idempotency_key: Option<Uuid>,
+) -> Result<entities::group_messages::Model, sea_orm::DbErr> {
+	use entities::{group_messages, prelude::*};
+
+	let group_id = group.id;
+	let txn = state.database.begin().await?;
+	// The support bridge polls with an id cursor, so support message ids must
+	// become visible in id order or the cursor skips the late one.
+	// ponytail: one global lock for all support sends; shard it if support volume grows.
+	if group.kind == GroupKind::Support {
+		txn.execute(Statement::from_string(
+			txn.get_database_backend(),
+			"SELECT pg_advisory_xact_lock(hashtext('support_messages'))",
+		))
+		.await?;
+	}
+	let message = GroupMessages::insert(group_messages::ActiveModel {
+		group_id: Set(group_id),
+		sender_id: Set(sender.id),
+		sent_by_id: Set(sent_by_id),
+		content: Set(content.to_string()),
+		sent_at: ActiveValue::NotSet,
+		edited_at: Set(None),
+		deleted_at: Set(None),
+		idempotency_key: Set(idempotency_key),
+		..Default::default()
+	})
+	.exec_with_returning(&txn)
+	.await?;
+	txn.commit().await?;
+
+	notify_other_members(state, group_id, sent_by_id.unwrap_or(sender.id), || {
+		ClientBoundPacket::GroupMessageReceived {
+			group_id,
+			message_id: message.id,
+			sender: sender.minecraft_uuid,
+			content: message.content.clone(),
+			session_invite_id: None,
+			session_invite_status: None,
+		}
+	})
+	.await?;
+
+	Ok(message)
+}
+
 #[tracing::instrument(level = "debug", skip(state))]
 async fn send(
 	State(state): State<ApiState>,
@@ -268,7 +327,7 @@ async fn send(
 
 	require_membership(&state, id, player.id).await?;
 	let group = load_group(&state, id).await?;
-	require_not_blocked_by_members(&state, id, player.id).await?;
+	require_not_blocked_by_members(&state, &group, player.id).await?;
 
 	let content = body.content.trim();
 	let max = state.settings.get().chat.max_message_length;
@@ -302,28 +361,14 @@ async fn send(
 
 	enforce_special_chat_cooldown(&state, &group, player.id).await?;
 
-	let message = GroupMessages::insert(group_messages::ActiveModel {
-		group_id: Set(id),
-		sender_id: Set(player.id),
-		sent_by_id: Set((actual_id != player.id).then_some(actual_id)),
-		content: Set(content.to_string()),
-		sent_at: ActiveValue::NotSet,
-		edited_at: Set(None),
-		deleted_at: Set(None),
-		idempotency_key: Set(body.idempotency_key),
-		..Default::default()
-	})
-	.exec_with_returning(&state.database)
-	.await?;
-
-	notify_other_members(&state, id, actual_id, || ClientBoundPacket::GroupMessageReceived {
-		group_id: id,
-		message_id: message.id,
-		sender: player.minecraft_uuid,
-		content: message.content.clone(),
-		session_invite_id: None,
-		session_invite_status: None,
-	})
+	let message = deliver(
+		&state,
+		&group,
+		&player,
+		(actual_id != player.id).then_some(actual_id),
+		content,
+		body.idempotency_key,
+	)
 	.await?;
 
 	Ok((
@@ -356,6 +401,10 @@ async fn load_own_message(
 	if message.sender_id != sender_id {
 		return Err(GroupError::MessageForbidden);
 	}
+	// The support bridge only relays new messages, so changes would never reach staff.
+	if load_group(state, group_id).await?.kind == GroupKind::Support {
+		return Err(GroupError::SupportMessagesFinal);
+	}
 
 	Ok(message)
 }
@@ -369,7 +418,8 @@ async fn edit(
 ) -> Result<Json<GroupMessage>, GroupError> {
 	require_membership(&state, id, player.id).await?;
 	let message = load_own_message(&state, id, message_id, player.id).await?;
-	require_not_blocked_by_members(&state, id, player.id).await?;
+	let group = load_group(&state, id).await?;
+	require_not_blocked_by_members(&state, &group, player.id).await?;
 
 	let content = body.content.trim();
 	let max = state.settings.get().chat.max_message_length;

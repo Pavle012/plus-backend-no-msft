@@ -179,6 +179,8 @@ pub enum GroupKind {
 	Group,
 	#[sea_orm(string_value = "party")]
 	Party,
+	#[sea_orm(string_value = "support")]
+	Support,
 }
 #[derive(
 	Debug,
