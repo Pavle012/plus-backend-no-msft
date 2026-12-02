@@ -10,9 +10,10 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, NoContent},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use chrono::{Duration, Utc};
+use regex::Regex;
 use entities::{perf_pack, perf_profile, perf_report, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{
@@ -30,6 +31,11 @@ use crate::api::{
 use crate::utils::hash::sha256_hex;
 
 const MAX_TEXT_LEN: usize = 128;
+const MAX_DIMENSION: i32 = 16384;
+const MAX_GPUS: usize = 8;
+const MAX_AFK_KEYS: usize = 16;
+const MAX_AFK_KEY_LEN: usize = 32;
+const MAX_AFK_VALUE: u64 = 1_000_000;
 const MAX_MODS: usize = 1000;
 const MAX_MOD_FIELD_LEN: usize = 128;
 const MAX_FPS: f64 = 10_000.0;
@@ -91,6 +97,15 @@ struct RequestBody {
 	median_fps: f64,
 	low1_fps: f64,
 	low01_fps: f64,
+	server: Option<String>,
+	width: Option<i32>,
+	height: Option<i32>,
+	fullscreen: Option<bool>,
+	gpu_driver: Option<String>,
+	gpus: Option<Vec<String>>,
+	gc_count: Option<i64>,
+	gc_millis: Option<i64>,
+	afk: Option<serde_json::Value>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -142,6 +157,25 @@ fn text(value: String) -> Option<String> {
 	let value = value.trim();
 	(!value.is_empty() && value.len() <= MAX_TEXT_LEN && !value.chars().any(char::is_control))
 		.then(|| value.to_owned())
+}
+
+fn gpu(value: String) -> Option<String> {
+	static GL_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+		Regex::new(r"(/(PCIe|PCI|AGP))?/(SSE2|SSE|3DNOW!)$").expect("valid GL suffix pattern")
+	});
+	text(GL_SUFFIX.replace(value.trim(), "").into_owned())
+}
+
+fn valid_afk(afk: &serde_json::Value) -> bool {
+	let Some(afk) = afk.as_object() else {
+		return false;
+	};
+	afk.len() <= MAX_AFK_KEYS
+		&& afk.iter().all(|(key, value)| {
+			(1..=MAX_AFK_KEY_LEN).contains(&key.len())
+				&& key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+				&& value.as_u64().is_some_and(|n| n <= MAX_AFK_VALUE)
+		})
 }
 
 fn pack_hash(mods: &BTreeMap<String, String>) -> String {
@@ -219,7 +253,7 @@ fn validate(
 		cpu_cores: Set(body.cpu_cores),
 		ram_mb: Set(body.ram_mb.filter(|mb| *mb > 0)),
 		heap_mb: Set(body.heap_mb),
-		gpu: Set(body.gpu.and_then(text)),
+		gpu: Set(body.gpu.and_then(gpu)),
 		render_distance: Set(body.render_distance.filter(|d| (0..=256).contains(d))),
 		max_fps: Set(body.max_fps.filter(|f| *f > 0)),
 		vsync: Set(body.vsync),
@@ -232,6 +266,18 @@ fn validate(
 		median_fps: Set(body.median_fps),
 		low1_fps: Set(body.low1_fps),
 		low01_fps: Set(body.low01_fps),
+		server: Set(body.server.and_then(text).map(|s| s.to_lowercase())),
+		width: Set(body.width.filter(|w| (1..=MAX_DIMENSION).contains(w))),
+		height: Set(body.height.filter(|h| (1..=MAX_DIMENSION).contains(h))),
+		fullscreen: Set(body.fullscreen),
+		gpu_driver: Set(body.gpu_driver.and_then(text)),
+		gpus: Set(body
+			.gpus
+			.filter(|gpus| gpus.len() <= MAX_GPUS)
+			.and_then(|gpus| gpus.into_iter().map(text).collect())),
+		gc_count: Set(body.gc_count.filter(|n| *n >= 0)),
+		gc_millis: Set(body.gc_millis.filter(|ms| *ms >= 0)),
+		afk: Set(body.afk.filter(valid_afk)),
 		..Default::default()
 	}, pack))
 }
@@ -351,7 +397,120 @@ mod tests {
 
 	use uuid::Uuid;
 
-	use super::{PerfError, ProfileQuery, pack_hash, validate_profile};
+	use super::{PerfError, ProfileQuery, RequestBody, pack_hash, validate, validate_profile};
+
+	fn report(extra: serde_json::Value) -> RequestBody {
+		let mut body = serde_json::json!({
+			"client_version": "2.4.1",
+			"minecraft_version": "1.21.11",
+			"loader": "fabric",
+			"os": "Windows 11",
+			"cpu_cores": 8,
+			"heap_mb": 4096,
+			"mod_count": 10,
+			"pack_hash": "a".repeat(64),
+			"seconds": 300.0,
+			"frames": 30000,
+			"avg_fps": 100.0,
+			"median_fps": 100.0,
+			"low1_fps": 50.0,
+			"low01_fps": 30.0,
+		});
+		body.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+		serde_json::from_value(body).expect("valid body")
+	}
+
+	#[test]
+	fn old_clients_still_validate() {
+		let (row, _) = validate(report(serde_json::json!({})), 1).expect("valid report");
+		assert_eq!(*row.server.as_ref(), None);
+		assert_eq!(*row.gpus.as_ref(), None);
+	}
+
+	#[test]
+	fn gpu_drops_gl_bus_suffix() {
+		let gpu = |raw: &str| {
+			let (row, _) = validate(report(serde_json::json!({ "gpu": raw })), 1).expect("valid report");
+			row.gpu.as_ref().clone()
+		};
+		assert_eq!(gpu("NVIDIA GeForce RTX 3060/PCIe/SSE2").as_deref(), Some("NVIDIA GeForce RTX 3060"));
+		assert_eq!(gpu("GeForce GT 710/PCI/SSE2 ").as_deref(), Some("GeForce GT 710"));
+		assert_eq!(gpu("GeForce 6200/AGP/SSE/3DNOW!").as_deref(), Some("GeForce 6200/AGP/SSE"));
+		assert_eq!(gpu("Radeon RX550/550 Series").as_deref(), Some("Radeon RX550/550 Series"));
+		assert_eq!(gpu("/PCIe/SSE2"), None);
+	}
+
+	#[test]
+	fn server_is_lowercased_text() {
+		let server = |raw: serde_json::Value| {
+			let (row, _) = validate(report(serde_json::json!({ "server": raw })), 1).expect("valid report");
+			row.server.as_ref().clone()
+		};
+		assert_eq!(server(" Hypixel.NET ".into()).as_deref(), Some("hypixel.net"));
+		assert_eq!(server("singleplayer".into()).as_deref(), Some("singleplayer"));
+		assert_eq!(server("".into()), None);
+		assert_eq!(server("a\nb".into()), None);
+		assert_eq!(server("x".repeat(129).into()), None);
+		assert_eq!(server(serde_json::Value::Null), None);
+	}
+
+	#[test]
+	fn afk_is_kept_only_when_valid() {
+		let afk = |raw: serde_json::Value| {
+			let (row, _) = validate(report(serde_json::json!({ "afk": raw })), 1).expect("valid report");
+			row.afk.as_ref().clone()
+		};
+		let ok = serde_json::json!({ "interrupted_moved": 3, "max_idle_seconds": 1_000_000, "uploaded": 0 });
+		assert_eq!(afk(ok.clone()), Some(ok));
+		let many: serde_json::Map<_, _> = (0..17).map(|i| (format!("k_{}", "a".repeat(i)), 1.into())).collect();
+		assert_eq!(afk(many.into()), None);
+		for bad in [
+			serde_json::json!({ "x": -1 }),
+			serde_json::json!({ "x": 1_000_001 }),
+			serde_json::json!({ "x": 1.5 }),
+			serde_json::json!({ "x": "1" }),
+			serde_json::json!({ "Moved": 1 }),
+			serde_json::json!({ "a1": 1 }),
+			serde_json::json!({ "": 1 }),
+			serde_json::json!({ "a".repeat(33): 1 }),
+			serde_json::json!([1]),
+			serde_json::json!(5),
+		] {
+			assert_eq!(afk(bad.clone()), None, "{bad}");
+		}
+		assert!(afk(serde_json::json!({ "a".repeat(32): 1 })).is_some());
+		assert_eq!(afk(serde_json::Value::Null), None);
+	}
+
+	#[test]
+	fn optional_hardware_out_of_range_is_dropped() {
+		let (row, _) = validate(
+			report(serde_json::json!({
+				"width": 0, "height": 16385, "gc_count": -1, "gc_millis": 5,
+				"gpus": vec!["a"; 9], "gpu_driver": "4.6.0 NVIDIA 560.94",
+			})),
+			1,
+		)
+		.expect("valid report");
+		assert_eq!(*row.width.as_ref(), None);
+		assert_eq!(*row.height.as_ref(), None);
+		assert_eq!(*row.gc_count.as_ref(), None);
+		assert_eq!(*row.gc_millis.as_ref(), Some(5));
+		assert_eq!(*row.gpus.as_ref(), None);
+		assert_eq!(row.gpu_driver.as_ref().as_deref(), Some("4.6.0 NVIDIA 560.94"));
+
+		let (row, _) = validate(
+			report(serde_json::json!({ "width": 1920, "height": 1080, "gpus": [" Intel UHD 630 ", "NVIDIA RTX 3060"] })),
+			1,
+		)
+		.expect("valid report");
+		assert_eq!(*row.width.as_ref(), Some(1920));
+		assert_eq!(*row.height.as_ref(), Some(1080));
+		assert_eq!(*row.gpus.as_ref(), Some(vec!["Intel UHD 630".to_owned(), "NVIDIA RTX 3060".to_owned()]));
+
+		let (row, _) = validate(report(serde_json::json!({ "gpus": ["ok", ""] })), 1).expect("valid report");
+		assert_eq!(*row.gpus.as_ref(), None);
+	}
 
 	#[test]
 	fn profile_validation() {

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
@@ -21,7 +23,7 @@ use super::{
 };
 use crate::api::{
 	ApiState,
-	state::{ALL_VERSIONS, RETENTION_DAYS},
+	state::{ALL_VERSIONS, RETENTION_DAYS, UNCAPPED},
 };
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -56,15 +58,23 @@ pub(super) struct Regression {
 	solo_ratio: Option<f64>,
 	detected_at: DateTime<FixedOffset>,
 	updated_at: DateTime<FixedOffset>,
+	kind: String,
+	bundle: Vec<String>,
+	adjusted_ratio: Option<f64>,
 }
 
 pub(super) fn perf_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getAnalyticsPerf")
 		.summary("Get in-game performance by release")
 		.description(
-			"FPS per PolyPlus release over the last 30 days, and the mod changes after \
-			 which the same players on the same hardware and settings lost FPS. Reports \
-			 capped by vsync or a framerate limit are left out.",
+			"FPS per PolyPlus release over the last 14 days, and the mod changes after \
+			 which the same players on the same hardware, settings and server lost FPS \
+			 compared with players whose pack did not change. Reports capped by vsync or \
+			 a framerate limit are left out of `median_fps`; the lows include them.\n\n\
+			 A regression row covers `mod_id` plus any `bundle` mods that always changed \
+			 with it. `ratio` is the raw median after/before ratio, `adjusted_ratio` the \
+			 same after dividing out the unchanged players. Rows with `kind` `update`, at \
+			 least 20 `pairs` and 10 `solo_pairs` are posted to Discord.",
 		)
 		.tag("analytics")
 }
@@ -74,16 +84,20 @@ pub(super) async fn perf_endpoint(
 	State(state): State<ApiState>,
 	_auth: PrivateAnalyticsAuth,
 ) -> Result<Json<PerfResponse>, AnalyticsError> {
-	let releases = ReleasePerf::find_by_statement(Statement::from_string(
+	let releases = ReleasePerf::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		"SELECT minecraft_version, loader, client_version, \
-		        count(DISTINCT player_id) AS players, count(*) AS reports, \
-		        percentile_cont(0.5) WITHIN GROUP (ORDER BY median_fps) AS median_fps, \
-		        percentile_cont(0.5) WITHIN GROUP (ORDER BY low1_fps) AS low1_fps, \
-		        percentile_cont(0.5) WITHIN GROUP (ORDER BY low01_fps) AS low01_fps \
-		 FROM perf_report WHERE reported_at > now() - interval '30 days' \
-		   AND vsync IS NOT TRUE AND (max_fps IS NULL OR median_fps < max_fps * 0.9) \
-		 GROUP BY 1, 2, 3 ORDER BY max(reported_at) DESC",
+		format!(
+			"SELECT minecraft_version, loader, client_version, \
+			        count(DISTINCT player_id) AS players, count(*) AS reports, \
+			        percentile_cont(0.5) WITHIN GROUP (ORDER BY median_fps) \
+			            FILTER (WHERE {UNCAPPED}) AS median_fps, \
+			        percentile_cont(0.5) WITHIN GROUP (ORDER BY low1_fps) AS low1_fps, \
+			        percentile_cont(0.5) WITHIN GROUP (ORDER BY low01_fps) AS low01_fps \
+			 FROM perf_report WHERE reported_at > now() - make_interval(days => $1) \
+			 GROUP BY 1, 2, 3 HAVING bool_or({UNCAPPED}) \
+			 ORDER BY max(reported_at) DESC"
+		),
+		[RETENTION_DAYS.into()],
 	))
 	.all(&state.database)
 	.await?;
@@ -106,6 +120,9 @@ pub(super) async fn perf_endpoint(
 			solo_ratio: r.solo_ratio,
 			detected_at: r.detected_at,
 			updated_at: r.updated_at,
+			kind: r.kind,
+			bundle: r.bundle,
+			adjusted_ratio: r.adjusted_ratio,
 		})
 		.collect();
 
@@ -143,7 +160,8 @@ pub(super) fn perf_daily_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"One point per UTC day and Minecraft version, plus one covering every \
 			 version, from an hourly rollup that is kept after raw reports expire. \
-			 Reports capped by vsync or a framerate limit are left out. `start` and \
+			 Reports capped by vsync or a framerate limit are left out of `median_fps`; \
+			 the lows include them. `players` counts capped players too. `start` and \
 			 `end` work as on `/analytics/daily`.\n\nThe series follows whoever played \
 			 that day, so a shift in the player base moves it too; `/analytics/perf` \
 			 compares the same players instead.",
@@ -178,12 +196,10 @@ pub(super) async fn perf_daily_endpoint(
 
 	let releases = ReleaseDay::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		"SELECT client_version, (min(reported_at) AT TIME ZONE 'UTC')::date AS day \
-		 FROM perf_report GROUP BY client_version \
-		 HAVING (min(reported_at) AT TIME ZONE 'UTC')::date BETWEEN $1 AND $2 \
-		    AND min(reported_at) > now() - make_interval(days => $3) \
+		"SELECT client_version, (first_seen AT TIME ZONE 'UTC')::date AS day FROM perf_release \
+		 WHERE (first_seen AT TIME ZONE 'UTC')::date BETWEEN $1 AND $2 \
 		 ORDER BY day",
-		[start.into(), end.into(), (RETENTION_DAYS - 1).into()],
+		[start.into(), end.into()],
 	))
 	.all(&state.database)
 	.await?;
@@ -195,6 +211,60 @@ pub(super) async fn perf_daily_endpoint(
 		releases,
 		days,
 	}))
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AfkResponse {
+	reports: i64,
+	totals: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct AfkTotal {
+	key: Option<String>,
+	total: i64,
+}
+
+pub(super) fn afk_doc(op: TransformOperation) -> TransformOperation {
+	op.id("getAnalyticsPerfAfk")
+		.summary("Get AFK profiler diagnostics")
+		.description(
+			"Sum of each `afk` counter across reports from the last 14 days (raw report \
+			 retention), and `reports`, how many of those reports carried an `afk` object. \
+			 The `interrupted_*` totals show which condition resets idle streaks most; \
+			 `max_idle_seconds` is summed like the rest, so divide by `reports` for a mean.",
+		)
+		.tag("analytics")
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+pub(super) async fn afk_endpoint(
+	State(state): State<ApiState>,
+	_auth: PrivateAnalyticsAuth,
+) -> Result<Json<AfkResponse>, AnalyticsError> {
+	let rows = AfkTotal::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"WITH r AS ( \
+		     SELECT afk FROM perf_report \
+		     WHERE afk IS NOT NULL AND reported_at > now() - make_interval(days => $1) \
+		 ) \
+		 SELECT NULL::text AS key, count(*) AS total FROM r \
+		 UNION ALL \
+		 SELECT e.key, sum(e.value::bigint)::bigint FROM r, jsonb_each_text(r.afk) e GROUP BY e.key",
+		[RETENTION_DAYS.into()],
+	))
+	.all(&state.database)
+	.await?;
+	let mut response = AfkResponse { reports: 0, totals: BTreeMap::new() };
+	for row in rows {
+		match row.key {
+			Some(key) => {
+				response.totals.insert(key, row.total);
+			}
+			None => response.reports = row.total,
+		}
+	}
+	Ok(Json(response))
 }
 
 const DEFAULT_PROFILES: u64 = 50;

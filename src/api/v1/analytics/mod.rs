@@ -264,6 +264,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 			"/analytics/perf/daily",
 			get_with(perf::perf_daily_endpoint, perf::perf_daily_doc),
 		)
+		.api_route("/analytics/perf/afk", get_with(perf::afk_endpoint, perf::afk_doc))
 		.api_route(
 			"/analytics/perf/profiles",
 			get_with(perf::profiles_endpoint, perf::profiles_doc),

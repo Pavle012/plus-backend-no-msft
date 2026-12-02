@@ -26,6 +26,11 @@ pub struct Model {
 	pub detected_at: DateTimeWithTimeZone,
 	pub updated_at: DateTimeWithTimeZone,
 	pub notified: bool,
+	#[sea_orm(column_type = "Text")]
+	pub kind: String,
+	pub bundle: Vec<String>,
+	#[sea_orm(column_type = "Double", nullable)]
+	pub adjusted_ratio: Option<f64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

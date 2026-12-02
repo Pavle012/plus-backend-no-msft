@@ -46,6 +46,18 @@ pub struct Model {
 	pub low1_fps: f64,
 	#[sea_orm(column_type = "Double")]
 	pub low01_fps: f64,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub server: Option<String>,
+	pub width: Option<i32>,
+	pub height: Option<i32>,
+	pub fullscreen: Option<bool>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub gpu_driver: Option<String>,
+	pub gpus: Option<Vec<String>>,
+	pub gc_count: Option<i64>,
+	pub gc_millis: Option<i64>,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub afk: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1,14 +1,14 @@
 
 use std::{
-	collections::{BTreeMap, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	time::Duration,
 };
 
-use chrono::Utc;
-use entities::{perf_pack, perf_profile, perf_regression, perf_report, prelude::*};
+use chrono::{NaiveDate, Utc};
+use entities::{perf_profile, perf_regression, perf_report, prelude::*};
 use sea_orm::{
-	ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult,
-	QueryFilter as _, Set, Statement,
+	ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+	FromQueryResult, QueryFilter as _, Set, Statement, TransactionTrait as _,
 	prelude::DateTimeWithTimeZone,
 	sea_query::{Expr, OnConflict},
 };
@@ -18,21 +18,29 @@ use crate::api::v1::SyncStorage;
 
 const RUN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const WINDOW_DAYS: i32 = 30;
-pub(in crate::api) const RETENTION_DAYS: i32 = 90;
+pub(in crate::api) const RETENTION_DAYS: i32 = 14;
+const ROLLUP_RETENTION_DAYS: i32 = 90;
 const PROFILE_RETENTION_DAYS: i64 = 30;
-const MIN_PAIRS: usize = 20;
+const MIN_PAIRS: i32 = 20;
+const MIN_SOLO_PAIRS: i32 = 10;
+const MIN_CONTROL_PLAYERS: i64 = 10;
 const PACK_CHUNK: usize = 10_000;
+const PAIR_CHUNK: usize = 2_000;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ALERT_LINES: usize = 15;
 const MAX_ALERT_LEN: usize = 1900;
+const MAX_BUNDLE_SHOWN: usize = 3;
+const MIN_BUNDLE_OVERLAP: f64 = 0.9;
+const UPDATE: &str = "update";
 
 const METRICS: [(&str, f64); 3] = [("median_fps", 0.95), ("low1_fps", 0.92), ("low01_fps", 0.90)];
 
 pub(super) fn spawn_perf_regression(database: DatabaseConnection, webhook: Option<String>) {
 	tokio::spawn(async move {
 		let http = reqwest::Client::new();
+		let mut diffs = Diffs::new();
 		loop {
-			if let Err(error) = run(&database, &http, webhook.as_deref()).await {
+			if let Err(error) = run(&database, &http, webhook.as_deref(), &mut diffs).await {
 				warn!("Unable to check for performance regressions: {error}");
 			}
 			tokio::time::sleep(RUN_INTERVAL).await;
@@ -82,24 +90,29 @@ struct Cohort {
 }
 
 #[derive(Debug, Clone, FromQueryResult)]
-struct PlayerPack {
+struct PlayerDay {
+	day: NaiveDate,
 	player_id: i32,
 	pack_hash: String,
 	gpu: String,
 	cpu: String,
 	render_distance: i32,
 	shaders: bool,
+	server: String,
 	first_seen: DateTimeWithTimeZone,
-	median_fps: f64,
+	last_seen: DateTimeWithTimeZone,
+	median_fps: Option<f64>,
 	low1_fps: f64,
 	low01_fps: f64,
 }
 
-impl PlayerPack {
-	fn metrics(&self) -> [f64; 3] {
-		[self.median_fps, self.low1_fps, self.low01_fps]
+impl PlayerDay {
+	fn metrics(&self) -> [Option<f64>; 3] {
+		[self.median_fps, Some(self.low1_fps), Some(self.low01_fps)]
 	}
 }
+
+type Diffs = HashMap<(String, String), Vec<Change>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Change {
@@ -108,60 +121,120 @@ struct Change {
 	to: String,
 }
 
-#[derive(Debug, PartialEq)]
+impl Change {
+	fn kind(&self) -> &'static str {
+		match (self.from.is_empty(), self.to.is_empty()) {
+			(true, _) => "added",
+			(_, true) => "removed",
+			_ => UPDATE,
+		}
+	}
+}
+
+#[derive(Debug)]
 struct Transition {
 	player_id: i32,
+	days: (NaiveDate, NaiveDate),
 	changes: Vec<Change>,
-	ratios: [f64; 3],
+	ratios: [Option<f64>; 3],
+	adjusted: [Option<f64>; 3],
 }
 
 #[derive(Debug, Default)]
 struct Evidence {
 	all: [Vec<f64>; 3],
 	solo: [Vec<f64>; 3],
+	adjusted: [Vec<f64>; 3],
+}
+
+#[derive(Debug, FromQueryResult)]
+struct Control {
+	before_day: NaiveDate,
+	after_day: NaiveDate,
+	players: i64,
+	median_players: i64,
+	before_median_fps: Option<f64>,
+	after_median_fps: Option<f64>,
+	before_low1_fps: Option<f64>,
+	after_low1_fps: Option<f64>,
+	before_low01_fps: Option<f64>,
+	after_low01_fps: Option<f64>,
+}
+
+impl Control {
+	fn ratios(&self) -> [Option<f64>; 3] {
+		let lows = self.players >= MIN_CONTROL_PLAYERS;
+		[
+			ratio(self.before_median_fps, self.after_median_fps)
+				.filter(|_| self.median_players >= MIN_CONTROL_PLAYERS),
+			ratio(self.before_low1_fps, self.after_low1_fps).filter(|_| lows),
+			ratio(self.before_low01_fps, self.after_low01_fps).filter(|_| lows),
+		]
+	}
 }
 
 async fn run(
 	database: &DatabaseConnection,
 	http: &reqwest::Client,
 	webhook: Option<&str>,
+	diffs: &mut Diffs,
 ) -> Result<(), DbErr> {
+	let started: DateTimeWithTimeZone = Utc::now().into();
+	super::perf_daily::rollup(database).await?;
+	super::perf_daily::player_rollup(database).await?;
+
+	database
+		.execute(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"INSERT INTO perf_release (client_version, first_seen) \
+			 SELECT client_version, min(reported_at) FROM perf_report GROUP BY client_version \
+			 HAVING min(reported_at) > now() - make_interval(days => $1) \
+			 ON CONFLICT (client_version) DO UPDATE \
+			 SET first_seen = least(perf_release.first_seen, excluded.first_seen)",
+			[(RETENTION_DAYS - 1).into()],
+		))
+		.await?;
 	PerfReport::delete_many()
 		.filter(
 			perf_report::Column::ReportedAt
-				.lt(Utc::now() - chrono::Duration::days(RETENTION_DAYS.into())),
+				.lt(started - chrono::Duration::days(RETENTION_DAYS.into())),
 		)
 		.exec(database)
+		.await?;
+	database
+		.execute(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"DELETE FROM perf_player_day WHERE day < (now() AT TIME ZONE 'UTC')::date - $1",
+			[ROLLUP_RETENTION_DAYS.into()],
+		))
 		.await?;
 	database
 		.execute_unprepared(
 			"DELETE FROM perf_pack p \
 			 WHERE first_seen_at < now() - interval '1 day' \
-			   AND NOT EXISTS (SELECT 1 FROM perf_report r WHERE r.pack_hash = p.pack_hash)",
+			   AND NOT EXISTS (SELECT 1 FROM perf_report r WHERE r.pack_hash = p.pack_hash) \
+			   AND NOT EXISTS (SELECT 1 FROM perf_player_day d WHERE d.pack_hash = p.pack_hash)",
 		)
 		.await?;
-	PerfRegression::delete_many()
-		.filter(
-			perf_regression::Column::UpdatedAt
-				.lt(Utc::now() - chrono::Duration::days(WINDOW_DAYS.into())),
-		)
-		.exec(database)
-		.await?;
-
-	super::perf_daily::rollup(database).await?;
 
 	let cohorts = Cohort::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		"SELECT DISTINCT minecraft_version, loader FROM perf_report \
-		 WHERE reported_at > now() - make_interval(days => $1)",
+		"SELECT DISTINCT minecraft_version, loader FROM perf_player_day \
+		 WHERE day > (now() AT TIME ZONE 'UTC')::date - $1",
 		[WINDOW_DAYS.into()],
 	))
 	.all(database)
 	.await?;
 
+	let mut previous = std::mem::take(diffs);
 	for cohort in cohorts {
-		check_cohort(database, &cohort).await?;
+		check_cohort(database, &cohort, started, &mut previous, diffs).await?;
 	}
+	let stale = started - chrono::Duration::from_std(RUN_INTERVAL * 2).expect("interval fits");
+	PerfRegression::delete_many()
+		.filter(perf_regression::Column::UpdatedAt.lt(stale))
+		.exec(database)
+		.await?;
 
 	if let Some(webhook) = webhook {
 		notify(database, http, webhook).await?;
@@ -169,23 +242,24 @@ async fn run(
 	Ok(())
 }
 
-async fn check_cohort(database: &DatabaseConnection, cohort: &Cohort) -> Result<(), DbErr> {
-	let rows = PlayerPack::find_by_statement(Statement::from_sql_and_values(
+async fn check_cohort(
+	database: &DatabaseConnection,
+	cohort: &Cohort,
+	started: DateTimeWithTimeZone,
+	previous: &mut Diffs,
+	diffs: &mut Diffs,
+) -> Result<(), DbErr> {
+	let rows = PlayerDay::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		"SELECT player_id, pack_hash, \
-		        coalesce(gpu, '') AS gpu, coalesce(cpu, '') AS cpu, \
-		        coalesce(render_distance, -1) AS render_distance, \
-		        coalesce(shaders, false) AS shaders, \
-		        min(reported_at) AS first_seen, \
-		        percentile_cont(0.5) WITHIN GROUP (ORDER BY median_fps) AS median_fps, \
-		        percentile_cont(0.5) WITHIN GROUP (ORDER BY low1_fps) AS low1_fps, \
-		        percentile_cont(0.5) WITHIN GROUP (ORDER BY low01_fps) AS low01_fps \
-		 FROM perf_report \
-		 WHERE minecraft_version = $1 AND loader = $2 \
-		   AND reported_at > now() - make_interval(days => $3) \
-		   AND vsync IS NOT TRUE \
-		   AND (max_fps IS NULL OR median_fps < max_fps * 0.9) \
-		 GROUP BY 1, 2, 3, 4, 5, 6",
+		"SELECT * FROM ( \
+		     SELECT day, player_id, pack_hash, gpu, cpu, render_distance, shaders, server, \
+		            first_seen, last_seen, median_fps, low1_fps, low01_fps, \
+		            min(pack_hash) OVER setup <> max(pack_hash) OVER setup AS changed \
+		     FROM perf_player_day \
+		     WHERE minecraft_version = $1 AND loader = $2 \
+		       AND day > (now() AT TIME ZONE 'UTC')::date - $3 \
+		     WINDOW setup AS (PARTITION BY player_id, gpu, cpu, render_distance, shaders, server) \
+		 ) d WHERE changed",
 		[
 			cohort.minecraft_version.clone().into(),
 			cohort.loader.clone().into(),
@@ -196,101 +270,227 @@ async fn check_cohort(database: &DatabaseConnection, cohort: &Cohort) -> Result<
 	.await?;
 
 	let steps = consecutive(&rows);
-	let needed: Vec<String> = steps
+	let pairs: Vec<(String, String)> = steps
 		.iter()
-		.flat_map(|(a, b)| [a.pack_hash.clone(), b.pack_hash.clone()])
-		.collect::<HashSet<_>>()
-		.into_iter()
+		.map(|(a, b)| (a.pack_hash.clone(), b.pack_hash.clone()))
 		.collect();
-	let packs = load_packs(database, &needed).await?;
-	let transitions = steps
+	let missing = reuse(previous, diffs, &pairs);
+	for chunk in missing.chunks(PAIR_CHUNK) {
+		let hashes: Vec<String> = chunk
+			.iter()
+			.flat_map(|(a, b)| [a.clone(), b.clone()])
+			.collect::<HashSet<_>>()
+			.into_iter()
+			.collect();
+		let packs = load_packs(database, &hashes).await?;
+		for (a, b) in chunk {
+			if let (Some(before), Some(after)) = (packs.get(a), packs.get(b)) {
+				diffs.insert((a.clone(), b.clone()), diff(before, after));
+			}
+		}
+	}
+	let mut transitions = steps
 		.into_iter()
-		.filter_map(|(a, b)| transition(a, b, &packs))
+		.zip(&pairs)
+		.filter_map(|((a, b), pair)| transition(a, b, diffs.get(pair)?))
 		.collect::<Vec<_>>();
+	let controls = controls(database, cohort, &transitions).await?;
+	for transition in &mut transitions {
+		if let Some(control) = controls.get(&transition.days) {
+			transition.adjusted = adjust(transition.ratios, control.ratios());
+		}
+	}
 
-	for (change, evidence) in attribute(&transitions) {
+	for (changes, indices) in bundles(&transitions) {
+		let evidence = attribute(&transitions, &indices, &changes);
+		let primary = &changes[primary(&changes)];
+		let bundle: Vec<String> = changes
+			.iter()
+			.filter(|c| *c != primary)
+			.map(|c| c.mod_id.clone())
+			.collect();
 		for (index, (metric, threshold)) in METRICS.into_iter().enumerate() {
 			let Some((ratio, pairs)) = median(&evidence.all[index]) else {
 				continue;
 			};
-			if pairs < MIN_PAIRS {
+			let adjusted = median(&evidence.adjusted[index])
+				.filter(|(_, n)| count(*n) >= MIN_PAIRS)
+				.map(|(r, _)| r);
+			if count(pairs) < MIN_PAIRS || !adjusted.is_some_and(|a| a < threshold) {
 				continue;
 			}
-			let row = perf_regression::ActiveModel {
+			record(database, perf_regression::ActiveModel {
 				minecraft_version: Set(cohort.minecraft_version.clone()),
 				loader: Set(cohort.loader.clone()),
-				mod_id: Set(change.mod_id.clone()),
-				from_version: Set(change.from.clone()),
-				to_version: Set(change.to.clone()),
+				mod_id: Set(primary.mod_id.clone()),
+				from_version: Set(primary.from.clone()),
+				to_version: Set(primary.to.clone()),
 				metric: Set(metric.to_owned()),
 				pairs: Set(count(pairs)),
 				ratio: Set(ratio),
 				solo_pairs: Set(count(evidence.solo[index].len())),
 				solo_ratio: Set(median(&evidence.solo[index]).map(|(r, _)| r)),
+				kind: Set(primary.kind().to_owned()),
+				bundle: Set(bundle.clone()),
+				adjusted_ratio: Set(adjusted),
+				updated_at: Set(started),
 				..Default::default()
-			};
-			if ratio < threshold {
-				record(database, row).await?;
-			} else {
-				PerfRegression::delete_by_id((
-					cohort.minecraft_version.clone(),
-					cohort.loader.clone(),
-					change.mod_id.clone(),
-					change.from.clone(),
-					change.to.clone(),
-					metric.to_owned(),
-				))
-				.exec(database)
-				.await?;
-			}
+			})
+			.await?;
 		}
 	}
 	Ok(())
+}
+
+async fn controls(
+	database: &DatabaseConnection,
+	cohort: &Cohort,
+	transitions: &[Transition],
+) -> Result<HashMap<(NaiveDate, NaiveDate), Control>, DbErr> {
+	if transitions.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let (before, after): (Vec<NaiveDate>, Vec<NaiveDate>) =
+		transitions.iter().map(|t| t.days).collect::<HashSet<_>>().into_iter().unzip();
+	let rows = Control::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"WITH pairs AS ( \
+		     SELECT DISTINCT * FROM unnest($3::date[], $4::date[]) AS p(before_day, after_day) \
+		 ), sides AS ( \
+		     SELECT p.before_day, p.after_day, true AS before, d.player_id, d.pack_hash, d.gpu, \
+		            d.cpu, d.render_distance, d.shaders, d.server, \
+		            d.median_fps, d.low1_fps, d.low01_fps \
+		     FROM pairs p JOIN perf_player_day d ON d.minecraft_version = $1 \
+		      AND d.loader = $2 AND d.day = p.before_day \
+		     UNION ALL \
+		     SELECT p.before_day, p.after_day, false, d.player_id, d.pack_hash, d.gpu, \
+		            d.cpu, d.render_distance, d.shaders, d.server, \
+		            d.median_fps, d.low1_fps, d.low01_fps \
+		     FROM pairs p JOIN perf_player_day d ON d.minecraft_version = $1 \
+		      AND d.loader = $2 AND d.day = p.after_day \
+		 ), unchanged AS ( \
+		     SELECT before_day, after_day, player_id, \
+		            max(median_fps) FILTER (WHERE before) AS before_median_fps, \
+		            max(median_fps) FILTER (WHERE NOT before) AS after_median_fps, \
+		            max(low1_fps) FILTER (WHERE before) AS before_low1_fps, \
+		            max(low1_fps) FILTER (WHERE NOT before) AS after_low1_fps, \
+		            max(low01_fps) FILTER (WHERE before) AS before_low01_fps, \
+		            max(low01_fps) FILTER (WHERE NOT before) AS after_low01_fps \
+		     FROM sides \
+		     GROUP BY before_day, after_day, player_id, gpu, cpu, render_distance, shaders, server \
+		     HAVING count(*) FILTER (WHERE before) = 1 AND count(*) FILTER (WHERE NOT before) = 1 \
+		        AND min(pack_hash) = max(pack_hash) \
+		 ), per_player AS ( \
+		     SELECT before_day, after_day, \
+		            percentile_cont(0.5) WITHIN GROUP (ORDER BY before_median_fps) \
+		                FILTER (WHERE after_median_fps IS NOT NULL) AS before_median_fps, \
+		            percentile_cont(0.5) WITHIN GROUP (ORDER BY after_median_fps) \
+		                FILTER (WHERE before_median_fps IS NOT NULL) AS after_median_fps, \
+		            percentile_cont(0.5) WITHIN GROUP (ORDER BY before_low1_fps) AS before_low1_fps, \
+		            percentile_cont(0.5) WITHIN GROUP (ORDER BY after_low1_fps) AS after_low1_fps, \
+		            percentile_cont(0.5) WITHIN GROUP (ORDER BY before_low01_fps) AS before_low01_fps, \
+		            percentile_cont(0.5) WITHIN GROUP (ORDER BY after_low01_fps) AS after_low01_fps \
+		     FROM unchanged GROUP BY before_day, after_day, player_id \
+		 ) \
+		 SELECT before_day, after_day, count(*) AS players, \
+		        count(*) FILTER (WHERE before_median_fps IS NOT NULL \
+		                           AND after_median_fps IS NOT NULL) AS median_players, \
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY before_median_fps) \
+		            FILTER (WHERE after_median_fps IS NOT NULL) AS before_median_fps, \
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY after_median_fps) \
+		            FILTER (WHERE before_median_fps IS NOT NULL) AS after_median_fps, \
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY before_low1_fps) AS before_low1_fps, \
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY after_low1_fps) AS after_low1_fps, \
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY before_low01_fps) AS before_low01_fps, \
+		        percentile_cont(0.5) WITHIN GROUP (ORDER BY after_low01_fps) AS after_low01_fps \
+		 FROM per_player GROUP BY before_day, after_day",
+		[
+			cohort.minecraft_version.clone().into(),
+			cohort.loader.clone().into(),
+			before.into(),
+			after.into(),
+		],
+	))
+	.all(database)
+	.await?;
+	Ok(rows.into_iter().map(|c| ((c.before_day, c.after_day), c)).collect())
 }
 
 fn count(n: usize) -> i32 {
 	i32::try_from(n).unwrap_or(i32::MAX)
 }
 
-fn consecutive(rows: &[PlayerPack]) -> Vec<(&PlayerPack, &PlayerPack)> {
-	let mut setups: HashMap<_, Vec<&PlayerPack>> = HashMap::new();
+fn ratio(before: Option<f64>, after: Option<f64>) -> Option<f64> {
+	match (before, after) {
+		(Some(before), Some(after)) if before > 0.0 => Some(after / before),
+		_ => None,
+	}
+}
+
+fn consecutive(rows: &[PlayerDay]) -> Vec<(&PlayerDay, &PlayerDay)> {
+	let mut setups: HashMap<_, Vec<&PlayerDay>> = HashMap::new();
 	for row in rows {
 		setups
-			.entry((row.player_id, &row.gpu, &row.cpu, row.render_distance, row.shaders))
+			.entry((row.player_id, &row.gpu, &row.cpu, row.render_distance, row.shaders, &row.server))
 			.or_default()
 			.push(row);
 	}
 	setups
 		.into_values()
-		.flat_map(|mut packs| {
-			packs.sort_by_key(|p| p.first_seen);
-			packs.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
+		.flat_map(|mut days| {
+			days.sort_by_key(|d| d.first_seen);
+			switches(&days)
 		})
 		.collect()
 }
 
-fn transition(
-	before: &PlayerPack,
-	after: &PlayerPack,
-	packs: &HashMap<String, BTreeMap<String, String>>,
-) -> Option<Transition> {
-	let changes = diff(packs.get(&before.pack_hash)?, packs.get(&after.pack_hash)?);
+fn switches<'a>(days: &[&'a PlayerDay]) -> Vec<(&'a PlayerDay, &'a PlayerDay)> {
+	days.windows(2)
+		.enumerate()
+		.filter(|(i, w)| {
+			w[0].pack_hash != w[1].pack_hash
+				&& w[0].last_seen <= w[1].first_seen
+				&& !days[..*i].iter().any(|d| d.pack_hash == w[1].pack_hash)
+				&& !days[i + 2..].iter().any(|d| d.pack_hash == w[0].pack_hash)
+		})
+		.map(|(_, w)| (w[0], w[1]))
+		.collect()
+}
+
+fn transition(before: &PlayerDay, after: &PlayerDay, changes: &[Change]) -> Option<Transition> {
 	if changes.is_empty() {
 		return None;
 	}
 	let (b, a) = (before.metrics(), after.metrics());
-	if b.iter().any(|v| *v <= 0.0) {
-		return None;
-	}
 	Some(Transition {
 		player_id: before.player_id,
-		changes,
-		ratios: [a[0] / b[0], a[1] / b[1], a[2] / b[2]],
+		days: (before.day, after.day),
+		changes: changes.to_vec(),
+		ratios: [ratio(b[0], a[0]), ratio(b[1], a[1]), ratio(b[2], a[2])],
+		adjusted: [None; 3],
 	})
 }
 
+fn reuse(previous: &mut Diffs, diffs: &mut Diffs, pairs: &[(String, String)]) -> Vec<(String, String)> {
+	let mut missing = HashSet::new();
+	for pair in pairs {
+		if diffs.contains_key(pair) {
+			continue;
+		}
+		match previous.remove_entry(pair) {
+			Some((pair, changes)) => {
+				diffs.insert(pair, changes);
+			}
+			None => {
+				missing.insert(pair.clone());
+			}
+		}
+	}
+	missing.into_iter().collect()
+}
+
 fn diff(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<Change> {
-	let ids: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+	let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
 	ids.into_iter()
 		.filter_map(|id| {
 			let from = before.get(id).cloned().unwrap_or_default();
@@ -304,30 +504,84 @@ fn diff(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> 
 		.collect()
 }
 
-fn attribute(transitions: &[Transition]) -> HashMap<Change, Evidence> {
-	let mut per_player: HashMap<(&Change, i32), Evidence> = HashMap::new();
-	for transition in transitions {
-		let solo = transition.changes.len() == 1;
+fn adjust(ratios: [Option<f64>; 3], control: [Option<f64>; 3]) -> [Option<f64>; 3] {
+	std::array::from_fn(|i| ratio(control[i], ratios[i]))
+}
+
+fn bundles(transitions: &[Transition]) -> Vec<(Vec<Change>, Vec<usize>)> {
+	let mut seen: BTreeMap<&Change, Vec<usize>> = BTreeMap::new();
+	for (index, transition) in transitions.iter().enumerate() {
 		for change in &transition.changes {
-			let entry = per_player.entry((change, transition.player_id)).or_default();
-			for (index, ratio) in transition.ratios.iter().enumerate() {
-				entry.all[index].push(*ratio);
-				if solo {
-					entry.solo[index].push(*ratio);
+			seen.entry(change).or_default().push(index);
+		}
+	}
+	let mut order: Vec<&Change> = seen.keys().copied().collect();
+	order.sort_by(|a, b| seen[b].len().cmp(&seen[a].len()).then(a.cmp(b)));
+
+	let mut taken: HashSet<&Change> = HashSet::new();
+	let mut bundles = Vec::new();
+	for seed in order {
+		if !taken.insert(seed) {
+			continue;
+		}
+		let own = &seen[seed];
+		let mut shared: BTreeMap<&Change, usize> = BTreeMap::new();
+		for &index in own {
+			for change in &transitions[index].changes {
+				if !taken.contains(change) {
+					*shared.entry(change).or_default() += 1;
 				}
+			}
+		}
+		let mut members = vec![seed.clone()];
+		let mut indices: BTreeSet<usize> = own.iter().copied().collect();
+		for (change, common) in shared {
+			let union = own.len() + seen[change].len() - common;
+			if common as f64 >= MIN_BUNDLE_OVERLAP * union as f64 {
+				taken.insert(change);
+				members.push(change.clone());
+				indices.extend(&seen[change]);
+			}
+		}
+		members.sort();
+		bundles.push((members, indices.into_iter().collect()));
+	}
+	bundles
+}
+
+fn primary(changes: &[Change]) -> usize {
+	changes.iter().position(|c| c.kind() == UPDATE).unwrap_or(0)
+}
+
+fn attribute(transitions: &[Transition], indices: &[usize], members: &[Change]) -> Evidence {
+	let mut per_player: HashMap<i32, Evidence> = HashMap::new();
+	for transition in indices.iter().map(|&i| &transitions[i]) {
+		let entry = per_player.entry(transition.player_id).or_default();
+		let solo = transition.changes.iter().all(|c| members.contains(c));
+		for index in 0..METRICS.len() {
+			if let Some(ratio) = transition.ratios[index] {
+				entry.all[index].push(ratio);
+				if solo {
+					entry.solo[index].push(ratio);
+				}
+			}
+			if let Some(adjusted) = transition.adjusted[index] {
+				entry.adjusted[index].push(adjusted);
 			}
 		}
 	}
 
-	let mut evidence: HashMap<Change, Evidence> = HashMap::new();
-	for ((change, _), player) in per_player {
-		let entry = evidence.entry(change.clone()).or_default();
+	let mut evidence = Evidence::default();
+	for player in per_player.into_values() {
 		for index in 0..METRICS.len() {
-			if let Some((ratio, _)) = median(&player.all[index]) {
-				entry.all[index].push(ratio);
-			}
-			if let Some((ratio, _)) = median(&player.solo[index]) {
-				entry.solo[index].push(ratio);
+			for (from, to) in [
+				(&player.all, &mut evidence.all),
+				(&player.solo, &mut evidence.solo),
+				(&player.adjusted, &mut evidence.adjusted),
+			] {
+				if let Some((ratio, _)) = median(&from[index]) {
+					to[index].push(ratio);
+				}
 			}
 		}
 	}
@@ -349,23 +603,27 @@ fn median(values: &[f64]) -> Option<(f64, usize)> {
 	Some((median, values.len()))
 }
 
+#[derive(Debug, FromQueryResult)]
+struct PackMods {
+	pack_hash: String,
+	mods: String,
+}
+
 async fn load_packs(
 	database: &DatabaseConnection,
 	hashes: &[String],
 ) -> Result<HashMap<String, BTreeMap<String, String>>, DbErr> {
-	let mut packs = HashMap::new();
-	for chunk in hashes.chunks(PACK_CHUNK) {
-		for pack in PerfPack::find()
-			.filter(perf_pack::Column::PackHash.is_in(chunk.iter().cloned()))
-			.all(database)
-			.await?
-		{
-			if let Ok(mods) = serde_json::from_value(pack.mods) {
-				packs.insert(pack.pack_hash, mods);
-			}
-		}
-	}
-	Ok(packs)
+	let packs = PackMods::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"SELECT pack_hash, mods::text AS mods FROM perf_pack WHERE pack_hash = ANY($1)",
+		[hashes.to_vec().into()],
+	))
+	.all(database)
+	.await?;
+	Ok(packs
+		.into_iter()
+		.filter_map(|p| Some((p.pack_hash, serde_json::from_str(&p.mods).ok()?)))
+		.collect())
 }
 
 async fn record(database: &DatabaseConnection, row: perf_regression::ActiveModel) -> Result<(), DbErr> {
@@ -384,13 +642,26 @@ async fn record(database: &DatabaseConnection, row: perf_regression::ActiveModel
 				perf_regression::Column::Ratio,
 				perf_regression::Column::SoloPairs,
 				perf_regression::Column::SoloRatio,
+				perf_regression::Column::Kind,
+				perf_regression::Column::Bundle,
+				perf_regression::Column::AdjustedRatio,
+				perf_regression::Column::UpdatedAt,
 			])
-			.value(perf_regression::Column::UpdatedAt, Expr::current_timestamp())
 			.to_owned(),
 		)
 		.exec_without_returning(database)
 		.await?;
 	Ok(())
+}
+
+fn alerts(r: &perf_regression::Model) -> bool {
+	let Some(&(_, threshold)) = METRICS.iter().find(|(metric, _)| *metric == r.metric) else {
+		return false;
+	};
+	r.kind == UPDATE
+		&& r.pairs >= MIN_PAIRS
+		&& r.solo_pairs >= MIN_SOLO_PAIRS
+		&& r.adjusted_ratio.is_some_and(|a| a < threshold)
 }
 
 fn describe(r: &perf_regression::Model) -> String {
@@ -399,15 +670,26 @@ fn describe(r: &perf_regression::Model) -> String {
 		(_, true) => format!("`{}` removed ({})", r.mod_id, r.from_version),
 		_ => format!("`{}` {} → {}", r.mod_id, r.from_version, r.to_version),
 	};
+	let bundle = match r.bundle.len() {
+		0 => String::new(),
+		1..=MAX_BUNDLE_SHOWN => format!(" with {}", r.bundle.join(", ")),
+		n => format!(
+			" with {} and {} more",
+			r.bundle[..MAX_BUNDLE_SHOWN].join(", "),
+			n - MAX_BUNDLE_SHOWN
+		),
+	};
 	let solo = r
 		.solo_ratio
 		.map(|s| format!(", {:.1}% across {} who changed only this", (1.0 - s) * 100.0, r.solo_pairs))
 		.unwrap_or_default();
 	format!(
-		"{change} on {} {}: {} {:.1}% lower across {} players{solo}",
+		"{change}{bundle} on {} {}: {} {:.1}% lower after adjusting for unchanged players \
+		 ({:.1}% raw across {} players){solo}",
 		r.minecraft_version,
 		r.loader,
 		r.metric,
+		(1.0 - r.adjusted_ratio.unwrap_or(r.ratio)) * 100.0,
 		(1.0 - r.ratio) * 100.0,
 		r.pairs,
 	)
@@ -431,11 +713,21 @@ fn alert_message(fresh: &[perf_regression::Model]) -> String {
 }
 
 async fn notify(database: &DatabaseConnection, http: &reqwest::Client, webhook: &str) -> Result<(), DbErr> {
-	let mut fresh = PerfRegression::update_many()
-		.col_expr(perf_regression::Column::Notified, Expr::value(true))
+	let candidates: Vec<_> = PerfRegression::find()
 		.filter(perf_regression::Column::Notified.eq(false))
-		.exec_with_returning(database)
-		.await?;
+		.all(database)
+		.await?
+		.into_iter()
+		.filter(alerts)
+		.collect();
+	let mut fresh = Vec::new();
+	let txn = database.begin().await?;
+	for r in candidates {
+		if set_notified(&txn, &r, true).await? {
+			fresh.push(r);
+		}
+	}
+	txn.commit().await?;
 	if fresh.is_empty() {
 		return Ok(());
 	}
@@ -453,34 +745,47 @@ async fn notify(database: &DatabaseConnection, http: &reqwest::Client, webhook: 
 		.and_then(reqwest::Response::error_for_status);
 	if let Err(error) = sent {
 		warn!("Unable to post performance regressions: {}", error.without_url());
+		let txn = database.begin().await?;
 		for r in &fresh {
-			PerfRegression::update_many()
-				.col_expr(perf_regression::Column::Notified, Expr::value(false))
-				.filter(perf_regression::Column::MinecraftVersion.eq(&r.minecraft_version))
-				.filter(perf_regression::Column::Loader.eq(&r.loader))
-				.filter(perf_regression::Column::ModId.eq(&r.mod_id))
-				.filter(perf_regression::Column::FromVersion.eq(&r.from_version))
-				.filter(perf_regression::Column::ToVersion.eq(&r.to_version))
-				.filter(perf_regression::Column::Metric.eq(&r.metric))
-				.exec(database)
-				.await?;
+			set_notified(&txn, r, false).await?;
 		}
+		txn.commit().await?;
 		return Ok(());
 	}
 	info!("Reported {} performance regressions to the webhook", fresh.len());
 	Ok(())
 }
 
+async fn set_notified(
+	database: &impl ConnectionTrait,
+	r: &perf_regression::Model,
+	value: bool,
+) -> Result<bool, DbErr> {
+	let result = PerfRegression::update_many()
+		.col_expr(perf_regression::Column::Notified, Expr::value(value))
+		.filter(perf_regression::Column::MinecraftVersion.eq(&r.minecraft_version))
+		.filter(perf_regression::Column::Loader.eq(&r.loader))
+		.filter(perf_regression::Column::ModId.eq(&r.mod_id))
+		.filter(perf_regression::Column::FromVersion.eq(&r.from_version))
+		.filter(perf_regression::Column::ToVersion.eq(&r.to_version))
+		.filter(perf_regression::Column::Metric.eq(&r.metric))
+		.filter(perf_regression::Column::Notified.eq(!value))
+		.exec(database)
+		.await?;
+	Ok(result.rows_affected == 1)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::collections::{BTreeMap, HashMap};
 
-	use chrono::{TimeZone as _, Utc};
+	use chrono::{NaiveDate, TimeZone as _, Utc};
 
 	use entities::perf_regression;
 
 	use super::{
-		Change, MAX_ALERT_LEN, PlayerPack, alert_message, attribute, consecutive, diff, median,
+		Change, Control, MAX_ALERT_LEN, MIN_CONTROL_PLAYERS, PlayerDay, Transition, adjust,
+		alert_message, alerts, attribute, bundles, consecutive, diff, median, primary, reuse,
 		transition,
 	};
 
@@ -488,16 +793,23 @@ mod tests {
 		entries.iter().map(|(id, v)| ((*id).to_owned(), (*v).to_owned())).collect()
 	}
 
-	fn row(player_id: i32, pack: &str, gpu: &str, day: u32, fps: f64) -> PlayerPack {
-		PlayerPack {
+	fn date(day: u32) -> NaiveDate {
+		NaiveDate::from_ymd_opt(2026, 11, day).expect("valid date")
+	}
+
+	fn row(player_id: i32, pack: &str, gpu: &str, day: u32, fps: f64) -> PlayerDay {
+		PlayerDay {
+			day: date(day),
 			player_id,
 			pack_hash: pack.to_owned(),
 			gpu: gpu.to_owned(),
 			cpu: "cpu".to_owned(),
 			render_distance: 12,
 			shaders: false,
+			server: "hypixel.net".to_owned(),
 			first_seen: Utc.with_ymd_and_hms(2026, 11, day, 0, 0, 0).single().expect("valid date").into(),
-			median_fps: fps,
+			last_seen: Utc.with_ymd_and_hms(2026, 11, day, 0, 0, 0).single().expect("valid date").into(),
+			median_fps: Some(fps),
 			low1_fps: fps / 2.0,
 			low01_fps: fps / 3.0,
 		}
@@ -505,6 +817,37 @@ mod tests {
 
 	fn change(id: &str, from: &str, to: &str) -> Change {
 		Change { mod_id: id.to_owned(), from: from.to_owned(), to: to.to_owned() }
+	}
+
+	fn moved(player_id: i32, changes: Vec<Change>, ratio: f64) -> Transition {
+		Transition {
+			player_id,
+			days: (date(1), date(2)),
+			changes,
+			ratios: [Some(ratio); 3],
+			adjusted: [Some(ratio); 3],
+		}
+	}
+
+	fn finding(kind: &str, pairs: i32, solo_pairs: i32, ratio: f64, adjusted: Option<f64>) -> perf_regression::Model {
+		perf_regression::Model {
+			minecraft_version: "1.21.11".to_owned(),
+			loader: "fabric".to_owned(),
+			mod_id: "sodium".to_owned(),
+			from_version: "0.6".to_owned(),
+			to_version: "0.7".to_owned(),
+			metric: "median_fps".to_owned(),
+			pairs,
+			ratio,
+			solo_pairs,
+			solo_ratio: Some(ratio),
+			detected_at: Utc::now().into(),
+			updated_at: Utc::now().into(),
+			notified: false,
+			kind: kind.to_owned(),
+			bundle: Vec::new(),
+			adjusted_ratio: adjusted,
+		}
 	}
 
 	#[test]
@@ -519,10 +862,13 @@ mod tests {
 	}
 
 	#[test]
-	fn pairs_packs_in_order_on_the_same_setup() {
+	fn pairs_days_in_order_on_the_same_setup() {
+		let mut elsewhere = row(1, "c", "gpu", 2, 500.0);
+		elsewhere.server = "singleplayer".to_owned();
 		let rows = [
 			row(1, "b", "gpu", 3, 90.0),
 			row(1, "a", "gpu", 1, 100.0),
+			elsewhere,
 			row(1, "c", "other", 2, 500.0),
 			row(2, "a", "gpu", 1, 100.0),
 		];
@@ -532,38 +878,180 @@ mod tests {
 	}
 
 	#[test]
-	fn blames_every_changed_mod_and_tracks_solo_changes() {
-		let packs = HashMap::from([
-			("a".to_owned(), mods(&[("sodium", "0.6"), ("polyplus", "2.4")])),
-			("b".to_owned(), mods(&[("sodium", "0.7"), ("polyplus", "2.5")])),
-			("c".to_owned(), mods(&[("sodium", "0.7"), ("polyplus", "2.4")])),
-		]);
-		let both = transition(&row(1, "a", "g", 1, 100.0), &row(1, "b", "g", 2, 80.0), &packs).expect("both packs differ");
-		let solo = transition(&row(2, "a", "g", 1, 100.0), &row(2, "c", "g", 2, 90.0), &packs).expect("packs differ");
-		let evidence = attribute(&[both, solo]);
-
-		let sodium = &evidence[&change("sodium", "0.6", "0.7")];
-		let mut all = sodium.all[0].clone();
-		all.sort_by(f64::total_cmp);
-		assert_eq!(all, vec![0.8, 0.9]);
-		assert_eq!(sodium.solo[0], vec![0.9]);
-		let polyplus = &evidence[&change("polyplus", "2.4", "2.5")];
-		assert_eq!(polyplus.all[0], vec![0.8]);
-		assert!(polyplus.solo[0].is_empty());
+	fn transition_keeps_days_and_skips_capped_medians() {
+		let changes = diff(&mods(&[("sodium", "0.6")]), &mods(&[("sodium", "0.7")]));
+		let mut capped = row(1, "b", "g", 4, 80.0);
+		capped.median_fps = None;
+		let t = transition(&row(1, "a", "g", 1, 100.0), &capped, &changes).expect("packs differ");
+		assert_eq!(t.days, (date(1), date(4)));
+		assert_eq!(t.ratios[0], None);
+		assert_eq!(t.ratios[1], Some(0.8));
+		assert!(transition(&row(1, "a", "g", 1, 100.0), &row(1, "b", "g", 2, 80.0), &[]).is_none());
 	}
 
 	#[test]
-	fn one_player_counts_once_per_change() {
-		let packs = HashMap::from([
-			("a".to_owned(), mods(&[("sodium", "0.6")])),
-			("b".to_owned(), mods(&[("sodium", "0.7")])),
+	fn diffs_are_reused_across_runs() {
+		let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+		let sodium = vec![change("sodium", "0.6", "0.7")];
+		let mut previous = HashMap::from([(pair("a", "b"), sodium.clone()), (pair("old", "gone"), Vec::new())]);
+		let mut diffs = HashMap::from([(pair("c", "d"), Vec::new())]);
+		let missing = reuse(&mut previous, &mut diffs, &[pair("a", "b"), pair("c", "d"), pair("b", "e"), pair("b", "e")]);
+		assert_eq!(missing, vec![pair("b", "e")]);
+		assert_eq!(diffs.get(&pair("a", "b")), Some(&sodium));
+		assert!(diffs.contains_key(&pair("c", "d")));
+		assert_eq!(previous.keys().collect::<Vec<_>>(), vec![&pair("old", "gone")]);
+	}
+
+	#[test]
+	fn co_changing_mods_become_one_finding() {
+		let essential = change("essential", "1.3.5", "1.3.6");
+		let elementa = change("elementa", "", "700");
+		let sodium = change("sodium", "0.6", "0.7");
+		let transitions = [
+			moved(1, vec![elementa.clone(), essential.clone()], 0.8),
+			moved(2, vec![elementa.clone(), essential.clone(), sodium.clone()], 0.7),
+			moved(3, vec![sodium.clone()], 0.9),
+		];
+		let found = bundles(&transitions);
+		assert_eq!(found, vec![
+			(vec![elementa.clone(), essential.clone()], vec![0, 1]),
+			(vec![sodium.clone()], vec![1, 2]),
 		]);
-		let transitions = [("g1", 80.0), ("g2", 60.0), ("g3", 70.0)]
-			.map(|(gpu, fps)| transition(&row(1, "a", gpu, 1, 100.0), &row(1, "b", gpu, 2, fps), &packs).expect("packs differ"));
-		let evidence = attribute(&transitions);
-		let sodium = &evidence[&change("sodium", "0.6", "0.7")];
-		assert_eq!(sodium.all[0], vec![0.7]);
-		assert_eq!(sodium.solo[0], vec![0.7]);
+
+		let evidence = attribute(&transitions, &found[0].1, &found[0].0);
+		let mut all = evidence.all[0].clone();
+		all.sort_by(f64::total_cmp);
+		assert_eq!(all, vec![0.7, 0.8]);
+		assert_eq!(evidence.solo[0], vec![0.8]);
+
+		let split = [
+			moved(1, vec![elementa.clone(), essential.clone()], 0.8),
+			moved(2, vec![essential.clone()], 0.9),
+		];
+		assert_eq!(bundles(&split).len(), 2);
+	}
+
+	#[test]
+	fn mostly_co_changing_mods_become_one_finding() {
+		let essential = change("essential", "", "1.5.2");
+		let container = change("essential-container", "", "1.0.0");
+		let annotations = change("org_jetbrains_annotations", "", "13.0");
+		let xaero = change("xaerominimap", "", "26.6.2");
+		let transitions: Vec<_> = (0..20)
+			.map(|player| {
+				let mut changes = vec![essential.clone(), container.clone()];
+				if player >= 2 {
+					changes.push(annotations.clone());
+				}
+				if player >= 5 {
+					changes.push(xaero.clone());
+				}
+				moved(player, changes, 0.9)
+			})
+			.collect();
+		let found = bundles(&transitions);
+		assert_eq!(found.len(), 2);
+		assert_eq!(found[0].0, vec![essential.clone(), container.clone(), annotations.clone()]);
+		assert_eq!(found[0].1, (0..20).collect::<Vec<_>>());
+		assert_eq!(found[1].0, vec![xaero.clone()]);
+
+		let evidence = attribute(&transitions, &found[0].1, &found[0].0);
+		assert_eq!(evidence.all[0].len(), 20);
+		assert_eq!(evidence.solo[0].len(), 5);
+	}
+
+	#[test]
+	fn instance_switches_are_not_transitions() {
+		let rows = [
+			row(1, "a", "g", 1, 100.0),
+			row(1, "b", "g", 2, 100.0),
+			row(1, "a", "g", 3, 100.0),
+			row(2, "a", "g", 1, 100.0),
+			row(2, "b", "g", 2, 100.0),
+			row(2, "c", "g", 3, 100.0),
+			row(2, "a", "g", 4, 100.0),
+			row(3, "a", "g", 1, 100.0),
+			row(3, "a", "g", 2, 100.0),
+			row(3, "b", "g", 3, 100.0),
+		];
+		let mut pairs: Vec<_> = consecutive(&rows)
+			.into_iter()
+			.map(|(a, b)| (a.player_id, a.pack_hash.as_str(), b.pack_hash.as_str()))
+			.collect();
+		pairs.sort();
+		assert_eq!(pairs, vec![(2, "b", "c"), (3, "a", "b")]);
+	}
+
+	#[test]
+	fn same_day_instance_switches_are_not_transitions() {
+		let at = |hour| Utc.with_ymd_and_hms(2026, 11, 1, hour, 0, 0).single().expect("valid date").into();
+		let mut a = row(1, "a", "g", 1, 100.0);
+		a.last_seen = at(3);
+		let mut b = row(1, "b", "g", 1, 100.0);
+		(b.first_seen, b.last_seen) = (at(1), at(2));
+		let mut updated = row(2, "a", "g", 1, 100.0);
+		updated.last_seen = at(1);
+		let mut after = row(2, "b", "g", 1, 100.0);
+		(after.first_seen, after.last_seen) = (at(2), at(3));
+		let rows = [a, b, updated, after];
+		let pairs: Vec<_> = consecutive(&rows).into_iter().map(|(a, _)| a.player_id).collect();
+		assert_eq!(pairs, vec![2]);
+	}
+
+	#[test]
+	fn one_player_counts_once_per_bundle() {
+		let sodium = change("sodium", "0.6", "0.7");
+		let transitions = [0.8, 0.6, 0.7].map(|r| moved(1, vec![sodium.clone()], r));
+		let evidence = attribute(&transitions, &[0, 1, 2], &[sodium]);
+		assert_eq!(evidence.all[0], vec![0.7]);
+		assert_eq!(evidence.solo[0], vec![0.7]);
+	}
+
+	#[test]
+	fn kind_follows_from_and_to() {
+		assert_eq!(change("a", "", "1").kind(), "added");
+		assert_eq!(change("a", "1", "").kind(), "removed");
+		assert_eq!(change("a", "1", "2").kind(), "update");
+		let changes = [change("a", "", "1"), change("b", "1", ""), change("c", "1", "2")];
+		assert_eq!(primary(&changes), 2);
+		assert_eq!(primary(&changes[..2]), 0);
+	}
+
+	#[test]
+	fn adjusts_by_unchanged_players() {
+		let control = |players, median_players| Control {
+			before_day: date(1),
+			after_day: date(2),
+			players,
+			median_players,
+			before_median_fps: Some(100.0),
+			after_median_fps: Some(90.0),
+			before_low1_fps: Some(50.0),
+			after_low1_fps: Some(50.0),
+			before_low01_fps: Some(30.0),
+			after_low01_fps: Some(24.0),
+		};
+		let enough = control(MIN_CONTROL_PLAYERS, MIN_CONTROL_PLAYERS);
+		assert_eq!(enough.ratios(), [Some(0.9), Some(1.0), Some(0.8)]);
+		let adjusted = adjust([Some(0.81), Some(0.9), None], enough.ratios());
+		assert!((adjusted[0].expect("adjusted") - 0.9).abs() < 1e-9);
+		assert_eq!(adjusted[1], Some(0.9));
+		assert_eq!(adjusted[2], None);
+
+		let few_medians = control(MIN_CONTROL_PLAYERS, MIN_CONTROL_PLAYERS - 1);
+		assert_eq!(few_medians.ratios(), [None, Some(1.0), Some(0.8)]);
+		assert_eq!(control(MIN_CONTROL_PLAYERS - 1, 0).ratios(), [None; 3]);
+	}
+
+	#[test]
+	fn alert_gate() {
+		assert!(alerts(&finding("update", 20, 10, 0.9, Some(0.9))));
+		assert!(!alerts(&finding("update", 19, 10, 0.9, Some(0.9))));
+		assert!(!alerts(&finding("update", 20, 9, 0.9, Some(0.9))));
+		assert!(!alerts(&finding("added", 20, 10, 0.9, Some(0.9))));
+		assert!(!alerts(&finding("removed", 20, 10, 0.9, Some(0.9))));
+		assert!(!alerts(&finding("update", 20, 10, 0.5, Some(0.96))));
+		assert!(!alerts(&finding("update", 20, 10, 0.5, None)));
 	}
 
 	#[test]
@@ -571,19 +1059,12 @@ mod tests {
 		let long = "x".repeat(128);
 		let fresh: Vec<_> = (0..15)
 			.map(|_| perf_regression::Model {
-				minecraft_version: "1.21.11".to_owned(),
-				loader: "fabric".to_owned(),
 				mod_id: long.clone(),
 				from_version: long.clone(),
 				to_version: long.clone(),
 				metric: "low01_fps".to_owned(),
-				pairs: 20,
-				ratio: 0.5,
-				solo_pairs: 20,
-				solo_ratio: Some(0.5),
-				detected_at: Utc::now().into(),
-				updated_at: Utc::now().into(),
-				notified: false,
+				bundle: vec![long.clone(); 5],
+				..finding("update", 20, 20, 0.5, Some(0.5))
 			})
 			.collect();
 		let message = alert_message(&fresh);
@@ -592,11 +1073,6 @@ mod tests {
 		assert!(message.ends_with("more in /v1/analytics/perf"));
 	}
 
-	#[test]
-	fn unknown_packs_are_skipped() {
-		let packs = HashMap::new();
-		assert!(transition(&row(1, "a", "g", 1, 100.0), &row(1, "b", "g", 2, 80.0), &packs).is_none());
-	}
 
 	#[test]
 	fn median_of_even_and_odd() {

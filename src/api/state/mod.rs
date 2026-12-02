@@ -24,7 +24,7 @@ use tracing::{info, warn};
 pub(in crate::api) use self::{
 	analytics_rollup::{ANALYTICS_DAILY_JOB, SESSION_LENGTH_BUCKETS},
 	instrumentation::Instrumentation,
-	perf_daily::ALL_VERSIONS,
+	perf_daily::{ALL_VERSIONS, UNCAPPED},
 	perf_regression::RETENTION_DAYS,
 	persistence::{
 		EquipmentPersistence, ParticleColorPersistence, PersistQueue, Supersession,
