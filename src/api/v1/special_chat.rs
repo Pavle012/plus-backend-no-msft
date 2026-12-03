@@ -125,6 +125,7 @@ async fn token(
 		false,
 		Duration::from_secs(60 * 60 * 2),
 		TokenAccess::SpecialChat,
+		None,
 	)?;
 
 	Ok(Json(TokenResponse { token }))

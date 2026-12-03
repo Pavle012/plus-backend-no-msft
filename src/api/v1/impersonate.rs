@@ -98,6 +98,7 @@ async fn impersonate(
 		false,
 		IMPERSONATION_TTL,
 		TokenAccess::Player,
+		None,
 	)?;
 
 	info!(
