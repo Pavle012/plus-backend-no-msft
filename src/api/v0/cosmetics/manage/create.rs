@@ -464,9 +464,10 @@ async fn endpoint(
 	.await?;
 
 	// A failure here leaves a priced cosmetic with no product, which
-	// `provision-paynow` picks up on its next run.
+	// `provision-paynow` picks up on its next run. A price of zero is a free
+	// item: it is stored as-is and never mirrored to PayNow.
 	let model = match (&model.store_product_id, price_value) {
-		(None, Some(base_price)) => {
+		(None, Some(base_price)) if base_price > 0.0 => {
 			let slug = match group.as_ref() {
 				Some(group) => catalog::cosmetic_group_slug(group.id),
 				None => catalog::cosmetic_slug(model.id),
@@ -489,6 +490,17 @@ async fn endpoint(
 
 			let mut active: cosmetic::ActiveModel = model.into();
 			active.store_product_id = Set(Some(product_id));
+			active.update(&state.database).await?
+		}
+		// Free: given a local product id so the item counts as for sale and
+		// resolves at checkout, where a zero total is granted without PayNow.
+		(None, Some(_)) => {
+			let slug = match group.as_ref() {
+				Some(group) => catalog::cosmetic_group_slug(group.id),
+				None => catalog::cosmetic_slug(model.id),
+			};
+			let mut active: cosmetic::ActiveModel = model.into();
+			active.store_product_id = Set(Some(format!("local-{slug}")));
 			active.update(&state.database).await?
 		}
 		_ => model,

@@ -118,7 +118,7 @@ async fn endpoint(
 		return Err(UpdateError::MissingCosmetic);
 	};
 
-	let existing_product = match cosmetic.store_product_id.clone() {
+	let stored_product = match cosmetic.store_product_id.clone() {
 		Some(product_id) => Some(product_id),
 		None => match cosmetic.group_id {
 			Some(group_id) => Cosmetic::find()
@@ -130,11 +130,27 @@ async fn endpoint(
 			None => None,
 		},
 	};
+	// A `local-` id belongs to a free item and has no PayNow product behind it.
+	let existing_product = stored_product
+		.clone()
+		.filter(|product_id| !product_id.starts_with("local-"));
 	let visibility_product = existing_product.clone();
 
 	// Resolved without calling PayNow yet: its price is a destructive patch,
 	// so the database has to commit first.
-	let price_update = match body.new_price {
+	// A price of zero is a free item: it is stored locally and never mirrored
+	// to PayNow, so it neither creates a product nor patches an existing one.
+	let free_price = body.new_price.filter(|price| *price <= 0.0);
+	let free_product_id = free_price.map(|_| {
+		stored_product.clone().unwrap_or_else(|| {
+			let slug = match cosmetic.group_id {
+				Some(group_id) => catalog::cosmetic_group_slug(group_id),
+				None => catalog::cosmetic_slug(cosmetic.id),
+			};
+			format!("local-{slug}")
+		})
+	});
+	let price_update = match body.new_price.filter(|price| *price > 0.0) {
 		Some(new_price) => {
 			let product_id = match existing_product {
 				Some(product_id) => product_id,
@@ -230,6 +246,10 @@ async fn endpoint(
 		if let Some(price) = &price_update {
 			active.store_product_id = Set(Some(price.store_product_id.clone()));
 			active.base_price = Set(Some(price.base_price));
+			changed = true;
+		} else if let (Some(price), Some(product_id)) = (free_price, &free_product_id) {
+			active.store_product_id = Set(Some(product_id.clone()));
+			active.base_price = Set(Some(price));
 			changed = true;
 		}
 		if !is_grouped {

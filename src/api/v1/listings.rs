@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use aide::{
 	OperationIo,
-	axum::{ApiRouter, routing::get_with},
+	axum::{ApiRouter, routing::{get_with, post_with}},
 	transform::TransformOperation,
 };
 use axum::{
@@ -12,17 +12,17 @@ use axum::{
 	response::IntoResponse,
 };
 use chrono::{DateTime, FixedOffset};
-use entities::{cosmetic, prelude::*, product_requirement};
+use entities::{bundles, cosmetic, prelude::*, product_requirement};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait as _, ActiveValue, TryIntoModel as _, ColumnTrait as _, EntityTrait, PaginatorTrait as _,
-	QueryFilter as _, Set, TransactionTrait as _,
+	QueryFilter as _, Set, TransactionTrait as _, sea_query::Expr,
 };
 use serde::Deserialize;
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	paynow::PayNowError,
+	paynow::{PayNowError, models::UpsertProduct},
 	product_settings::{Key, SettingsInfo, infos, push},
 };
 
@@ -103,10 +103,15 @@ fn every_requirement() -> bool {
 }
 
 pub(super) fn router() -> ApiRouter<ApiState> {
-	ApiRouter::new().api_route(
-		"/admin/{kind}/{id}/listing",
-		get_with(self::read, self::read_doc).put_with(self::replace, self::replace_doc),
-	)
+	ApiRouter::new()
+		.api_route(
+			"/admin/{kind}/{id}/listing",
+			get_with(self::read, self::read_doc).put_with(self::replace, self::replace_doc),
+		)
+		.api_route(
+			"/admin/{kind}/{id}/unlist",
+			post_with(self::unlist, self::unlist_doc),
+		)
 }
 
 fn read_doc(op: TransformOperation) -> TransformOperation {
@@ -206,7 +211,10 @@ async fn replace(
 
 	txn.commit().await?;
 
-	if let Some(product_id) = key.product_id(&state.database).await? {
+	// A `local-` id is a free item with no PayNow product to push to.
+	if let Some(product_id) = key.product_id(&state.database).await?
+		&& !product_id.starts_with("local-")
+	{
 		push(&state.paynow.client, &product_id, &model).await?;
 	}
 
@@ -215,6 +223,76 @@ async fn replace(
 			.await?
 			.remove(&key),
 	))
+}
+
+fn unlist_doc(op: TransformOperation) -> TransformOperation {
+	op.id("unlistProduct")
+		.summary("Take a product off the store")
+		.description(
+			"Clears the price and storefront product of a cosmetic (its whole group \
+			 when grouped) or bundle, so it goes back to being an upload that is not \
+			 sold. A PayNow product behind it is hidden, not deleted. Price it again \
+			 to list it. Requires `MANAGE_STORE`.",
+		)
+		.tag("listings")
+}
+
+#[tracing::instrument(level = "debug", skip(state, _auth))]
+async fn unlist(
+	State(state): State<ApiState>,
+	_auth: Require<{ perm::MANAGE_STORE }>,
+	Path((kind, id)): Path<(Kind, i32)>,
+) -> Result<StatusCode, SettingsError> {
+	let key = key_of(&state, kind, id).await?;
+	let product_id = key.product_id(&state.database).await?;
+
+	let txn = state.database.begin().await?;
+	match key {
+		Key::Cosmetic(id) => {
+			Cosmetic::update_many()
+				.col_expr(cosmetic::Column::StoreProductId, Expr::value(Option::<String>::None))
+				.col_expr(cosmetic::Column::BasePrice, Expr::value(Option::<f32>::None))
+				.filter(cosmetic::Column::Id.eq(id))
+				.exec(&txn)
+				.await?;
+		}
+		Key::Group(id) => {
+			Cosmetic::update_many()
+				.col_expr(cosmetic::Column::StoreProductId, Expr::value(Option::<String>::None))
+				.col_expr(cosmetic::Column::BasePrice, Expr::value(Option::<f32>::None))
+				.filter(cosmetic::Column::GroupId.eq(id))
+				.exec(&txn)
+				.await?;
+		}
+		Key::Bundle(id) => {
+			Bundles::update_many()
+				.col_expr(bundles::Column::StoreProductId, Expr::value(Option::<String>::None))
+				.col_expr(bundles::Column::BasePrice, Expr::value(Option::<f32>::None))
+				.filter(bundles::Column::Id.eq(id))
+				.exec(&txn)
+				.await?;
+		}
+	}
+	txn.commit().await?;
+
+	// A `local-` id is a free item with no PayNow product to hide.
+	if let Some(product_id) = product_id
+		&& !product_id.starts_with("local-")
+	{
+		state
+			.paynow
+			.client
+			.update_product(
+				&product_id,
+				&UpsertProduct {
+					is_hidden: Some(true),
+					..Default::default()
+				},
+			)
+			.await?;
+	}
+
+	Ok(StatusCode::NO_CONTENT)
 }
 
 async fn key_of(state: &ApiState, kind: Kind, id: i32) -> Result<Key, SettingsError> {
