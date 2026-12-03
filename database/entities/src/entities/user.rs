@@ -27,6 +27,7 @@ pub struct Model {
 	#[sea_orm(column_type = "Text", nullable, unique)]
 	pub invite_code: Option<String>,
 	pub first_login_at: Option<DateTimeWithTimeZone>,
+	pub invite_adjustment: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1,4 +1,4 @@
-//! Subscriptions as PayNow last reported them.
+//! Subscriptions as PayNow last reported them, and those staff granted.
 
 use std::collections::HashMap;
 
@@ -16,23 +16,38 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, Response},
 };
-use entities::{bundles, prelude::*, subscription};
+use entities::{
+	bundles, cosmetic, ownership_grant,
+	prelude::*,
+	sea_orm_active_enums::{OwnershipEventKind, TransactionProvider},
+	subscription, transaction,
+};
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-	prelude::DateTimeWithTimeZone,
+	TransactionTrait,
+	prelude::{DateTimeWithTimeZone, Expr},
+	sea_query::Query as SubQuery,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
 	api::{
 		ApiState, error_response,
-		permissions::{Require, perm},
-		v0::account::AuthenticatedPlayer,
+		permissions::{Require, RequireAny, perm},
+		v0::{
+			account::AuthenticatedPlayer,
+			cosmetics::grant::{notify, split_emotes},
+			websocket::unequip_revoked,
+		},
 		v1::store::{PlayerRef, find_by_name_or_uuid, players_by_id},
 	},
+	database::record_ownership_events,
 	paynow::{PayNowError, models::PortalFlow},
-	store::subscriptions::{self, CANCELED, CancelError},
+	store::{
+		ownership::{self, Settled},
+		subscriptions::{self, CANCELED, CancelError},
+	},
 	utils::pagination::{MAX_PAGE_SIZE, default_page, default_page_size},
 };
 
@@ -44,6 +59,8 @@ pub enum SubscriptionError {
 	UnknownPlayer,
 	#[error("The subscription is already canceled")]
 	AlreadyCanceled,
+	#[error("Staff granted this subscription, so there is nothing to manage")]
+	StaffGranted,
 	#[error("PayNow did not return a portal url")]
 	MissingUrl,
 	#[error("{0}")]
@@ -58,7 +75,7 @@ impl IntoResponse for SubscriptionError {
 	fn into_response(self) -> Response {
 		let status = match &self {
 			Self::NotFound | Self::UnknownPlayer => StatusCode::NOT_FOUND,
-			Self::AlreadyCanceled => StatusCode::CONFLICT,
+			Self::AlreadyCanceled | Self::StaffGranted => StatusCode::CONFLICT,
 			// PayNow refusing, say a subscription it already ended.
 			Self::PayNow(error) | Self::Cancel(CancelError::PayNow(error))
 				if error.is_client_error() =>
@@ -93,7 +110,8 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct SubscriptionView {
 	id: i32,
-	provider_subscription_id: String,
+	/// Null for one staff granted, which PayNow never bills.
+	provider_subscription_id: Option<String>,
 	/// The plan, a bundle. Null if it was deleted.
 	bundle_id: Option<i32>,
 	bundle_name: Option<String>,
@@ -241,7 +259,10 @@ async fn manage(
 	let customer = client
 		.get_or_create_customer(player.minecraft_uuid, player.username.as_deref())
 		.await?;
-	let subscription_id = row.provider_subscription_id.as_str();
+	let subscription_id = row
+		.provider_subscription_id
+		.as_deref()
+		.ok_or(SubscriptionError::StaffGranted)?;
 	let flow = match request.action {
 		ManageAction::Cancel => PortalFlow::SubscriptionCancel { subscription_id },
 		ManageAction::UpdatePaymentMethod => {
@@ -361,8 +382,9 @@ fn cancel_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Cancel a subscription")
 		.description(
 			"Cancels a subscription at PayNow, now or at the end of the paid \
-			 period. Paid access is kept; refund the order to take it back. \
-			 Requires `MANAGE_STORE`.",
+			 period. Paid access is kept; refund the order to take it back. A \
+			 staff-granted one canceled now loses what it granted. Requires \
+			 `MANAGE_STORE` or `MANAGE_PLAYERS`.",
 		)
 		.tag("subscriptions")
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
@@ -376,7 +398,7 @@ fn cancel_doc(op: TransformOperation) -> TransformOperation {
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn cancel(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_STORE }>,
+	_auth: RequireAny<{ perm::MANAGE_STORE | perm::MANAGE_PLAYERS }>,
 	Path(id): Path<i32>,
 	Json(request): Json<CancelRequest>,
 ) -> Result<Json<AdminSubscription>, SubscriptionError> {
@@ -389,11 +411,74 @@ async fn cancel(
 		return Err(SubscriptionError::AlreadyCanceled);
 	}
 
-	let row = subscriptions::cancel(db, &state.paynow.client, row, request.at_period_end).await?;
+	let row = if row.provider_subscription_id.is_none() && !request.at_period_end {
+		end_staff_grant(&state, row).await?
+	} else {
+		subscriptions::cancel(db, &state.paynow.client, row, request.at_period_end).await?
+	};
 	let player_ids = [row.player_id];
 	with_players(db, &player_ids, views(db, vec![row]).await?)
 		.await?
 		.pop()
 		.map(Json)
 		.ok_or(SubscriptionError::NotFound)
+}
+
+/// Ends a staff-granted subscription now and takes back what it gave, as
+/// nothing was paid for it.
+async fn end_staff_grant(
+	state: &ApiState,
+	row: subscription::Model,
+) -> Result<subscription::Model, SubscriptionError> {
+	let player_id = row.player_id;
+	let txn = state.database.begin().await?;
+	let moved = OwnershipGrant::update_many()
+		.col_expr(ownership_grant::Column::Active, Expr::value(false))
+		.filter(ownership_grant::Column::PlayerId.eq(player_id))
+		.filter(ownership_grant::Column::Active.eq(true))
+		.filter(
+			ownership_grant::Column::TransactionId.in_subquery(
+				SubQuery::select()
+					.column(transaction::Column::Id)
+					.from(transaction::Entity)
+					.and_where(transaction::Column::SubscriptionId.eq(row.id))
+					.to_owned(),
+			),
+		)
+		.exec_with_returning(&txn)
+		.await?;
+	let ids: Vec<i32> = moved.iter().map(|grant| grant.cosmetic_id).collect();
+	let gone: Vec<i32> = ownership::settle(&txn, player_id, &ids)
+		.await?
+		.into_iter()
+		.filter(|(_, settled)| *settled == Settled::Removed)
+		.map(|(id, _)| id)
+		.collect();
+	record_ownership_events(
+		&txn,
+		player_id,
+		&gone,
+		OwnershipEventKind::Revoked,
+		TransactionProvider::AdminGrant,
+		None,
+		None,
+		None,
+	)
+	.await?;
+	let row = subscriptions::cancel(&txn, &state.paynow.client, row, false).await?;
+	txn.commit().await?;
+
+	if !gone.is_empty()
+		&& let Some(player) = User::find_by_id(player_id).one(&state.database).await?
+	{
+		let cosmetics = Cosmetic::find()
+			.filter(cosmetic::Column::Id.is_in(gone))
+			.all(&state.database)
+			.await?;
+		let (cosmetic_ids, emote_ids) = split_emotes(cosmetics.iter());
+		let uuid = player.minecraft_uuid;
+		unequip_revoked(state, &HashMap::from([(uuid, cosmetic_ids.clone())])).await;
+		notify(state, uuid, &cosmetic_ids, &emote_ids, true).await;
+	}
+	Ok(row)
 }

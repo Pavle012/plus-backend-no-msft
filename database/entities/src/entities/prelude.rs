@@ -11,6 +11,7 @@ pub use super::analytics_item_daily::Entity as AnalyticsItemDaily;
 pub use super::analytics_item_snapshot::Entity as AnalyticsItemSnapshot;
 pub use super::analytics_job_state::Entity as AnalyticsJobState;
 pub use super::analytics_note::Entity as AnalyticsNote;
+pub use super::analytics_note_tag::Entity as AnalyticsNoteTag;
 pub use super::analytics_session_length_daily::Entity as AnalyticsSessionLengthDaily;
 pub use super::analytics_slot_snapshot::Entity as AnalyticsSlotSnapshot;
 pub use super::api_token::Entity as ApiToken;

@@ -5,6 +5,7 @@ mod discounts;
 mod events;
 mod grants;
 mod hello;
+mod impersonate;
 mod listings;
 mod oneclient;
 pub(super) mod party;
@@ -53,6 +54,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(player_cosmetics::router())
 		.merge(pricing::router())
 		.merge(admin_players::router())
+		.merge(impersonate::router())
 		.merge(hello::router())
 		.merge(tokens::router())
 		.merge(analytics::setup_router().await)

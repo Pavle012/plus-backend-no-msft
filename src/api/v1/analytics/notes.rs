@@ -4,11 +4,11 @@ use axum::{
 	extract::{Path, Query, State},
 	http::StatusCode,
 };
-use entities::{analytics_note, event, prelude::*};
+use entities::{analytics_note, analytics_note_tag, event, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait as _, ActiveValue, ColumnTrait as _, Condition, DbErr, EntityTrait,
-	QueryFilter as _, QueryOrder as _, Set,
+	QueryFilter as _, QueryOrder as _, Set, SqlErr,
 	prelude::DateTimeWithTimeZone,
 	sea_query::{Expr, Func},
 };
@@ -19,6 +19,7 @@ use crate::api::{ApiState, permissions::Caller};
 
 const MAX_TITLE: usize = 100;
 const MAX_BODY: usize = 2000;
+const MAX_TAG_NAME: usize = 40;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct NoteBody {
@@ -27,6 +28,23 @@ pub(super) struct NoteBody {
 	ends_at: Option<DateTimeWithTimeZone>,
 	title: String,
 	body: Option<String>,
+	tag_id: Option<i32>,
+	/// `#rrggbb`; left out to use the tag's.
+	color: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub(super) struct TagBody {
+	name: String,
+	/// `#rrggbb`.
+	color: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct TagView {
+	id: i32,
+	#[serde(flatten)]
+	tag: TagBody,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -36,6 +54,8 @@ pub(super) struct NoteView {
 	ends_at: Option<DateTimeWithTimeZone>,
 	title: String,
 	body: Option<String>,
+	tag_id: Option<i32>,
+	color: Option<String>,
 	/// Username of whoever wrote it, when known.
 	author: Option<String>,
 	created_at: DateTimeWithTimeZone,
@@ -53,6 +73,8 @@ pub(super) struct EventSpan {
 pub(super) struct Markers {
 	notes: Vec<NoteView>,
 	events: Vec<EventSpan>,
+	/// Every tag, used or not.
+	tags: Vec<TagView>,
 }
 
 pub(super) fn markers_doc(op: TransformOperation) -> TransformOperation {
@@ -62,6 +84,27 @@ pub(super) fn markers_doc(op: TransformOperation) -> TransformOperation {
 			"Lists the notes and daily reward events overlapping `start` to \
 			 `end` (UTC days, both inclusive), oldest first. Requires `VIEW_ANALYTICS`.",
 		)
+		.tag("analytics")
+}
+
+pub(super) fn create_tag_doc(op: TransformOperation) -> TransformOperation {
+	op.id("createAnalyticsNoteTag")
+		.summary("Add a note tag")
+		.description("Adds a tag notes can be filed under, with its colour. Requires `VIEW_ANALYTICS`.")
+		.tag("analytics")
+}
+
+pub(super) fn update_tag_doc(op: TransformOperation) -> TransformOperation {
+	op.id("updateAnalyticsNoteTag")
+		.summary("Replace a note tag")
+		.description("Requires `VIEW_ANALYTICS`.")
+		.tag("analytics")
+}
+
+pub(super) fn delete_tag_doc(op: TransformOperation) -> TransformOperation {
+	op.id("deleteAnalyticsNoteTag")
+		.summary("Delete a note tag")
+		.description("Its notes are kept, untagged. Requires `VIEW_ANALYTICS`.")
 		.tag("analytics")
 }
 
@@ -118,6 +161,8 @@ pub(super) async fn markers_endpoint(
 			ends_at: note.ends_at,
 			title: note.title,
 			body: note.body,
+			tag_id: note.tag_id,
+			color: note.color,
 			author: author.and_then(|author| author.username),
 			created_at: note.created_at,
 		})
@@ -144,7 +189,15 @@ pub(super) async fn markers_endpoint(
 		})
 		.collect();
 
-	Ok(Json(Markers { notes, events }))
+	let tags = AnalyticsNoteTag::find()
+		.order_by_asc(analytics_note_tag::Column::Name)
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|tag| TagView { id: tag.id, tag: TagBody { name: tag.name, color: tag.color } })
+		.collect();
+
+	Ok(Json(Markers { notes, events, tags }))
 }
 
 #[tracing::instrument(level = "debug", skip(state, auth))]
@@ -158,7 +211,7 @@ pub(super) async fn create_note_endpoint(
 		Caller::Player(player) => Some(player.id),
 		Caller::Key { .. } => None,
 	});
-	row.insert(&state.database).await?;
+	row.insert(&state.database).await.map_err(unknown_tag)?;
 
 	Ok(StatusCode::NO_CONTENT)
 }
@@ -175,7 +228,7 @@ pub(super) async fn update_note_endpoint(
 		.await
 		.map_err(|error| match error {
 			DbErr::RecordNotUpdated => AnalyticsError::NotFound,
-			error => error.into(),
+			error => unknown_tag(error),
 		})?;
 
 	Ok(StatusCode::NO_CONTENT)
@@ -195,6 +248,92 @@ pub(super) async fn delete_note_endpoint(
 	Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(level = "debug", skip(state))]
+pub(super) async fn create_tag_endpoint(
+	State(state): State<ApiState>,
+	_auth: PrivateAnalyticsAuth,
+	Json(body): Json<TagBody>,
+) -> Result<StatusCode, AnalyticsError> {
+	checked_tag(body, ActiveValue::NotSet)?
+		.insert(&state.database)
+		.await
+		.map_err(tag_conflict)?;
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+pub(super) async fn update_tag_endpoint(
+	State(state): State<ApiState>,
+	_auth: PrivateAnalyticsAuth,
+	Path(id): Path<i32>,
+	Json(body): Json<TagBody>,
+) -> Result<StatusCode, AnalyticsError> {
+	AnalyticsNoteTag::update(checked_tag(body, ActiveValue::Unchanged(id))?)
+		.exec(&state.database)
+		.await
+		.map_err(|error| match error {
+			DbErr::RecordNotUpdated => AnalyticsError::NotFound,
+			error => tag_conflict(error),
+		})?;
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+pub(super) async fn delete_tag_endpoint(
+	State(state): State<ApiState>,
+	_auth: PrivateAnalyticsAuth,
+	Path(id): Path<i32>,
+) -> Result<StatusCode, AnalyticsError> {
+	let result = AnalyticsNoteTag::delete_by_id(id).exec(&state.database).await?;
+	if result.rows_affected == 0 {
+		return Err(AnalyticsError::NotFound);
+	}
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
+fn checked_tag(
+	body: TagBody,
+	id: ActiveValue<i32>,
+) -> Result<analytics_note_tag::ActiveModel, AnalyticsError> {
+	let name = body.name.trim();
+	if name.is_empty() || name.chars().count() > MAX_TAG_NAME {
+		return Err(AnalyticsError::InvalidNote("`name` must be 1 to 40 characters"));
+	}
+
+	Ok(analytics_note_tag::ActiveModel {
+		id,
+		name: Set(name.to_owned()),
+		color: Set(checked_color(&body.color)?),
+	})
+}
+
+fn tag_conflict(error: DbErr) -> AnalyticsError {
+	match error.sql_err() {
+		Some(SqlErr::UniqueConstraintViolation(_)) => {
+			AnalyticsError::InvalidNote("A tag with that name already exists")
+		}
+		_ => error.into(),
+	}
+}
+
+fn unknown_tag(error: DbErr) -> AnalyticsError {
+	match error.sql_err() {
+		Some(SqlErr::ForeignKeyConstraintViolation(_)) => AnalyticsError::InvalidNote("No tag with that id"),
+		_ => error.into(),
+	}
+}
+
+fn checked_color(color: &str) -> Result<String, AnalyticsError> {
+	let hex = color.strip_prefix('#').unwrap_or_default();
+	if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+		return Err(AnalyticsError::InvalidNote("Colours must be `#rrggbb`"));
+	}
+	Ok(color.to_ascii_lowercase())
+}
+
 fn checked_row(
 	body: NoteBody,
 	id: ActiveValue<i32>,
@@ -210,6 +349,7 @@ fn checked_row(
 	if body.ends_at.is_some_and(|ends_at| ends_at <= body.starts_at) {
 		return Err(AnalyticsError::InvalidNote("`ends_at` must be after `starts_at`"));
 	}
+	let color = body.color.as_deref().map(checked_color).transpose()?;
 
 	Ok(analytics_note::ActiveModel {
 		id,
@@ -217,6 +357,8 @@ fn checked_row(
 		ends_at: Set(body.ends_at),
 		title: Set(title.to_owned()),
 		body: Set(text.map(str::to_owned)),
+		tag_id: Set(body.tag_id),
+		color: Set(color),
 		created_by: ActiveValue::NotSet,
 		created_at: ActiveValue::NotSet,
 	})

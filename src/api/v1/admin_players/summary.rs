@@ -33,6 +33,7 @@ use crate::{
 	api::{
 		ApiState,
 		permissions::{self, Require, perm},
+		v0::social::invite_count,
 		v1::roles::RoleInfo,
 	},
 	database::owned_cosmetic_key,
@@ -120,6 +121,8 @@ struct Counts {
 	blocked_by: u64,
 	/// Purchases they received or paid for.
 	orders: u64,
+	/// Players who used their invite code, plus any staff adjustment.
+	invites: u64,
 	event_claims: u64,
 }
 
@@ -213,6 +216,7 @@ pub(super) async fn endpoint(
 			.filter(purchases_of(id))
 			.count(db)
 			.await?,
+		invites: invite_count(db, id).await?,
 		event_claims: EventClaim::find()
 			.filter(event_claim::Column::UserId.eq(id))
 			.count(db)

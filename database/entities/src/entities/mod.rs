@@ -13,6 +13,7 @@ pub mod analytics_item_daily;
 pub mod analytics_item_snapshot;
 pub mod analytics_job_state;
 pub mod analytics_note;
+pub mod analytics_note_tag;
 pub mod analytics_session_length_daily;
 pub mod analytics_slot_snapshot;
 pub mod api_token;

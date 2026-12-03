@@ -28,7 +28,8 @@ pub(crate) mod perm {
 	pub(crate) const MANAGE_COSMETICS: u64 = 1 << 3;
 	/// Product listings and settings.
 	pub(crate) const MANAGE_STORE: u64 = 1 << 4;
-	pub(crate) const GRANT_COSMETICS: u64 = 1 << 5;
+	/// Players: owned cosmetics, invites, linked accounts, subscriptions and social.
+	pub(crate) const MANAGE_PLAYERS: u64 = 1 << 5;
 	pub(crate) const MANAGE_LINKS: u64 = 1 << 6;
 	/// Looking up players and reading other players' transactions.
 	pub(crate) const VIEW_PLAYERS: u64 = 1 << 7;
@@ -53,7 +54,7 @@ pub(crate) mod perm {
 	/// Everything that works from the catalogue, which may therefore read it.
 	pub(crate) const CATALOG_READERS: u64 = MANAGE_STORE
 		| MANAGE_COSMETICS
-		| GRANT_COSMETICS
+		| MANAGE_PLAYERS
 		| MANAGE_DISCOUNTS
 		| MANAGE_REFERRALS
 		| VIEW_ORDERS;

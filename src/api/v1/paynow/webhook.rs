@@ -542,7 +542,7 @@ async fn handle_subscription(
 			)
 			.await?;
 			debug!(
-				subscription = %mirrored.provider_subscription_id,
+				subscription = ?mirrored.provider_subscription_id,
 				status = %mirrored.status,
 				"Mirrored PayNow subscription"
 			);
@@ -616,11 +616,11 @@ async fn stop_subscription(state: &ApiState, subscription_id: Option<i32>) {
 	let provider_id = row.provider_subscription_id.clone();
 	match subscriptions::cancel(&state.database, &state.paynow.client, row, false).await {
 		Ok(_) => info!(
-			subscription = %provider_id,
+			subscription = ?provider_id,
 			"Cancelled a refunded or disputed subscription"
 		),
 		Err(error) => warn!(
-			subscription = %provider_id,
+			subscription = ?provider_id,
 			"Unable to cancel a refunded or disputed subscription: {error}"
 		),
 	}

@@ -12,7 +12,7 @@ use axum::{
 	http::{StatusCode, request::Parts},
 	response::{IntoResponse, Response},
 };
-use entities::{sea_orm_active_enums::GroupKind, user};
+use entities::{groups, sea_orm_active_enums::GroupKind, user};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
@@ -23,6 +23,11 @@ use crate::api::{
 };
 
 pub(crate) const ACT_AS_HEADER: &str = "x-polyplus-act-as";
+
+/// A Special Chat group: a plain group nobody owns or named.
+pub(crate) fn is_special(group: &groups::Model) -> bool {
+	group.kind == GroupKind::Group && group.owner_id.is_none() && group.name.is_none()
+}
 
 #[derive(Debug)]
 pub(super) struct ChatPlayer {

@@ -49,7 +49,7 @@ fn create_doc(op: TransformOperation) -> TransformOperation {
 			 grant. A cosmetic that belongs to a group grants every variant \
 			 in that group, so the response usually lists more ids than were \
 			 asked for. Granting something the player already owns is a no-op \
-			 rather than an error. Requires `GRANT_COSMETICS`.",
+			 rather than an error. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -61,7 +61,7 @@ fn create_bulk_doc(op: TransformOperation) -> TransformOperation {
 			"Grants every listed cosmetic to every listed player in one \
 			 transaction, with the same group expansion as a single grant. An \
 			 unknown cosmetic fails the whole request. At most 500 players and \
-			 100 cosmetics. Requires `GRANT_COSMETICS`.",
+			 100 cosmetics. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -73,7 +73,7 @@ fn revoke_doc(op: TransformOperation) -> TransformOperation {
 			"Takes a cosmetic away from a player whatever granted it, paid \
 			 purchases included, and unequips it. A grouped cosmetic removes \
 			 the whole group. Removing something the player does not own is a \
-			 no-op. Requires `GRANT_COSMETICS`.",
+			 no-op. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -84,7 +84,7 @@ fn revoke_bulk_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Removes every listed cosmetic from every listed player in one \
 			 transaction, as a single removal does. At most 500 players and \
-			 100 cosmetics. Requires `GRANT_COSMETICS`.",
+			 100 cosmetics. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -97,7 +97,7 @@ fn player_doc(op: TransformOperation) -> TransformOperation {
 			 grant would land on, so the dashboard can confirm the target \
 			 before granting. A username falls back to Mojang when the player \
 			 has never logged into PolyPlus; a UUID is accepted whether or not \
-			 anyone by that id has. Requires `GRANT_COSMETICS`.",
+			 anyone by that id has. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -149,7 +149,7 @@ struct PlayerResponse {
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn create(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<Json<GrantResponse>, GrantError> {
 	let granted = grant_cosmetics(&state, &[body.player], &[body.cosmetic_id]).await?;
@@ -160,7 +160,7 @@ async fn create(
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn create_bulk(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<BulkRequest>,
 ) -> Result<Json<GrantResponse>, GrantError> {
 	let granted = grant_cosmetics(&state, &body.players, &body.cosmetic_ids).await?;
@@ -171,7 +171,7 @@ async fn create_bulk(
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn revoke(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<Json<RevokeResponse>, GrantError> {
 	let removed = revoke_cosmetics(&state, &[body.player], &[body.cosmetic_id])
@@ -185,7 +185,7 @@ async fn revoke(
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn revoke_bulk(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<BulkRequest>,
 ) -> Result<Json<BulkRevokeResponse>, GrantError> {
 	let removed = revoke_cosmetics(&state, &body.players, &body.cosmetic_ids).await?;
@@ -196,7 +196,7 @@ async fn revoke_bulk(
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn player(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Path(query): Path<String>,
 ) -> Result<Json<PlayerResponse>, PlayerError> {
 	let query = query.trim();

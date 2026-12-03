@@ -107,7 +107,7 @@ pub(crate) async fn mirror(
 		txn,
 		&mirror.provider_subscription_id,
 		subscription::ActiveModel {
-			provider_subscription_id: Set(mirror.provider_subscription_id.clone()),
+			provider_subscription_id: Set(Some(mirror.provider_subscription_id.clone())),
 			player_id: Set(mirror.player_id),
 			bundle_id: Set(mirror.bundle_id),
 			product_id: Set(mirror.product_id.clone()),
@@ -162,7 +162,7 @@ pub(crate) async fn link_order(
 		txn,
 		provider_subscription_id,
 		subscription::ActiveModel {
-			provider_subscription_id: Set(provider_subscription_id.to_owned()),
+			provider_subscription_id: Set(Some(provider_subscription_id.to_owned())),
 			player_id: Set(player_id),
 			bundle_id: Set(bundle_id),
 			product_id: Set(product_id.to_owned()),
@@ -215,8 +215,10 @@ pub(crate) async fn bundle_of(
 		.map(|bundle| bundle.id))
 }
 
+/// Staff-granted ones are never billed, so never renew.
 pub(crate) fn will_renew(row: &subscription::Model) -> bool {
-	!ENDED.contains(&row.status.as_str()) && row.canceled_at.is_none() && !row.cancel_at_period_end
+	row.provider_subscription_id.is_some()
+		&& !ENDED.contains(&row.status.as_str()) && row.canceled_at.is_none() && !row.cancel_at_period_end
 }
 
 /// Whether the player already has a renewing subscription to the bundle.
@@ -242,16 +244,17 @@ pub(crate) enum CancelError {
 	Database(#[from] DbErr),
 }
 
-/// Cancels at PayNow, then records it ahead of the webhook.
+/// Cancels at PayNow, then records it ahead of the webhook. A staff-granted
+/// one is only recorded.
 pub(crate) async fn cancel(
 	db: &impl ConnectionTrait,
 	client: &PayNowClient,
 	row: subscription::Model,
 	at_period_end: bool,
 ) -> Result<subscription::Model, CancelError> {
-	client
-		.cancel_subscription(&row.provider_subscription_id, at_period_end)
-		.await?;
+	if let Some(id) = &row.provider_subscription_id {
+		client.cancel_subscription(id, at_period_end).await?;
+	}
 	let now = Utc::now().fixed_offset();
 	let mut update: subscription::ActiveModel = row.into();
 	if at_period_end {

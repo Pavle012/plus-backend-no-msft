@@ -297,11 +297,11 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 			get_with(orders::orders_endpoint, orders::orders_doc),
 		)
 		.api_route(
-			"/analytics/events",
+			"/analytics/reward-events",
 			get_with(events::events_endpoint, events::events_doc),
 		)
 		.api_route(
-			"/analytics/events/{id}",
+			"/analytics/reward-events/{id}",
 			get_with(events::event_endpoint, events::event_doc),
 		)
 		.api_route("/analytics/links", get_with(links::links_endpoint, links::links_doc))
@@ -317,6 +317,15 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 			"/analytics/notes/{id}",
 			post_with(notes::update_note_endpoint, notes::update_note_doc)
 				.delete_with(notes::delete_note_endpoint, notes::delete_note_doc),
+		)
+		.api_route(
+			"/analytics/note-tags",
+			post_with(notes::create_tag_endpoint, notes::create_tag_doc),
+		)
+		.api_route(
+			"/analytics/note-tags/{id}",
+			post_with(notes::update_tag_endpoint, notes::update_tag_doc)
+				.delete_with(notes::delete_tag_endpoint, notes::delete_tag_doc),
 		)
 }
 

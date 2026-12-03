@@ -84,7 +84,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<StatusCode, GrantError> {
 	grant_cosmetics(&state, &[body.player], &[body.cosmetic_id]).await?;

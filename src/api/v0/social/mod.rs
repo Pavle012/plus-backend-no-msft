@@ -4,6 +4,8 @@ mod referral;
 mod relationship;
 mod requests;
 
+pub(crate) use referral::invite_count;
+
 use std::{
 	collections::{HashMap, HashSet},
 	time::Duration,

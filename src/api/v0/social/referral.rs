@@ -14,7 +14,7 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveEnum, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-	PaginatorTrait, QueryFilter, Set, SqlErr, TransactionTrait, sea_query::Expr,
+	PaginatorTrait, QueryFilter, QuerySelect, Set, SqlErr, TransactionTrait, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -38,7 +38,7 @@ const CODE_LENGTH: usize = 8;
 struct ReferralInfo {
 	/// The player's own code, for others to use.
 	code: String,
-	/// How many players have used it.
+	/// How many players have used it, plus any staff adjustment.
 	referrals: u64,
 	/// Who referred the player, once they used a code.
 	referred_by: Option<Uuid>,
@@ -101,10 +101,7 @@ async fn info(
 			.map(|referrer| referrer.minecraft_uuid),
 		None => None,
 	};
-	let referrals = FriendReferral::find()
-		.filter(friend_referral::Column::ReferrerId.eq(player.id))
-		.count(&state.database)
-		.await?;
+	let referrals = invite_count(&state.database, player.id).await?;
 	let redeemable_until = match referred_by {
 		Some(_) => None,
 		None => redeemable_until(
@@ -185,6 +182,22 @@ fn redeemable_until(
 ) -> Option<DateTime<FixedOffset>> {
 	let window = Duration::try_seconds(i64::try_from(window_secs).ok()?)?;
 	first_login_at?.checked_add_signed(window)
+}
+
+/// Players who used the player's code, plus what staff added or took off.
+pub(crate) async fn invite_count(db: &impl ConnectionTrait, player_id: i32) -> Result<u64, DbErr> {
+	let used = FriendReferral::find()
+		.filter(friend_referral::Column::ReferrerId.eq(player_id))
+		.count(db)
+		.await?;
+	let adjustment = User::find_by_id(player_id)
+		.select_only()
+		.column(user::Column::InviteAdjustment)
+		.into_tuple::<i32>()
+		.one(db)
+		.await?
+		.unwrap_or_default();
+	Ok(used.saturating_add_signed(adjustment.into()))
 }
 
 /// The player's code, generated the first time it is asked for.

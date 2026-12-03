@@ -15,6 +15,9 @@ pub struct Model {
 	pub body: Option<String>,
 	pub created_by: Option<i32>,
 	pub created_at: DateTimeWithTimeZone,
+	pub tag_id: Option<i32>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub color: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -27,6 +30,14 @@ pub enum Relation {
 		on_delete = "SetNull"
 	)]
 	User,
+	#[sea_orm(
+		belongs_to = "super::analytics_note_tag::Entity",
+		from = "Column::TagId",
+		to = "super::analytics_note_tag::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	AnalyticsNoteTag,
 }
 
 impl Related<super::user::Entity> for Entity {

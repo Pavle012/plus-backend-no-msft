@@ -86,7 +86,7 @@ fn catalog_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Every cosmetic, variant group and bundle, including disabled ones and \
 			 cosmetics that were uploaded but never made into a product (no \
-			 `store_product_id`). Needs any catalogue permission: `MANAGE_STORE`, `MANAGE_COSMETICS`, `GRANT_COSMETICS`, `MANAGE_DISCOUNTS`, `MANAGE_REFERRALS` or `VIEW_ORDERS`."
+			 `store_product_id`). Needs any catalogue permission: `MANAGE_STORE`, `MANAGE_COSMETICS`, `MANAGE_PLAYERS`, `MANAGE_DISCOUNTS`, `MANAGE_REFERRALS` or `VIEW_ORDERS`."
 		)
 		.tag("store")
 }

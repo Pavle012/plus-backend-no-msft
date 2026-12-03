@@ -1,13 +1,13 @@
-use std::{cmp::Reverse, collections::HashMap};
+use std::{cmp::Reverse, collections::HashMap, slice};
 
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
-	extract::{Path, State},
+	extract::{Path, Query, State},
 	http::StatusCode,
 };
 use entities::{
-	cosmetic_group,
+	asset, cosmetic_group,
 	player_equipped_cosmetic,
 	player_outfit,
 	player_outfit_cosmetic,
@@ -21,16 +21,20 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::{AdminPlayerError, ViewPlayers, find_player};
-use crate::api::ApiState;
+use crate::{
+	api::{ApiState, v0::cosmetics::CachedAssetInfo},
+	utils::pagination::{NumberedPage, PageQuery, page_of},
+};
 
 pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminPlayerInventory")
 		.summary("List a player's cosmetics")
 		.description(
-			"Every cosmetic the player owns, with how and when they got it, grouped \
-			 into items: the owned variants of one variant group come as a single \
-			 `group` entry, anything else as a `cosmetic`. Newest acquisition first. \
-			 Also what is equipped per slot and their outfits. Requires `VIEW_PLAYERS`.",
+			"The cosmetics the player owns, a page of items at a time (`page`, `nb`), \
+			 with how and when they got each and its cover and preview: the owned \
+			 variants of one variant group come as a single `group` entry, anything \
+			 else as a `cosmetic`. Newest acquisition first. Also what is equipped \
+			 per slot and their outfits. Requires `VIEW_PLAYERS`.",
 		)
 		.tag("players")
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
@@ -40,7 +44,8 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct PlayerInventory {
-	items: Vec<OwnedItem>,
+	#[serde(flatten)]
+	items: NumberedPage<OwnedItem>,
 	equipped: HashMap<BodySlot, i32>,
 	outfits: Vec<Outfit>,
 }
@@ -57,6 +62,15 @@ enum OwnedItem {
 	Cosmetic(OwnedVariant),
 }
 
+impl OwnedItem {
+	fn variants(&mut self) -> &mut [OwnedVariant] {
+		match self {
+			Self::Group { variants, .. } => variants,
+			Self::Cosmetic(variant) => slice::from_mut(variant),
+		}
+	}
+}
+
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 struct OwnedVariant {
 	cosmetic_id: i32,
@@ -69,10 +83,17 @@ struct OwnedVariant {
 	expires_at: Option<DateTimeWithTimeZone>,
 	transaction_id: Option<i32>,
 	transaction_line_id: Option<i64>,
+	cover_url: Option<String>,
+	/// Looping animated webp, for cosmetics that move.
+	preview_url: Option<String>,
 	#[serde(skip)]
 	group_id: Option<i32>,
 	#[serde(skip)]
 	variant_order: i32,
+	#[serde(skip)]
+	cover_asset_id: Option<i32>,
+	#[serde(skip)]
+	preview_asset_id: Option<i32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -92,6 +113,7 @@ pub(super) async fn endpoint(
 	State(state): State<ApiState>,
 	_auth: ViewPlayers,
 	Path(uuid): Path<Uuid>,
+	Query(page): Query<PageQuery>,
 ) -> Result<Json<PlayerInventory>, AdminPlayerError> {
 	let db = &state.database;
 	let player = find_player(db, uuid).await?;
@@ -114,8 +136,12 @@ pub(super) async fn endpoint(
 				expires_at: owned.expires_at,
 				transaction_id: owned.transaction_id,
 				transaction_line_id: owned.transaction_line_id,
+				cover_url: None,
+				preview_url: None,
 				group_id: cosmetic.group_id,
 				variant_order: cosmetic.variant_order,
+				cover_asset_id: cosmetic.cover_asset_id,
+				preview_asset_id: cosmetic.preview_asset_id,
 			})
 		})
 		.collect();
@@ -126,6 +152,30 @@ pub(super) async fn endpoint(
 		.into_iter()
 		.map(|group| (group.id, group))
 		.collect();
+
+	// ponytail: groups in memory, as items span rows; one player's inventory stays small.
+	let mut items = page_of(group_variants(variants, groups), page);
+	let asset_ids: Vec<i32> = items
+		.items
+		.iter_mut()
+		.flat_map(OwnedItem::variants)
+		.flat_map(|variant| [variant.cover_asset_id, variant.preview_asset_id])
+		.flatten()
+		.collect();
+	let assets: HashMap<i32, asset::Model> = Asset::find()
+		.filter(asset::Column::Id.is_in(asset_ids))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|asset| (asset.id, asset))
+		.collect();
+	let url = |id: Option<i32>| {
+		CachedAssetInfo::asset_url(id.and_then(|id| assets.get(&id)), &state.s3_public_url)
+	};
+	for variant in items.items.iter_mut().flat_map(OwnedItem::variants) {
+		variant.cover_url = url(variant.cover_asset_id);
+		variant.preview_url = url(variant.preview_asset_id);
+	}
 
 	let equipped = PlayerEquippedCosmetic::find()
 		.filter(player_equipped_cosmetic::Column::PlayerId.eq(player.id))
@@ -154,7 +204,7 @@ pub(super) async fn endpoint(
 	}
 
 	Ok(Json(PlayerInventory {
-		items: group_variants(variants, groups),
+		items,
 		equipped,
 		outfits: outfits
 			.into_iter()
@@ -227,8 +277,12 @@ mod tests {
 			expires_at: None,
 			transaction_id: None,
 			transaction_line_id: None,
+			cover_url: None,
+			preview_url: None,
 			group_id,
 			variant_order: order,
+			cover_asset_id: None,
+			preview_asset_id: None,
 		}
 	}
 

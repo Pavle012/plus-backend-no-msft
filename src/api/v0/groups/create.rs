@@ -32,7 +32,7 @@ use crate::{
 		v0::{
 			account::TokenAccess,
 			groups::{
-				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, find_user_by_uuid,
+				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, find_user_by_uuid, is_special,
 				load_group, member_ids, require_membership,
 			},
 			social::{are_friends, is_blocked_either_way},
@@ -203,8 +203,7 @@ pub(crate) async fn summarize(
 		.one(&state.database)
 		.await?;
 
-	let special =
-		group.kind == GroupKind::Group && group.owner_id.is_none() && group.name.is_none();
+	let special = is_special(&group);
 	let mut unread = false;
 	let mut awaiting_reply = false;
 	let last_message = match last_message {

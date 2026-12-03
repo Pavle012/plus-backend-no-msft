@@ -7,8 +7,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
 	#[sea_orm(primary_key)]
 	pub id: i32,
-	#[sea_orm(column_type = "Text", unique)]
-	pub provider_subscription_id: String,
+	#[sea_orm(column_type = "Text", nullable, unique)]
+	pub provider_subscription_id: Option<String>,
 	pub player_id: i32,
 	pub bundle_id: Option<i32>,
 	#[sea_orm(column_type = "Text")]

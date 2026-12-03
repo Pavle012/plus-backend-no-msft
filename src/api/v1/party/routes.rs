@@ -413,6 +413,7 @@ mod tests {
 			shared_emote_privacy: SharedEmotePrivacy::Everyone,
 			invite_code: None,
 			first_login_at: None,
+			invite_adjustment: 0,
 		}
 	}
 
