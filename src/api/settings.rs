@@ -27,12 +27,15 @@ pub(crate) struct Settings {
 	pub(crate) chat: Chat,
 	pub(crate) outfits: Outfits,
 	pub(crate) referrals: Referrals,
+	pub(crate) perf: Perf,
 }
 
 /// What players may sync and share. Served to every player.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub(crate) struct ClusterSharing {
+	/// Off turns every sync and share request away.
+	pub(crate) enabled: bool,
 	/// The largest a single instance may be.
 	pub(crate) max_payload_bytes: u64,
 	/// Everything a player syncs and shares, together.
@@ -55,6 +58,7 @@ pub(crate) struct ClusterSharing {
 impl Default for ClusterSharing {
 	fn default() -> Self {
 		Self {
+			enabled: false,
 			max_payload_bytes: 50 * 1024 * 1024,
 			max_account_bytes: 12 * 1024 * 1024 * 1024 / 10,
 			max_synced_instances: 2,
@@ -116,6 +120,21 @@ impl Default for Referrals {
 	fn default() -> Self {
 		Self {
 			redeem_window_secs: 3 * DAY_SECS,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Perf {
+	/// Off drops uploaded performance profiles unread.
+	pub(crate) profiles_enabled: bool,
+}
+
+impl Default for Perf {
+	fn default() -> Self {
+		Self {
+			profiles_enabled: true,
 		}
 	}
 }
@@ -290,6 +309,21 @@ mod tests {
 	}
 
 	#[test]
+	fn sync_starts_off_and_toggles() {
+		let defaults = Settings::default();
+		assert!(!defaults.cluster_sharing.enabled);
+		assert!(defaults.perf.profiles_enabled);
+
+		let settings = patched(
+			&defaults,
+			json!({ "cluster_sharing": { "enabled": true }, "perf": { "profiles_enabled": false } }),
+		)
+		.expect("valid patch");
+		assert!(settings.cluster_sharing.enabled);
+		assert!(!settings.perf.profiles_enabled);
+	}
+
+	#[test]
 	fn invalid_patches_are_refused() {
 		let defaults = Settings::default();
 		for patch in [
@@ -301,6 +335,7 @@ mod tests {
 			json!({ "chat": { "special_chat_cooldown_secs": u64::MAX } }),
 			json!({ "outfits": { "max_outfits": "lots" } }),
 			json!({ "referrals": { "redeem_window_secs": u64::MAX } }),
+			json!({ "cluster_sharing": { "enabled": 1 } }),
 		] {
 			assert!(patched(&defaults, patch.clone()).is_err(), "{patch}");
 		}

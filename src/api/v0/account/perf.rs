@@ -358,7 +358,7 @@ async fn profile_endpoint(
 	Query(query): Query<ProfileQuery>,
 	body: Bytes,
 ) -> Result<NoContent, PerfError> {
-	if client != ClientKind::Game {
+	if client != ClientKind::Game || !state.settings.get().perf.profiles_enabled {
 		return Ok(NoContent);
 	}
 	let storage = state.oneclient_sync.as_ref().ok_or(PerfError::Unavailable)?;
