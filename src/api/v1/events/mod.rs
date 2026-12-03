@@ -377,6 +377,7 @@ async fn active(
 		.map(|claim| Ok(((claim.event_id, claim.slot), from_value(claim.granted)?)))
 		.collect::<Result<_, EventError>>()?;
 
+	let mut lifetime = HashMap::new();
 	let mut views = Vec::with_capacity(events.len());
 	for event in events {
 		let config: EventConfig = from_value(event.config)?;
@@ -391,8 +392,14 @@ async fn active(
 			let window = (status == SlotStatus::Claimable).then_some((slot.opens_at, now));
 			slots.push(SlotView {
 				reward: (status != SlotStatus::Upcoming).then(|| slot.reward.clone()),
-				requirements: progress(&state.database, player.id, slot.requirements, window)
-					.await?,
+				requirements: progress(
+					&state.database,
+					player.id,
+					slot.requirements,
+					window,
+					&mut lifetime,
+				)
+				.await?,
 				slot: slot.key,
 				opens_at: slot.opens_at,
 				closes_at: slot.closes_at,
@@ -443,7 +450,8 @@ async fn claim(
 		SlotStatus::Claimable | SlotStatus::Claimed => {}
 	}
 	let window = Some((slot.opens_at, now));
-	let progress = progress(&state.database, player.id, slot.requirements, window).await?;
+	let progress =
+		progress(&state.database, player.id, slot.requirements, window, &mut HashMap::new()).await?;
 	if !progress.iter().all(|requirement| requirement.met) {
 		return Err(EventError::RequirementsNotMet);
 	}

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::TimeDelta;
 use entities::{
 	friend_referral, game_sessions, group_messages, linked_account, play_session, prelude::*, relationships,
@@ -22,9 +24,9 @@ pub(super) struct Requirement {
 }
 
 /// What a requirement counts. New kinds of requirement are new variants.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Measure {
+pub(super) enum Measure {
 	/// Seconds in game; the launcher does not count.
 	Playtime,
 	/// Messages sent in DMs, groups or parties.
@@ -42,12 +44,21 @@ enum Measure {
 	LinkedAccount { provider: LinkProvider },
 }
 
+impl Measure {
+	fn lifetime(&self) -> bool {
+		match self {
+			Self::Friends | Self::TotalReferrals | Self::LinkedAccount { .. } => true,
+			Self::Playtime | Self::ChatMessages | Self::Referrals | Self::HostWorld => false,
+		}
+	}
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct Progress {
 	#[serde(flatten)]
 	requirement: Requirement,
-	/// Where the player is, in the same unit as `target`. Null unless the
-	/// reward is open and unclaimed.
+	/// Where the player is, in the same unit as `target`. Null for activity
+	/// counted since the reward opened, unless it is open and unclaimed.
 	current: Option<u32>,
 	pub(super) met: bool,
 }
@@ -67,11 +78,10 @@ impl Requirement {
 		&self,
 		db: &impl ConnectionTrait,
 		player_id: i32,
-		from: DateTimeWithTimeZone,
-		to: DateTimeWithTimeZone,
-	) -> Result<u32, DbErr> {
-		match &self.measure {
-			Measure::Playtime => {
+		window: Option<(DateTimeWithTimeZone, DateTimeWithTimeZone)>,
+	) -> Result<Option<u32>, DbErr> {
+		let current = match (&self.measure, window) {
+			(Measure::Playtime, Some((from, to))) => {
 				let sessions = PlaySession::find()
 					.filter(play_session::Column::PlayerId.eq(player_id))
 					.filter(play_session::Column::StartedAt.lt(to))
@@ -82,7 +92,7 @@ impl Requirement {
 					)
 					.all(db)
 					.await?;
-				Ok(seconds(
+				seconds(
 					sessions
 						.into_iter()
 						.map(|session| {
@@ -91,25 +101,25 @@ impl Requirement {
 						.collect(),
 					from,
 					to,
-				))
+				)
 			}
-			Measure::HostWorld => {
+			(Measure::HostWorld, Some((from, to))) => {
 				let sessions = GameSessions::find()
 					.filter(game_sessions::Column::HostId.eq(player_id))
 					.filter(game_sessions::Column::CreatedAt.lt(to))
 					.filter(game_sessions::Column::ExpiresAt.gt(from))
 					.all(db)
 					.await?;
-				Ok(seconds(
+				seconds(
 					sessions
 						.into_iter()
 						.map(|session| (session.created_at, session.expires_at))
 						.collect(),
 					from,
 					to,
-				))
+				)
 			}
-			Measure::ChatMessages => Ok(count(
+			(Measure::ChatMessages, Some((from, to))) => count(
 				GroupMessages::find()
 					.filter(group_messages::Column::SenderId.eq(player_id))
 					.filter(group_messages::Column::SentAt.gte(from))
@@ -118,8 +128,8 @@ impl Requirement {
 					.filter(group_messages::Column::SentById.is_null())
 					.count(db)
 					.await?,
-			)),
-			Measure::Friends => Ok(count(
+			),
+			(Measure::Friends, _) => count(
 				Relationships::find()
 					.filter(
 						Condition::any()
@@ -128,40 +138,52 @@ impl Requirement {
 					)
 					.count(db)
 					.await?,
-			)),
-			Measure::Referrals => Ok(count(
+			),
+			(Measure::Referrals, Some((from, to))) => count(
 				FriendReferral::find()
 					.filter(friend_referral::Column::ReferrerId.eq(player_id))
 					.filter(friend_referral::Column::CreatedAt.gte(from))
 					.filter(friend_referral::Column::CreatedAt.lt(to))
 					.count(db)
 					.await?,
-			)),
-			Measure::TotalReferrals => Ok(count(invite_count(db, player_id).await?)),
-			Measure::LinkedAccount { provider } => Ok(count(
+			),
+			(Measure::TotalReferrals, _) => count(invite_count(db, player_id).await?),
+			(Measure::LinkedAccount { provider }, _) => count(
 				LinkedAccount::find()
 					.filter(linked_account::Column::UserId.eq(player_id))
 					.filter(linked_account::Column::Provider.eq(provider.clone()))
 					.count(db)
 					.await?,
-			)),
-		}
+			),
+			(_, None) => return Ok(None),
+		};
+
+		Ok(Some(current))
 	}
 }
 
-/// Each requirement with the player's progress, measured between `from` and
-/// `to` when a window is given.
+/// Each requirement with the player's progress. Activity since the reward
+/// opened is measured between `from` and `to`, so only when a window is given.
 pub(super) async fn progress(
 	db: &impl ConnectionTrait,
 	player_id: i32,
 	requirements: &[Requirement],
 	window: Option<(DateTimeWithTimeZone, DateTimeWithTimeZone)>,
+	lifetime: &mut HashMap<Measure, u32>,
 ) -> Result<Vec<Progress>, DbErr> {
 	let mut progress = Vec::with_capacity(requirements.len());
 	for requirement in requirements {
-		let current = match window {
-			Some((from, to)) => Some(requirement.current(db, player_id, from, to).await?),
-			None => None,
+		let current = match lifetime.get(&requirement.measure) {
+			Some(&current) => Some(current),
+			None => {
+				let current = requirement.current(db, player_id, window).await?;
+				if let Some(current) = current
+					&& requirement.measure.lifetime()
+				{
+					lifetime.insert(requirement.measure.clone(), current);
+				}
+				current
+			}
 		};
 		progress.push(Progress {
 			requirement: requirement.clone(),
