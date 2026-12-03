@@ -7,7 +7,6 @@ use std::time::Duration;
 use aide::axum::ApiRouter;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{DecodingKey, EncodingKey};
-use moka::future::Cache;
 use rsa::{
 	RsaPrivateKey, RsaPublicKey,
 	pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey},
@@ -16,9 +15,10 @@ use rsa::{
 use sea_orm::DatabaseConnection;
 use uuid::Uuid;
 
-use crate::api::ApiState;
+use crate::{api::ApiState, utils::pending_codes::PendingCodes};
 
 const AUTH_CODE_TTL: Duration = Duration::from_secs(5 * 60);
+const AUTH_CODES_PER_USER: usize = 3;
 const TOKEN_TTL_SECS: i64 = 10 * 60;
 
 #[derive(Clone)]
@@ -93,8 +93,8 @@ pub(crate) async fn load_or_generate_signing_key(db: &DatabaseConnection) -> Oid
 	OidcSigningKey::from_private_key(kid, &private_key)
 }
 
-pub(crate) fn new_authorization_code_cache() -> Cache<String, AuthorizationCode> {
-	Cache::builder().time_to_live(AUTH_CODE_TTL).build()
+pub(crate) fn new_authorization_code_cache() -> PendingCodes<AuthorizationCode> {
+	PendingCodes::new(AUTH_CODE_TTL, AUTH_CODES_PER_USER)
 }
 
 #[derive(Debug, Clone)]

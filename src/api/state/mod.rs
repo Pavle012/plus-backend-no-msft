@@ -57,7 +57,7 @@ use crate::{
 	commands::ServeArgs,
 	paynow::PayNowClient,
 	store::pricing::RegionCache,
-	utils::debounce::Debouncer,
+	utils::{debounce::Debouncer, pending_codes::PendingCodes},
 };
 
 /// How long to wait for a free database connection before giving up.
@@ -144,12 +144,12 @@ pub(super) struct ApiState {
 	pub(super) status_limit: RateLimiter<i32>,
 	pub(super) oidc_issuer: String,
 	pub(super) oidc_signing_key: Arc<OidcSigningKey>,
-	pub(super) oidc_codes: Cache<String, AuthorizationCode>,
+	pub(super) oidc_codes: PendingCodes<AuthorizationCode>,
 	pub(super) special_chat_targets: Vec<Uuid>,
 	pub(super) special_chat_auto_reply: Option<String>,
 	pub(super) support: Option<SupportConfig>,
 	pub(super) discord: Option<DiscordOAuth>,
-	pub(super) link_states: Cache<String, i32>,
+	pub(super) link_states: PendingCodes<i32>,
 	pub(super) oneclient_sync: Option<SyncStorage>,
 	pub(super) settings: SharedSettings,
 	pub(super) instrumentation: Instrumentation,
