@@ -7,7 +7,7 @@ mod perf_regression;
 mod persistence;
 mod realtime;
 
-use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::IpAddr, ops::Deref, sync::Arc, time::Duration};
 
 use entities::prelude::*;
 use migrations::{Migrator, MigratorTrait};
@@ -118,7 +118,18 @@ const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = "PolyPlus Backend";
 
 #[derive(Debug, Clone)]
-pub(super) struct ApiState {
+pub(super) struct ApiState(Arc<ApiStateInner>);
+
+impl Deref for ApiState {
+	type Target = ApiStateInner;
+
+	fn deref(&self) -> &ApiStateInner {
+		&self.0
+	}
+}
+
+#[derive(Debug)]
+pub(super) struct ApiStateInner {
 	pub(super) paynow: PayNowApiState,
 	pub(super) database: DatabaseConnection,
 	pub(super) client: Client,
@@ -242,7 +253,7 @@ impl ApiState {
 			perf_regression::spawn_profile_prune(database.clone(), storage.clone());
 		}
 
-		ApiState {
+		ApiState(Arc::new(ApiStateInner {
 			paynow: PayNowApiState::new(args),
 			client: build_http_client(),
 			asset_client: build_asset_client(),
@@ -396,7 +407,7 @@ impl ApiState {
 			s3_bucket,
 			database,
 			catalog_updates,
-		}
+		}))
 	}
 
 	pub(super) async fn refresh_asset_cache(
@@ -447,6 +458,8 @@ async fn connect_database(database_url: &str) -> DatabaseConnection {
 
 		opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
 		opts.max_connections(DATABASE_MAX_CONNECTIONS);
+		// sqlx already pings every connection as it returns to the pool.
+		opts.test_before_acquire(false);
 		opts.sqlx_logging(false);
 
 		opts

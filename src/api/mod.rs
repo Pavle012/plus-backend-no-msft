@@ -26,7 +26,9 @@ use axum::{
 };
 use schemars::{JsonSchema, schema_for};
 use tokio::net::TcpListener;
-use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+	CompressionLevel, compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer,
+};
 
 use crate::{
 	api::{
@@ -39,6 +41,8 @@ use crate::{
 };
 
 pub(crate) const INTERNAL_MESSAGE: &str = "Internal server error";
+/// Brotli's own default is 11, its slowest level.
+const COMPRESSION_QUALITY: i32 = 4;
 
 /// Turns an error into a response, logging rather than exposing the error
 /// message whenever the status is a server error.
@@ -194,7 +198,7 @@ pub(crate) async fn start(args: ServeArgs) {
 		))
 		.layer(Extension(args.client_ip_source))
 		.layer(TraceLayer::new_for_http())
-		.layer(CompressionLayer::new())
+		.layer(CompressionLayer::new().quality(CompressionLevel::Precise(COMPRESSION_QUALITY)))
 		.layer(
 			CorsLayer::new()
 				.allow_origin(args.cors_origins)
