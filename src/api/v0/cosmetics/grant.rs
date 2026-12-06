@@ -108,11 +108,16 @@ pub(in crate::api) async fn grant_cosmetics(
 	ids.sort_unstable();
 
 	if !ids.is_empty() {
+		let mut player_ids = Vec::with_capacity(players.len());
 		for &player_uuid in &players {
-			let player = User::get_or_create(&txn, player_uuid).await?;
+			player_ids.push(User::get_or_create(&txn, player_uuid).await?.id);
+		}
+		player_ids.sort_unstable();
+		ownership::lock_players(&txn, player_ids.iter().copied()).await?;
+		for player_id in player_ids {
 			record_grant(
 				&txn,
-				player.id,
+				player_id,
 				&ids,
 				TransactionProvider::AdminGrant,
 				json!({ "reason": "admin_grant" }),
@@ -160,6 +165,7 @@ pub(in crate::api) async fn revoke_cosmetics(
 			.await?
 	};
 
+	ownership::lock_players(&txn, found.iter().map(|player| player.id)).await?;
 	let mut removed = HashMap::new();
 	for player in found {
 		OwnershipGrant::update_many()

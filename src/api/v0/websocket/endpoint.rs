@@ -1369,7 +1369,7 @@ async fn send_to_connections_of(
 
 /// Takes revoked cosmetics off whoever has them equipped, both in the live
 /// state watchers see and in the database.
-pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Vec<i32>>) {
+pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Vec<i32>>) -> bool {
 	use entities::{player_equipped_cosmetic, prelude::*, user};
 	use sea_orm::Condition;
 
@@ -1432,6 +1432,7 @@ pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Ve
 		)
 	}
 	.await;
+	let saved = persisted.is_ok();
 	match persisted {
 		Ok(rows) => cleared.extend(rows),
 		Err(error) => warn!("Unable to unequip revoked cosmetics: {error}"),
@@ -1449,6 +1450,7 @@ pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Ve
 	drop(updates);
 
 	refresh_bonuses(state, revoked.keys().copied()).await;
+	saved
 }
 
 pub(crate) async fn change_allowed_slots<T, E>(

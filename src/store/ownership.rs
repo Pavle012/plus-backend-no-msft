@@ -12,7 +12,7 @@ use entities::{
 	ownership_grant, player_owned_cosmetic, prelude::*,
 	sea_orm_active_enums::TransactionProvider,
 };
-use sea_orm::{ActiveValue, DbErr, QueryOrder as _, Set, prelude::*};
+use sea_orm::{ActiveValue, DbErr, QueryOrder as _, QuerySelect as _, Set, Statement, prelude::*};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Held {
@@ -113,6 +113,7 @@ pub(crate) async fn record(
 		return Ok(());
 	}
 
+	lock_players(db, [player_id]).await?;
 	let (days, ends_at) = term.columns();
 	OwnershipGrant::insert_many(cosmetic_ids.iter().map(|&cosmetic_id| {
 		ownership_grant::ActiveModel {
@@ -144,12 +145,40 @@ pub(crate) async fn set_lines_active(
 		return Ok(Vec::new());
 	}
 
+	let players = OwnershipGrant::find()
+		.select_only()
+		.column(ownership_grant::Column::PlayerId)
+		.distinct()
+		.filter(ownership_grant::Column::TransactionLineId.is_in(line_ids.to_vec()))
+		.into_tuple::<i32>()
+		.all(db)
+		.await?;
+	lock_players(db, players).await?;
+
 	OwnershipGrant::update_many()
 		.col_expr(ownership_grant::Column::Active, Expr::value(active))
 		.filter(ownership_grant::Column::TransactionLineId.is_in(line_ids.to_vec()))
 		.filter(ownership_grant::Column::Active.eq(!active))
 		.exec_with_returning(db)
 		.await
+}
+
+pub(crate) async fn lock_players(
+	db: &impl ConnectionTrait,
+	player_ids: impl IntoIterator<Item = i32>,
+) -> Result<(), DbErr> {
+	let mut ids: Vec<i32> = player_ids.into_iter().collect();
+	ids.sort_unstable();
+	ids.dedup();
+	for id in ids {
+		db.execute(Statement::from_sql_and_values(
+			db.get_database_backend(),
+			"SELECT pg_advisory_xact_lock(hashtext('player_ownership'), $1)",
+			[id.into()],
+		))
+		.await?;
+	}
+	Ok(())
 }
 
 /// Brings `player_owned_cosmetic` in line with the player's active grants.
@@ -167,6 +196,7 @@ pub(crate) async fn settle(
 	if ids.is_empty() {
 		return Ok(HashMap::new());
 	}
+	lock_players(db, [player_id]).await?;
 
 	let mut grants: HashMap<i32, Vec<ownership_grant::Model>> = HashMap::new();
 	for grant in OwnershipGrant::find()

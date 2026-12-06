@@ -12,6 +12,17 @@ pub struct Model {
 	#[sea_orm(column_type = "JsonBinary")]
 	pub granted: Json,
 	pub redeemed_at: DateTimeWithTimeZone,
+	pub group_id: Option<i32>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub country: Option<String>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub client_version: Option<String>,
+	pub in_game: Option<bool>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub ip_hash: Option<String>,
+	pub revoked_at: Option<DateTimeWithTimeZone>,
+	pub revoked_by: Option<i32>,
+	pub revoke_pending: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

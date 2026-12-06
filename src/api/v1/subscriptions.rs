@@ -432,6 +432,7 @@ async fn end_staff_grant(
 ) -> Result<subscription::Model, SubscriptionError> {
 	let player_id = row.player_id;
 	let txn = state.database.begin().await?;
+	ownership::lock_players(&txn, [player_id]).await?;
 	let moved = OwnershipGrant::update_many()
 		.col_expr(ownership_grant::Column::Active, Expr::value(false))
 		.filter(ownership_grant::Column::PlayerId.eq(player_id))

@@ -139,6 +139,8 @@ pub(crate) async fn start(args: ServeArgs) {
 	v0::sessions::spawn_session_sweeper(state.clone());
 	v0::bonuses::spawn_window_refresh(state.clone());
 	v1::spawn_expiry_sweeper(state.clone());
+	v1::resume_gift_code_generation(state.database.clone());
+	v1::spawn_gift_code_revoke_sweeper(state.clone());
 	v1::spawn_sync_sweeper(state.clone());
 	v1::party::spawn_invite_sweeper(state.clone());
 	v1::party::spawn_offline_sweep(state.clone());
@@ -213,6 +215,10 @@ pub(crate) async fn start(args: ServeArgs) {
 					header::AUTHORIZATION,
 					header::CONTENT_TYPE,
 					HeaderName::from_static(v0::groups::ACT_AS_HEADER),
+				])
+				.expose_headers([
+					header::CONTENT_DISPOSITION,
+					v1::GIFT_CODES_SKIPPED_HEADER,
 				])
 				// The dashboard's session cookie.
 				.allow_credentials(true),

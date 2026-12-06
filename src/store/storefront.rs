@@ -13,8 +13,9 @@ use entities::{
 	product_region_price, tags, tags_cosmetic,
 };
 use sea_orm::{
-	ActiveModelTrait as _, ActiveValue, ColumnTrait as _, DbErr, EntityTrait,
-	QueryFilter as _, Set, prelude::*, sea_query::OnConflict,
+	ActiveModelTrait as _, ActiveValue, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait,
+	QueryFilter as _, QuerySelect as _, Set, TransactionTrait as _, prelude::*,
+	sea_query::OnConflict,
 };
 use tracing::{debug, warn};
 
@@ -685,6 +686,30 @@ pub(crate) async fn push_discount(
 	Ok(Some(pushed))
 }
 
+pub(crate) async fn push_locked(
+	db: &DatabaseConnection,
+	client: &PayNowClient,
+	discount_id: i32,
+	previous: Option<&discount::Model>,
+) -> Result<Option<discount::Model>, SyncError> {
+	let txn = db.begin().await?;
+	let Some(current) = Discount::find_by_id(discount_id)
+		.lock_exclusive()
+		.one(&txn)
+		.await?
+	else {
+		return Ok(None);
+	};
+	let targets = crate::store::pricing::targets_by_discount(&txn, std::slice::from_ref(&current))
+		.await?
+		.remove(&discount_id)
+		.unwrap_or_default();
+	let previous = previous.cloned().unwrap_or_else(|| current.clone());
+	let stored = push_and_store(&txn, client, Some(&previous), current, &targets).await?;
+	txn.commit().await?;
+	Ok(Some(stored))
+}
+
 /// `push_discount`, then stores the id it comes back with.
 pub(crate) async fn push_and_store(
 	db: &impl ConnectionTrait,
@@ -706,20 +731,13 @@ pub(crate) async fn push_and_store(
 /// Re-pushes the discounts that targeted a just-deleted collection, then
 /// deletes the PayNow tag that stood in for it.
 pub(crate) async fn collection_deleted(
-	db: &impl ConnectionTrait,
+	db: &DatabaseConnection,
 	client: &PayNowClient,
 	collection_id: i32,
 	discount_ids: &[i32],
 ) -> Result<(), SyncError> {
-	let discounts = Discount::find()
-		.filter(discount::Column::Id.is_in(discount_ids.to_vec()))
-		.all(db)
-		.await?;
-	let mut targets = crate::store::pricing::targets_by_discount(db, &discounts).await?;
-	for discount in discounts {
-		let own = targets.remove(&discount.id).unwrap_or_default();
-		let previous = discount.clone();
-		push_and_store(db, client, Some(&previous), discount, &own).await?;
+	for &discount_id in discount_ids {
+		push_locked(db, client, discount_id, None).await?;
 	}
 
 	let slug = catalog::collection_slug(collection_id);

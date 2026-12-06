@@ -58,6 +58,13 @@ pub(super) struct GrantContext<'a> {
 	pub completed_at: DateTime<Utc>,
 }
 
+fn recipient_of(line: &OrderLine, buyer: Uuid) -> Uuid {
+	line.gift_to_customer
+		.as_ref()
+		.and_then(|customer| customer.uuid())
+		.unwrap_or(buyer)
+}
+
 /// Lines already recorded are skipped, so a redelivery is a no-op.
 pub(super) async fn grant_lines(
 	txn: &impl ConnectionTrait,
@@ -66,12 +73,14 @@ pub(super) async fn grant_lines(
 ) -> Result<Grants, DbErr> {
 	let mut grants = Grants::new();
 
+	let mut recipients = Vec::with_capacity(lines.len());
 	for line in lines {
-		let recipient_uuid = line
-			.gift_to_customer
-			.as_ref()
-			.and_then(|customer| customer.uuid())
-			.unwrap_or(context.player);
+		recipients.push(User::get_or_create(txn, recipient_of(line, context.player)).await?.id);
+	}
+	ownership::lock_players(txn, recipients).await?;
+
+	for line in lines {
+		let recipient_uuid = recipient_of(line, context.player);
 		let recipient = User::get_or_create(txn, recipient_uuid).await?;
 
 		let product =
@@ -299,6 +308,7 @@ async fn settle_moved(
 		cosmetics_by_id(txn, moved.iter().map(|grant| grant.cosmetic_id).collect()).await?;
 	let uuids = uuids_by_id(txn, by_player.keys().copied().collect()).await?;
 
+	ownership::lock_players(txn, by_player.keys().copied()).await?;
 	let mut grants = Grants::new();
 	for (player_id, moved) in by_player {
 		let ids: Vec<i32> = moved.iter().map(|grant| grant.cosmetic_id).collect();

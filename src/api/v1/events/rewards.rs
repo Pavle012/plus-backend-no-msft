@@ -19,11 +19,12 @@ use crate::{
 	api::{
 		ApiState,
 		v0::cosmetics::grant::{grant_in, notify},
-		v1::discounts::{
-			DiscountBody, enabled_by_default, insert, mirror, validate as validate_discount,
-		},
+		v1::discounts::{DiscountBody, enabled_by_default, insert, validate as validate_discount},
 	},
-	store::pricing::{Targets, normalise_code},
+	store::{
+		pricing::{Targets, normalise_code},
+		storefront::{SyncError, push_locked},
+	},
 	utils::{
 		code::{CODE_ALPHABET, random_code},
 		validation::valid_http_url,
@@ -246,18 +247,18 @@ pub(super) async fn deliver(
 		) => {
 			notify(state, player_uuid, cosmetic_ids, emote_ids, false).await;
 		}
-		(Reward::Coupon(coupon), Granted::Coupon { discount_id, .. }) => {
-			let mirrored = match Discount::find_by_id(*discount_id).one(&state.database).await {
-				Ok(Some(model)) => mirror(state, None, model, &coupon.targets).await.err(),
-				Ok(None) => None,
-				Err(error) => Some(error.into()),
-			};
-			if let Some(error) = mirrored {
+		(Reward::Coupon(_), Granted::Coupon { discount_id, .. }) => {
+			if let Err(error) = push_coupon(state, *discount_id).await {
 				warn!(%error, discount_id, "event coupon not mirrored to PayNow");
 			}
 		}
 		_ => {}
 	}
+}
+
+pub(super) async fn push_coupon(state: &ApiState, discount_id: i32) -> Result<(), SyncError> {
+	push_locked(&state.database, &state.paynow.client, discount_id, None).await?;
+	Ok(())
 }
 
 /// `PREFIX-` then the discount id in the code alphabet, then a random tail

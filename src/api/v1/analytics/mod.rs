@@ -5,6 +5,7 @@ mod countries;
 mod daily;
 mod engagement;
 mod events;
+mod gift_codes;
 mod health;
 mod linked_accounts;
 mod links;
@@ -303,6 +304,17 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/analytics/reward-events/{id}",
 			get_with(events::event_endpoint, events::event_doc),
+		)
+		.api_route(
+			"/analytics/gift-codes",
+			get_with(gift_codes::gift_codes_endpoint, gift_codes::gift_codes_doc),
+		)
+		.api_route(
+			"/analytics/gift-codes/groups/{id}",
+			get_with(
+				gift_codes::gift_code_group_endpoint,
+				gift_codes::gift_code_group_doc,
+			),
 		)
 		.api_route("/analytics/links", get_with(links::links_endpoint, links::links_doc))
 		.api_route(

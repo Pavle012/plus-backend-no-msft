@@ -429,7 +429,7 @@ fn filtered(filter: &ListFilter, now: DateTimeWithTimeZone) -> Select<Discount> 
 	query
 }
 
-fn escape_like(text: &str) -> String {
+pub(crate) fn escape_like(text: &str) -> String {
 	text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
@@ -516,7 +516,7 @@ async fn create(
 	let model = insert(&txn, &body, code).await?;
 	txn.commit().await?;
 
-	let model = mirror(&state, None, model, &body.targets).await?;
+	let model = mirror(&state, None, model).await?;
 	Ok(Json(view(model, body.targets)))
 }
 
@@ -557,7 +557,7 @@ async fn update(
 
 	txn.commit().await?;
 
-	let model = mirror(&state, Some(&previous), model, &body.targets).await?;
+	let model = mirror(&state, Some(&previous), model).await?;
 	Ok(Json(view(model, body.targets)))
 }
 
@@ -586,16 +586,12 @@ pub(super) async fn mirror(
 	state: &ApiState,
 	previous: Option<&discount::Model>,
 	model: discount::Model,
-	targets: &Targets,
 ) -> Result<discount::Model, DiscountError> {
-	Ok(storefront::push_and_store(
-		&state.database,
-		&state.paynow.client,
-		previous,
-		model,
-		targets,
+	Ok(
+		storefront::push_locked(&state.database, &state.paynow.client, model.id, previous)
+			.await?
+			.unwrap_or(model),
 	)
-	.await?)
 }
 
 pub(super) async fn insert(

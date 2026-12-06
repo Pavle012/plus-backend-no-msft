@@ -9,3 +9,10 @@ pub(crate) fn random_code(length: usize) -> String {
 		.map(|_| char::from(CODE_ALPHABET[random_range(0..CODE_ALPHABET.len())]))
 		.collect()
 }
+
+pub(crate) fn prefixed_code(prefix: Option<&str>, length: usize) -> String {
+	match prefix {
+		Some(prefix) => format!("{prefix}-{}", random_code(length)),
+		None => random_code(length),
+	}
+}
