@@ -32,10 +32,10 @@ use crate::{
 	api::{
 		ApiState, error_response,
 		permissions::{Require, perm},
-		v0::websocket::{send_to_owner, structs::ClientBoundPacket, unequip_revoked},
+		v0::websocket::{send_to_owner_connections, structs::ClientBoundPacket, unequip_revoked},
 	},
 	database::{DatabaseUserExt, record_ownership_events},
-	ownership::{self, Settled},
+	store::ownership::{self, Settled, Term},
 };
 
 const MAX_PLAYERS: usize = 500;
@@ -84,7 +84,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::GRANT_COSMETICS }>,
+	_auth: Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<StatusCode, GrantError> {
 	grant_cosmetics(&state, &[body.player], &[body.cosmetic_id]).await?;
@@ -108,9 +108,21 @@ pub(in crate::api) async fn grant_cosmetics(
 	ids.sort_unstable();
 
 	if !ids.is_empty() {
+		let mut player_ids = Vec::with_capacity(players.len());
 		for &player_uuid in &players {
-			let player = User::get_or_create(&txn, player_uuid).await?;
-			record_grant(&txn, player.id, &ids, json!({ "reason": "admin_grant" })).await?;
+			player_ids.push(User::get_or_create(&txn, player_uuid).await?.id);
+		}
+		player_ids.sort_unstable();
+		ownership::lock_players(&txn, player_ids.iter().copied()).await?;
+		for player_id in player_ids {
+			record_grant(
+				&txn,
+				player_id,
+				&ids,
+				TransactionProvider::AdminGrant,
+				json!({ "reason": "admin_grant" }),
+			)
+			.await?;
 		}
 	}
 
@@ -153,6 +165,7 @@ pub(in crate::api) async fn revoke_cosmetics(
 			.await?
 	};
 
+	ownership::lock_players(&txn, found.iter().map(|player| player.id)).await?;
 	let mut removed = HashMap::new();
 	for player in found {
 		OwnershipGrant::update_many()
@@ -214,11 +227,12 @@ pub(in crate::api) async fn grant_in(
 	txn: &DatabaseTransaction,
 	player_id: i32,
 	cosmetic_id: i32,
+	provider: TransactionProvider,
 	metadata: Value,
 ) -> Result<(Vec<i32>, Vec<i32>), GrantError> {
 	let cosmetics = expand_groups(txn, &[cosmetic_id]).await?;
 	let ids: Vec<i32> = cosmetics.iter().map(|cosmetic| cosmetic.id).collect();
-	record_grant(txn, player_id, &ids, metadata).await?;
+	record_grant(txn, player_id, &ids, provider, metadata).await?;
 	Ok(split_emotes(cosmetics.iter()))
 }
 
@@ -226,11 +240,12 @@ async fn record_grant(
 	txn: &impl ConnectionTrait,
 	player_id: i32,
 	ids: &[i32],
+	provider: TransactionProvider,
 	metadata: Value,
 ) -> Result<(), DbErr> {
 	let transaction = transaction::ActiveModel {
 		player_id: Set(player_id),
-		provider: Set(TransactionProvider::AdminGrant),
+		provider: Set(provider.clone()),
 		provider_transaction_id: Set(None),
 		status: Set(TransactionStatus::Completed),
 		raw_metadata: Set(metadata),
@@ -244,10 +259,10 @@ async fn record_grant(
 		txn,
 		player_id,
 		ids,
-		TransactionProvider::AdminGrant,
+		provider.clone(),
 		Some(transaction.id),
 		None,
-		None,
+		Term::Permanent,
 	)
 	.await?;
 	ownership::settle(txn, player_id, ids).await?;
@@ -257,7 +272,7 @@ async fn record_grant(
 		player_id,
 		ids,
 		OwnershipEventKind::Granted,
-		TransactionProvider::AdminGrant,
+		provider,
 		Some(transaction.id),
 		None,
 		None,
@@ -307,7 +322,7 @@ async fn expand_groups(
 	Ok(cosmetics.into_values().collect())
 }
 
-fn split_emotes<'a>(cosmetics: impl Iterator<Item = &'a cosmetic::Model>) -> (Vec<i32>, Vec<i32>) {
+pub(in crate::api) fn split_emotes<'a>(cosmetics: impl Iterator<Item = &'a cosmetic::Model>) -> (Vec<i32>, Vec<i32>) {
 	let (emotes, cosmetics): (Vec<_>, Vec<_>) =
 		cosmetics.partition(|cosmetic| matches!(cosmetic.r#type, CosmeticType::Emote));
 	(
@@ -323,11 +338,13 @@ pub(in crate::api) async fn notify(
 	emote_ids: &[i32],
 	revoked: bool,
 ) {
-	send_to_owner(state, player, || ClientBoundPacket::OwnershipUpdated {
-		player,
-		cosmetic_ids: cosmetic_ids.to_vec(),
-		emote_ids: emote_ids.to_vec(),
-		revoked,
+	send_to_owner_connections(&state.realtime, player, || {
+		ClientBoundPacket::OwnershipUpdated {
+			player,
+			cosmetic_ids: cosmetic_ids.to_vec(),
+			emote_ids: emote_ids.to_vec(),
+			revoked,
+		}
 	})
 	.await;
 }

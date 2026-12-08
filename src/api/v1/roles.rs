@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::{
 	OperationIo,
 	axum::{
@@ -12,10 +14,11 @@ use axum::{
 	http::StatusCode,
 	response::IntoResponse,
 };
-use entities::{prelude::*, role, user, user_role};
+use entities::{cosmetic, prelude::*, role, user, user_role};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, SqlErr,
+	ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
+	Set, SqlErr,
 	sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +28,14 @@ use crate::{
 	api::{
 		ApiState,
 		permissions::{self, Require, RequirePlayer, perm},
-		v0::account::AuthenticatedPlayer,
+		v0::{
+			account::AuthenticatedPlayer,
+			cosmetics::{
+				grant::{notify, split_emotes},
+				owned_ids,
+			},
+			websocket::unequip_revoked,
+		},
 	},
 	database::DatabaseUserExt,
 	utils::pagination::{NumberedPage, PageQuery, fetch_page},
@@ -202,6 +212,49 @@ async fn guard(
 	}
 }
 
+fn equips_any(flags: u64) -> bool {
+	flags & perm::EQUIP_ANY_COSMETIC != 0
+}
+
+async fn role_members(state: &ApiState, id: i32) -> Result<Vec<user::Model>, RoleError> {
+	Ok(User::find()
+		.inner_join(UserRole)
+		.filter(user_role::Column::RoleId.eq(id))
+		.all(&state.database)
+		.await?)
+}
+
+/// Reloads each player's wardrobe after `EQUIP_ANY_COSMETIC` may have changed
+/// for them, unequipping what they may no longer wear.
+fn refresh_wardrobes(state: &ApiState, players: Vec<user::Model>) {
+	let state = state.clone();
+	tokio::spawn(async move {
+		for player in players {
+			if let Err(error) = refresh_wardrobe(&state, &player).await {
+				tracing::warn!(player = %player.minecraft_uuid, %error, "Unable to refresh a wardrobe");
+			}
+		}
+	});
+}
+
+async fn refresh_wardrobe(state: &ApiState, player: &user::Model) -> Result<(), DbErr> {
+	let roles = permissions::roles_of(&state.database, player.id).await?;
+	let revoked = !equips_any(permissions::union(&roles));
+
+	let unowned = Cosmetic::find()
+		.filter(cosmetic::Column::Id.not_in_subquery(owned_ids(player.id)))
+		.all(&state.database)
+		.await?;
+	let (cosmetic_ids, emote_ids) = split_emotes(unowned.iter());
+
+	if revoked {
+		let gone = HashMap::from([(player.minecraft_uuid, cosmetic_ids.clone())]);
+		unequip_revoked(state, &gone).await;
+	}
+	notify(state, player.minecraft_uuid, &cosmetic_ids, &emote_ids, revoked).await;
+	Ok(())
+}
+
 async fn find_role(state: &ApiState, id: i32) -> Result<role::Model, RoleError> {
 	Role::find_by_id(id)
 		.one(&state.database)
@@ -286,6 +339,7 @@ async fn update(
 	guard(&state, &actor, existing.position, permissions::flags(&existing)).await?;
 	guard(&state, &actor, body.position, flags).await?;
 
+	let toggled = equips_any(permissions::flags(&existing)) != equips_any(flags);
 	let mut active: role::ActiveModel = existing.into();
 	active.name = Set(body.name);
 	active.color = Set(body.color);
@@ -294,6 +348,10 @@ async fn update(
 	let updated = active.update(&state.database).await.map_err(name_taken)?;
 
 	tracing::info!(id, name = %updated.name, by = %actor.minecraft_uuid, "Updated a role");
+
+	if toggled {
+		refresh_wardrobes(&state, role_members(&state, id).await?);
+	}
 
 	Ok(Json(updated.into()))
 }
@@ -307,7 +365,13 @@ async fn delete(
 	let existing = find_role(&state, id).await?;
 	guard(&state, &actor, existing.position, permissions::flags(&existing)).await?;
 
+	let affected = if equips_any(permissions::flags(&existing)) {
+		role_members(&state, id).await?
+	} else {
+		Vec::new()
+	};
 	Role::delete_by_id(id).exec(&state.database).await?;
+	refresh_wardrobes(&state, affected);
 	tracing::info!(id, name = %existing.name, by = %actor.minecraft_uuid, "Deleted a role");
 
 	Ok(StatusCode::NO_CONTENT)
@@ -383,6 +447,9 @@ async fn assign(
 	.await?;
 
 	tracing::info!(role = %role.name, player = %player.minecraft_uuid, by = %actor.minecraft_uuid, "Assigned a role");
+	if equips_any(permissions::flags(&role)) {
+		refresh_wardrobes(&state, vec![player]);
+	}
 
 	Ok(StatusCode::NO_CONTENT)
 }
@@ -409,6 +476,9 @@ async fn unassign(
 		.exec(&state.database)
 		.await?;
 	tracing::info!(role = %role.name, player = %player.minecraft_uuid, by = %actor.minecraft_uuid, "Unassigned a role");
+	if equips_any(permissions::flags(&role)) {
+		refresh_wardrobes(&state, vec![player]);
+	}
 
 	Ok(StatusCode::NO_CONTENT)
 }

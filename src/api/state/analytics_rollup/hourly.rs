@@ -15,18 +15,18 @@ const SESSION_LOOKBACK_HOURS: i64 = 48;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SessionSpan {
-	player_id: i32,
+	pub(super) player_id: i32,
 	started_at: DateTime<Utc>,
 	ended_at: DateTime<Utc>,
 }
 
 #[derive(Debug)]
 pub(super) struct HourBucket {
-	hour_start: DateTime<Utc>,
+	pub(super) hour_start: DateTime<Utc>,
 	playtime_seconds: i64,
 	active_players: i32,
-	sessions_started: i32,
-	peak_concurrent: i32,
+	pub(super) sessions_started: i32,
+	pub(super) peak_concurrent: i32,
 }
 
 pub(super) async fn session_spans_for_day(

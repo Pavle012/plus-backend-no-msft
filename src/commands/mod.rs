@@ -1,3 +1,4 @@
+pub(crate) mod backfill_orders;
 pub(crate) mod provision;
 
 use std::{net::SocketAddr, path::PathBuf, str::FromStr};
@@ -23,6 +24,30 @@ pub(crate) enum Subcommand {
 	Serve(#[bpaf(external(serve_args))] ServeArgs),
 	#[bpaf(command("provision-paynow"))]
 	ProvisionPaynow(#[bpaf(external(provision_paynow_args))] ProvisionPaynowArgs),
+	/// Re-read every PayNow order to fill in billing, tax and timestamp details
+	/// recorded before they were stored.
+	#[bpaf(command("backfill-orders"))]
+	BackfillOrders(#[bpaf(external(backfill_orders_args))] BackfillOrdersArgs),
+}
+
+#[derive(Clone, Debug, Bpaf)]
+pub(crate) struct BackfillOrdersArgs {
+	#[bpaf(long("database-url"), env("DATABASE_URL"), argument("URL"))]
+	pub(crate) database_url: String,
+	#[bpaf(long("paynow-api-key"), env("PAYNOW_API_KEY"), argument("KEY"))]
+	pub(crate) paynow_api_key: String,
+	#[bpaf(long("paynow-store-id"), env("PAYNOW_STORE_ID"), argument("ID"))]
+	pub(crate) paynow_store_id: String,
+	#[bpaf(
+		long("paynow-api-base"),
+		env("PAYNOW_API_BASE"),
+		argument("URL"),
+		fallback(crate::paynow::DEFAULT_API_BASE.to_string())
+	)]
+	pub(crate) paynow_api_base: String,
+	/// Also re-read orders that already have their details.
+	#[bpaf(long("all"), switch)]
+	pub(crate) all: bool,
 }
 
 #[derive(Clone, Debug, Bpaf)]
@@ -57,6 +82,10 @@ pub(crate) struct ProvisionPaynowArgs {
 	/// Push every sale and coupon, creating any PayNow has not seen.
 	#[bpaf(long("sync-discounts"), switch)]
 	pub(crate) sync_discounts: bool,
+	/// Pull PayNow's pricing regions, push each to the store, and push every
+	/// product's regional prices.
+	#[bpaf(long("sync-regions"), switch)]
+	pub(crate) sync_regions: bool,
 }
 
 #[derive(Clone, Debug, Bpaf)]
@@ -167,6 +196,12 @@ pub(crate) struct ServeArgs {
 		optional
 	)]
 	pub(crate) special_chat_auto_reply: Option<String>,
+	/// Minecraft UUID of the shared Support account; support chats are disabled when unset
+	#[bpaf(long("support-account-uuid"), env("SUPPORT_ACCOUNT_UUID"), argument::<uuid::Uuid>("UUID"), optional)]
+	pub(crate) support_account_uuid: Option<uuid::Uuid>,
+	/// Shared secret the support bridge authenticates `/v1/support` with
+	#[bpaf(long("support-bridge-token"), env("SUPPORT_BRIDGE_TOKEN"), argument::<String>("TOKEN"), optional)]
+	pub(crate) support_bridge_token: Option<String>,
 	/// OAuth2 application used to link Discord accounts; linking is disabled when unset
 	#[bpaf(long("discord-client-id"), env("DISCORD_CLIENT_ID"), fallback(String::new()))]
 	pub(crate) discord_client_id: String,
@@ -197,6 +232,13 @@ pub(crate) struct ServeArgs {
 		optional
 	)]
 	pub(crate) oneclient_sync_bucket: Option<String>,
+	#[bpaf(
+		long("perf-regression-webhook"),
+		env("PERF_REGRESSION_WEBHOOK_URL"),
+		argument::<String>("URL"),
+		optional
+	)]
+	pub(crate) perf_regression_webhook: Option<String>,
 	/// The settings staff change from the dashboard, created when first changed
 	#[bpaf(
 		long("settings-path"),

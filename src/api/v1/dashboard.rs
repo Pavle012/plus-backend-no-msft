@@ -196,13 +196,7 @@ async fn start_session(state: &ApiState, uuid: Uuid) -> Result<String, Dashboard
 	}
 
 	tracing::info!(%uuid, "Signed in to the dashboard with Discord");
-	Ok(mint_token(
-		state,
-		uuid,
-		false,
-		SESSION_TTL,
-		TokenAccess::Dashboard,
-	)?)
+	Ok(mint_token(state, uuid, false, SESSION_TTL, TokenAccess::Dashboard, None)?)
 }
 
 #[tracing::instrument(level = "debug", skip(state, origin))]
@@ -378,7 +372,7 @@ mod dev {
 			return Err(DashboardError::WrongOrigin);
 		}
 		let token = if body.game {
-			mint_token(&state, body.player, true, SESSION_TTL, TokenAccess::Player)?
+			mint_token(&state, body.player, true, SESSION_TTL, TokenAccess::Player, None)?
 		} else {
 			start_session(&state, body.player).await?
 		};

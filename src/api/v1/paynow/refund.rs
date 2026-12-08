@@ -154,6 +154,8 @@ mod tests {
 			returned_minor: 0,
 			returned_at: None,
 			created_at: Utc::now().into(),
+			product_name: None,
+			sale_id: None,
 		}
 	}
 

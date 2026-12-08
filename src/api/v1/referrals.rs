@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::discounts::enabled_by_default;
 use crate::{
 	api::{ApiState, permissions::{self, Require, perm}},
-	pricing::normalise_code,
+	store::pricing::normalise_code,
 	utils::{
 		pagination::{NumberedPage, PageQuery, fetch_page},
 		validation::valid_slug,

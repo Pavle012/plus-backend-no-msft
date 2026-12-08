@@ -13,18 +13,19 @@ use axum::{
 	response::{IntoResponse, Redirect, Response},
 };
 use axum_client_ip::ClientIp;
-use chrono::{DateTime, FixedOffset};
-use entities::{prelude::*, tracked_link_hits, tracked_links};
+use chrono::{DateTime, FixedOffset, Utc};
+use entities::{prelude::*, tracked_link_daily, tracked_link_hits, tracked_links};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
-	TransactionTrait, TryInsertResult, sea_query::Expr,
+	TransactionTrait, TryInsertResult,
+	sea_query::{Expr, OnConflict},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	pricing::normalise_code,
+	store::pricing::normalise_code,
 	utils::{
 		hash::sha256_hex_parts,
 		pagination::{NumberedPage, PageQuery, fetch_page},
@@ -157,8 +158,9 @@ fn redirect_doc(op: TransformOperation) -> TransformOperation {
 	op.id("followTrackedLink")
 		.summary("Follow a tracked link")
 		.description(
-			"Redirects to the link's target url, counting the visit if it is the \
-			 visitor's first for this slug (deduplicated by a salted hash of ip + \
+			"Redirects to the link's target url. Every non-bot follow adds to \
+			 the day's click count; the link's `clicks` only counts the visitor's \
+			 first follow of this slug (deduplicated by a salted hash of ip + \
 			 user-agent). Public. Returns 404 when no link with that slug exists.",
 		)
 		.tag("links")
@@ -219,6 +221,29 @@ async fn follow(
 		})
 		.on_conflict_do_nothing()
 		.exec(&txn)
+		.await?;
+
+		TrackedLinkDaily::insert(tracked_link_daily::ActiveModel {
+			slug: Set(slug.clone()),
+			day: Set(Utc::now().date_naive()),
+			clicks: Set(1),
+		})
+		.on_conflict(
+			OnConflict::columns([
+				tracked_link_daily::Column::Slug,
+				tracked_link_daily::Column::Day,
+			])
+			.value(
+				tracked_link_daily::Column::Clicks,
+				Expr::col((
+					tracked_link_daily::Entity,
+					tracked_link_daily::Column::Clicks,
+				))
+				.add(1),
+			)
+			.to_owned(),
+		)
+		.exec_without_returning(&txn)
 		.await?;
 
 		if matches!(inserted, TryInsertResult::Inserted(_)) {

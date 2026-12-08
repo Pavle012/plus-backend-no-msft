@@ -16,6 +16,7 @@ pub struct Model {
 	pub days: Option<i32>,
 	pub granted_at: DateTimeWithTimeZone,
 	pub active: bool,
+	pub ends_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

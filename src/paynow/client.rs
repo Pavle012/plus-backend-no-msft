@@ -62,6 +62,15 @@ pub(crate) enum Retry {
 	ConnectOnly,
 }
 
+/// The buyer behind a server-side request, for fraud checks and the pricing
+/// region.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Customer<'a> {
+	pub ip: Option<IpAddr>,
+	/// ISO 3166-1 alpha-2.
+	pub country: Option<&'a str>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PayNowClient {
 	http: Client,
@@ -135,20 +144,20 @@ impl PayNowClient {
 		body: &B,
 		retry: Retry,
 	) -> Result<T, PayNowError> {
-		self.post_for(suffix, body, retry, None).await
+		let url = self.url(suffix);
+		self.send_json(Method::POST, url, Some(body), retry, None)
+			.await
 	}
 
-	/// `customer_ip` is forwarded to PayNow's fraud checks, which cannot see
-	/// the buyer directly when the request comes from a server.
 	pub(crate) async fn post_for<B: Serialize, T: DeserializeOwned>(
 		&self,
 		suffix: &str,
 		body: &B,
 		retry: Retry,
-		customer_ip: Option<IpAddr>,
+		customer: Customer<'_>,
 	) -> Result<T, PayNowError> {
 		let url = self.url(suffix);
-		self.send_json(Method::POST, url, Some(body), retry, customer_ip)
+		self.send_json(Method::POST, url, Some(body), retry, Some(customer))
 			.await
 	}
 
@@ -160,6 +169,19 @@ impl PayNowClient {
 		let url = self.url(suffix);
 		self.send_json(Method::PATCH, url, Some(body), Retry::Idempotent, None)
 			.await
+	}
+
+	/// For a request answered with an empty 204.
+	pub(crate) async fn send_empty<B: Serialize>(
+		&self,
+		method: Method,
+		suffix: &str,
+		body: &B,
+	) -> Result<(), PayNowError> {
+		let url = self.url(suffix);
+		self.send(method, url, Some(body), Retry::Idempotent, None)
+			.await
+			.map(|_| ())
 	}
 
 	/// Sends a request to a store-scoped path and hands back the raw body,
@@ -181,9 +203,9 @@ impl PayNowClient {
 		url: String,
 		body: Option<&B>,
 		retry: Retry,
-		customer_ip: Option<IpAddr>,
+		customer: Option<Customer<'_>>,
 	) -> Result<T, PayNowError> {
-		let bytes = self.send(method, url, body, retry, customer_ip).await?;
+		let bytes = self.send(method, url, body, retry, customer).await?;
 		// Not `Response::json`, so an unexpected shape can still be logged.
 		serde_json::from_slice(&bytes).map_err(|error| {
 			warn!(
@@ -200,8 +222,9 @@ impl PayNowClient {
 		url: String,
 		body: Option<&B>,
 		retry: Retry,
-		customer_ip: Option<IpAddr>,
+		customer: Option<Customer<'_>>,
 	) -> Result<Vec<u8>, PayNowError> {
+		let customer = customer.unwrap_or_default();
 		// Headers are left out: they carry the API key.
 		debug!(
 			%method,
@@ -217,8 +240,11 @@ impl PayNowClient {
 			attempt += 1;
 
 			let mut request = self.request(method.clone(), url.clone());
-			if let Some(ip) = customer_ip {
+			if let Some(ip) = customer.ip {
 				request = request.header("x-paynow-customer-ip", ip.to_string());
+			}
+			if let Some(country) = customer.country {
+				request = request.header("x-paynow-customer-countrycode", country);
 			}
 			if let Some(body) = body {
 				request = request.json(body);

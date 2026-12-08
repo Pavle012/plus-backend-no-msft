@@ -16,7 +16,7 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use crate::paynow::{PayNowClient, PayNowError, models::UpsertProduct};
+use crate::paynow::{PayNowClient, PayNowError, models::UpsertProduct, timestamp};
 
 /// Whichever row is sold as the product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +39,15 @@ impl Key {
 			.map(Self::Cosmetic)
 			.or(row.cosmetic_group_id.map(Self::Group))
 			.or(row.bundle_id.map(Self::Bundle))
+	}
+
+	/// As `(cosmetic_id, cosmetic_group_id, bundle_id)`.
+	pub(crate) fn columns(self) -> (Option<i32>, Option<i32>, Option<i32>) {
+		match self {
+			Self::Cosmetic(id) => (Some(id), None, None),
+			Self::Group(id) => (None, Some(id), None),
+			Self::Bundle(id) => (None, None, Some(id)),
+		}
 	}
 
 	fn of_line(line: &SoldCount) -> Option<Self> {
@@ -87,6 +96,53 @@ impl Key {
 				.and_then(|row| row.store_product_id),
 		})
 	}
+}
+
+/// Takes `key` off the storefront inside `txn`: clears its product id and list
+/// price and drops its settings. Returns the PayNow product it was sold under,
+/// which the caller deletes with [`PayNowClient::delete_product`] *before*
+/// committing, so a PayNow failure rolls this back instead of leaving rows that
+/// point at a product that no longer exists.
+pub(crate) async fn clear_listing(
+	txn: &impl ConnectionTrait,
+	key: Key,
+) -> Result<Option<String>, DbErr> {
+	use sea_orm::sea_query::Expr;
+
+	let product_id = key.product_id(txn).await?;
+
+	let cosmetics = |rows| {
+		Cosmetic::update_many()
+			.col_expr(cosmetic::Column::StoreProductId, Expr::cust("NULL"))
+			.col_expr(cosmetic::Column::BasePrice, Expr::cust("NULL"))
+			.filter(rows)
+			.exec(txn)
+	};
+	match key {
+		Key::Cosmetic(id) => {
+			cosmetics(cosmetic::Column::Id.eq(id)).await?;
+		}
+		// Variants share the group's product.
+		Key::Group(id) => {
+			cosmetics(cosmetic::Column::GroupId.eq(id)).await?;
+		}
+		Key::Bundle(id) => {
+			Bundles::update_many()
+				.col_expr(bundles::Column::StoreProductId, Expr::cust("NULL"))
+				.col_expr(bundles::Column::BasePrice, Expr::cust("NULL"))
+				.filter(bundles::Column::Id.eq(id))
+				.exec(txn)
+				.await?;
+		}
+	}
+
+	// Its purchase requirements cascade with it.
+	ProductSettings::delete_many()
+		.filter(key.settings_filter())
+		.exec(txn)
+		.await?;
+
+	Ok(product_id)
 }
 
 impl From<&bundles::Model> for Key {
@@ -260,6 +316,8 @@ pub struct SettingsInfo {
 	pub requires_all: bool,
 	/// A rental: owned for this many days from purchase.
 	pub expires_after_days: Option<i32>,
+	/// Sold only as a subscription billing every this many months.
+	pub subscription_months: Option<i32>,
 }
 
 pub(crate) async fn infos(
@@ -288,6 +346,7 @@ pub(crate) async fn infos(
 				requires: settings.requirements,
 				requires_all: model.requires_all,
 				expires_after_days: model.expires_after_days,
+				subscription_months: model.subscription_months,
 			};
 			(key, info)
 		})
@@ -308,14 +367,19 @@ pub(crate) async fn push(
 	} else {
 		(None, Some(Utc::now().fixed_offset()))
 	};
+	let months = settings.subscription_months;
 	client
 		.update_product(
 			product_id,
 			&UpsertProduct {
-				enabled_at: Some(enabled_at.map(|at| at.to_rfc3339())),
-				enabled_until: Some(enabled_until.map(|at| at.to_rfc3339())),
-				is_gifting_disabled: Some(settings.gifting_disabled),
+				enabled_at: Some(enabled_at.map(timestamp)),
+				enabled_until: Some(enabled_until.map(timestamp)),
+				is_gifting_disabled: Some(settings.gifting_disabled || months.is_some()),
 				is_coupons_disabled: Some(settings.coupons_disabled),
+				allow_one_time_purchase: Some(months.is_none()),
+				allow_subscription: Some(months.is_some()),
+				subscription_interval_value: months,
+				subscription_interval_scale: months.map(|_| "month"),
 				..Default::default()
 			},
 		)
@@ -343,6 +407,7 @@ mod tests {
 				for_sale: true,
 				requires_all,
 				expires_after_days: None,
+				subscription_months: None,
 			},
 			requirements,
 		}

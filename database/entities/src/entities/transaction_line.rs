@@ -29,6 +29,10 @@ pub struct Model {
 	pub returned_minor: i64,
 	pub returned_at: Option<DateTimeWithTimeZone>,
 	pub created_at: DateTimeWithTimeZone,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub product_name: Option<String>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub sale_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

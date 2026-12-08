@@ -21,8 +21,8 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, Set,
-	sea_query::OnConflict,
+	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+	QueryFilter, Set, sea_query::OnConflict,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -265,7 +265,11 @@ async fn load(
 	Ok(CursorPage { items, cursor })
 }
 
-async fn make_friends(state: &ApiState, a: i32, b: i32) -> Result<(), DbErr> {
+pub(super) async fn make_friends(
+	db: &impl ConnectionTrait,
+	a: i32,
+	b: i32,
+) -> Result<(), DbErr> {
 	let (low, high) = canonical_pair(a, b);
 
 	Relationships::insert(relationships::ActiveModel {
@@ -283,7 +287,7 @@ async fn make_friends(state: &ApiState, a: i32, b: i32) -> Result<(), DbErr> {
 		.do_nothing()
 		.to_owned(),
 	)
-	.exec_without_returning(&state.database)
+	.exec_without_returning(db)
 	.await?;
 
 	Ok(())
@@ -331,7 +335,7 @@ async fn send(
 		active.responded_at = Set(Some(Utc::now().into()));
 		active.update(&state.database).await?;
 
-		make_friends(&state, player.id, target.id).await?;
+		make_friends(&state.database, player.id, target.id).await?;
 
 		send_to_owner(&state, target.minecraft_uuid, || {
 			ClientBoundPacket::FriendRequestUpdated {
@@ -412,7 +416,7 @@ async fn accept(
 	active.responded_at = Set(Some(Utc::now().into()));
 	active.update(&state.database).await?;
 
-	make_friends(&state, player.id, request.sender_id).await?;
+	make_friends(&state.database, player.id, request.sender_id).await?;
 
 	if let Some(sender) = User::find_by_id(request.sender_id)
 		.one(&state.database)

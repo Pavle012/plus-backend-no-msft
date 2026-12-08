@@ -1,0 +1,110 @@
+use aide::transform::TransformOperation;
+use axum::{
+	Json,
+	extract::{Path, State},
+	http::StatusCode,
+};
+use chrono::Utc;
+use entities::{linked_account, prelude::*, sea_orm_active_enums::LinkProvider};
+use schemars::JsonSchema;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, sea_query::OnConflict};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::{AdminPlayerError, ManagePlayers, find_player};
+use crate::api::ApiState;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct LinkRequest {
+	/// The account's id on the provider: a Discord user id.
+	provider_user_id: String,
+	username: Option<String>,
+}
+
+pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
+	op.id("adminLinkPlayerAccount")
+		.summary("Link an account to a player")
+		.description(
+			"Links an outside account to the player without its OAuth flow, replacing \
+			 any account they linked on that provider. Requires `MANAGE_PLAYERS`.",
+		)
+		.tag("players")
+		.response_with::<{ StatusCode::CONFLICT.as_u16() }, String, _>(|res| {
+			res.description("That account is linked to another player")
+		})
+}
+
+pub(super) fn unlink_doc(op: TransformOperation) -> TransformOperation {
+	op.id("adminUnlinkPlayerAccount")
+		.summary("Unlink a player's account")
+		.description("Removes the player's linked account on that provider. Requires `MANAGE_PLAYERS`.")
+		.tag("players")
+		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
+			res.description("No such player, or nothing linked on that provider")
+		})
+}
+
+#[tracing::instrument(level = "debug", skip(state, _auth))]
+pub(super) async fn link(
+	State(state): State<ApiState>,
+	_auth: ManagePlayers,
+	Path((uuid, provider)): Path<(Uuid, LinkProvider)>,
+	Json(body): Json<LinkRequest>,
+) -> Result<StatusCode, AdminPlayerError> {
+	let provider_user_id = body.provider_user_id.trim().to_owned();
+	let valid = match provider {
+		LinkProvider::Discord => {
+			(1..=20).contains(&provider_user_id.len())
+				&& provider_user_id.bytes().all(|byte| byte.is_ascii_digit())
+		}
+	};
+	if !valid {
+		return Err(AdminPlayerError::Invalid("That is not a valid account id for the provider"));
+	}
+	let player = find_player(&state.database, uuid).await?;
+
+	LinkedAccount::insert(linked_account::ActiveModel {
+		user_id: Set(player.id),
+		provider: Set(provider),
+		provider_user_id: Set(provider_user_id),
+		username: Set(body.username.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())),
+		linked_at: Set(Utc::now().fixed_offset()),
+	})
+	.on_conflict(
+		OnConflict::columns([linked_account::Column::UserId, linked_account::Column::Provider])
+			.update_columns([
+				linked_account::Column::ProviderUserId,
+				linked_account::Column::Username,
+				linked_account::Column::LinkedAt,
+			])
+			.to_owned(),
+	)
+	.exec_without_returning(&state.database)
+	.await
+	.map_err(|error| match error.sql_err() {
+		Some(SqlErr::UniqueConstraintViolation(_)) => {
+			AdminPlayerError::Conflict("That account is linked to another player")
+		}
+		_ => error.into(),
+	})?;
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
+#[tracing::instrument(level = "debug", skip(state, _auth))]
+pub(super) async fn unlink(
+	State(state): State<ApiState>,
+	_auth: ManagePlayers,
+	Path((uuid, provider)): Path<(Uuid, LinkProvider)>,
+) -> Result<StatusCode, AdminPlayerError> {
+	let player = find_player(&state.database, uuid).await?;
+	let deleted = LinkedAccount::delete_many()
+		.filter(linked_account::Column::UserId.eq(player.id))
+		.filter(linked_account::Column::Provider.eq(provider))
+		.exec(&state.database)
+		.await?;
+	if deleted.rows_affected == 0 {
+		return Err(AdminPlayerError::Missing("Nothing is linked on that provider"));
+	}
+	Ok(StatusCode::NO_CONTENT)
+}

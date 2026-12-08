@@ -16,9 +16,11 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	api::{ApiState, v0::bundles::BundleInfo},
-	pricing::display::bundle_sales,
-	product_settings::{self, Key},
+	api::{ApiState, buyer::BuyerRegion, v0::bundles::BundleInfo},
+	store::{
+		pricing::{RegionalPrices, display::bundle_sales},
+		product_settings::{self, Key},
+	},
 	utils::pagination::MAX_PAGE_SIZE,
 };
 
@@ -86,6 +88,9 @@ struct Pagination {
 pub struct SearchResponse {
 	bundles: Vec<BundleInfo>,
 	pagination: Pagination,
+	/// The pricing region the prices are for. Absent at the standard price.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	region: Option<String>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -105,6 +110,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
+	buyer: BuyerRegion,
 	Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchResponse>, SearchError> {
 	use entities::{bundles, prelude::*};
@@ -139,13 +145,14 @@ async fn endpoint(
 
 	let keys: Vec<Key> = bundles.iter().map(Key::from).collect();
 	let mut settings = product_settings::infos(&state.database, &keys).await?;
-	let mut sales = bundle_sales(&state.database, &bundles, &settings).await?;
+	let prices = RegionalPrices::load(&state.database, buyer.region, &keys).await?;
+	let mut sales = bundle_sales(&state.database, &bundles, &settings, &prices).await?;
 	let bundles: Vec<BundleInfo> = bundles
 		.into_iter()
 		.map(|bundle| BundleInfo {
 			sale: sales.remove(&bundle.id),
 			settings: settings.remove(&Key::from(&bundle)),
-			..bundle.into()
+			..BundleInfo::priced(bundle, &prices)
 		})
 		.collect();
 
@@ -159,5 +166,6 @@ async fn endpoint(
 	Ok(Json(SearchResponse {
 		bundles,
 		pagination,
+		region: prices.region_name(),
 	}))
 }

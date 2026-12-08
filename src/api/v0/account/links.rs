@@ -14,10 +14,7 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, Response},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset};
-use moka::future::Cache;
-use rand::RngCore;
 use schemars::JsonSchema;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, sea_query::OnConflict};
 use serde::{Deserialize, Serialize};
@@ -25,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
 	api::{ApiState, v0::account::AuthenticatedPlayer},
 	commands::ServeArgs,
+	utils::pending_codes::PendingCodes,
 };
 use entities::{linked_account, prelude::*, sea_orm_active_enums::LinkProvider};
 
@@ -104,8 +102,8 @@ impl DiscordOAuth {
 }
 
 /// Pending OAuth `state` values, each mapped to the user who started the link.
-pub(crate) fn new_link_state_cache() -> Cache<String, i32> {
-	Cache::builder().time_to_live(LINK_STATE_TTL).build()
+pub(crate) fn new_link_state_cache() -> PendingCodes<i32> {
+	PendingCodes::new(LINK_STATE_TTL, 1)
 }
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -201,12 +199,19 @@ fn unlink_doc(op: TransformOperation) -> TransformOperation {
 		.tag("account")
 }
 
+fn unlink_discord_doc(op: TransformOperation) -> TransformOperation {
+	op.id("unlinkDiscord")
+		.summary("Unlink the caller's Discord account")
+		.tag("account")
+}
+
 pub(super) fn router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.api_route("/links", get_with(self::list, self::list_doc))
 		.api_route(
 			"/links/discord",
-			post_with(self::start_discord, self::start_discord_doc),
+			post_with(self::start_discord, self::start_discord_doc)
+				.delete_with(self::unlink_discord, self::unlink_discord_doc),
 		)
 		.api_route(
 			"/links/discord/callback",
@@ -245,10 +250,7 @@ async fn start_discord(
 ) -> Result<Json<StartLinkResponse>, LinkError> {
 	let discord = state.discord.as_ref().ok_or(LinkError::NotConfigured)?;
 
-	let mut bytes = [0u8; 32];
-	rand::rng().fill_bytes(&mut bytes);
-	let link_state = URL_SAFE_NO_PAD.encode(bytes);
-	state.link_states.insert(link_state.clone(), player.id).await;
+	let link_state = state.link_states.issue(player.id, player.id).await;
 
 	// No `prompt=none`: the consent screen is what stops someone completing a
 	// link they were sent, which would tie their Discord to the sender.
@@ -265,7 +267,7 @@ async fn discord_callback(
 	let discord = state.discord.as_ref().ok_or(LinkError::NotConfigured)?;
 	let user_id = state
 		.link_states
-		.remove(&query.state)
+		.redeem(&query.state)
 		.await
 		.ok_or(LinkError::InvalidState)?;
 	let code = query.code.ok_or(LinkError::Cancelled)?;
@@ -292,7 +294,23 @@ async fn unlink(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(provider): Path<LinkProvider>,
 ) -> Result<StatusCode, LinkError> {
-	LinkedAccount::delete_by_id((player.id, provider))
+	remove_link(&state, player.id, provider).await
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+async fn unlink_discord(
+	State(state): State<ApiState>,
+	AuthenticatedPlayer(player): AuthenticatedPlayer,
+) -> Result<StatusCode, LinkError> {
+	remove_link(&state, player.id, LinkProvider::Discord).await
+}
+
+async fn remove_link(
+	state: &ApiState,
+	user_id: i32,
+	provider: LinkProvider,
+) -> Result<StatusCode, LinkError> {
+	LinkedAccount::delete_by_id((user_id, provider))
 		.exec(&state.database)
 		.await?;
 

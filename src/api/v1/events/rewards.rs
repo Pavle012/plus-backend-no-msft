@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
-use entities::{cosmetic, discount, prelude::*, user};
-use rand::random_range;
+use entities::{
+	cosmetic, discount, prelude::*, sea_orm_active_enums::TransactionProvider, user,
+};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
@@ -18,15 +19,18 @@ use crate::{
 	api::{
 		ApiState,
 		v0::cosmetics::grant::{grant_in, notify},
-		v1::discounts::{
-			DiscountBody, enabled_by_default, insert, mirror, validate as validate_discount,
-		},
+		v1::discounts::{DiscountBody, enabled_by_default, insert, validate as validate_discount},
 	},
-	pricing::{Targets, normalise_code},
-	utils::validation::valid_http_url,
+	store::{
+		pricing::{Targets, normalise_code},
+		storefront::{SyncError, push_locked},
+	},
+	utils::{
+		code::{CODE_ALPHABET, random_code},
+		validation::valid_http_url,
+	},
 };
 
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// 50 bits from the OS-seeded CSPRNG. The id part before it is guessable,
 /// so this alone is what keeps a code secret.
 const RANDOM_LENGTH: usize = 10;
@@ -177,11 +181,19 @@ pub(super) async fn grant(
 	txn: &DatabaseTransaction,
 	player: &user::Model,
 	reward: &Reward,
+	provider: TransactionProvider,
 	metadata: Value,
 ) -> Result<Granted, EventError> {
 	match reward {
 		Reward::Cosmetic { cosmetic_id } => {
-			let (cosmetic_ids, emote_ids) = grant_in(txn, player.id, *cosmetic_id, metadata).await?;
+			let (cosmetic_ids, emote_ids) = grant_in(
+				txn,
+				player.id,
+				*cosmetic_id,
+				provider,
+				metadata,
+			)
+			.await?;
 			Ok(Granted::Cosmetic {
 				cosmetic_ids,
 				emote_ids,
@@ -191,7 +203,7 @@ pub(super) async fn grant(
 			let expires_at = coupon
 				.valid_days
 				.map(|days| Utc::now().fixed_offset() + Duration::days(days.into()));
-			let description = format!("Event reward for {}: {metadata}", player.minecraft_uuid);
+			let description = format!("Reward for {}: {metadata}", player.minecraft_uuid);
 			// Saved first so the code can be built from its id.
 			let model = insert(txn, &coupon.discount(expires_at, Some(description)), None).await?;
 			let discount_id = model.id;
@@ -235,18 +247,18 @@ pub(super) async fn deliver(
 		) => {
 			notify(state, player_uuid, cosmetic_ids, emote_ids, false).await;
 		}
-		(Reward::Coupon(coupon), Granted::Coupon { discount_id, .. }) => {
-			let mirrored = match Discount::find_by_id(*discount_id).one(&state.database).await {
-				Ok(Some(model)) => mirror(state, None, model, &coupon.targets).await.err(),
-				Ok(None) => None,
-				Err(error) => Some(error.into()),
-			};
-			if let Some(error) = mirrored {
+		(Reward::Coupon(_), Granted::Coupon { discount_id, .. }) => {
+			if let Err(error) = push_coupon(state, *discount_id).await {
 				warn!(%error, discount_id, "event coupon not mirrored to PayNow");
 			}
 		}
 		_ => {}
 	}
+}
+
+pub(super) async fn push_coupon(state: &ApiState, discount_id: i32) -> Result<(), SyncError> {
+	push_locked(&state.database, &state.paynow.client, discount_id, None).await?;
+	Ok(())
 }
 
 /// `PREFIX-` then the discount id in the code alphabet, then a random tail
@@ -262,7 +274,7 @@ fn code(prefix: &str, discount_id: i32) -> String {
 			break;
 		}
 	}
-	code.extend((0..RANDOM_LENGTH).map(|_| char::from(CODE_ALPHABET[random_range(0..base)])));
+	code.push_str(&random_code(RANDOM_LENGTH));
 	normalise_code(&code)
 }
 

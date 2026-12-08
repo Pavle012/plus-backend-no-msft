@@ -4,6 +4,8 @@ mod discord_login;
 mod login;
 mod login_key;
 pub(super) mod mods;
+mod perf;
+mod shared_emotes;
 mod status;
 
 use aide::{OperationInput, axum::ApiRouter, openapi::SecurityRequirement};
@@ -12,6 +14,7 @@ use axum::{
 	http::request::Parts,
 	response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Utc};
 use http::StatusCode;
 use pasetors::{
 	Local,
@@ -37,7 +40,9 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(link_puid::router())
 		.merge(links::router())
 		.merge(mods::router())
+		.merge(perf::router())
 		.merge(status::router())
+		.merge(shared_emotes::router())
 }
 
 #[derive(Debug)]
@@ -103,6 +108,9 @@ const OUT_OF_SCOPE_ERR: (StatusCode, &str) =
 
 /// Claim naming what a token was minted for, when it is not a plain player login.
 const ACCESS_CLAIM: &str = "access";
+/// Unix seconds of the Mojang login a token descends from. Only `/login`
+/// stamps it, so only its tokens (and their refreshes) can be refreshed.
+const AUTH_TIME_CLAIM: &str = "auth_time";
 
 /// What a token was minted for. Permission-gated endpoints only take
 /// `Dashboard` tokens, so a token the game or a launcher holds (or that a mod
@@ -243,6 +251,7 @@ pub(crate) fn mint_token(
 	is_game_client: bool,
 	ttl: std::time::Duration,
 	access: TokenAccess,
+	authenticated_at: Option<DateTime<Utc>>,
 ) -> Result<String, pasetors::errors::Error> {
 	let mut claims = Claims::new()?;
 	claims.set_expires_in(&ttl)?;
@@ -250,6 +259,9 @@ pub(crate) fn mint_token(
 	claims.add_additional(ClientKind::CLAIM, is_game_client)?;
 	if let Some(access) = access.claim() {
 		claims.add_additional(ACCESS_CLAIM, access)?;
+	}
+	if let Some(authenticated_at) = authenticated_at {
+		claims.add_additional(AUTH_TIME_CLAIM, authenticated_at.timestamp())?;
 	}
 
 	local::encrypt(&state.paseto_key, &claims, None, PASETO_IMPLICIT_ASSERT)
@@ -333,6 +345,29 @@ impl FromRequestParts<ApiState> for TokenAccess {
 		Ok(Self::from_claims(
 			&token_claims(parts, state).map_err(IntoResponse::into_response)?,
 		))
+	}
+}
+
+/// When the token's Mojang login happened; rejects tokens `/login` did not mint.
+#[derive(Debug)]
+pub struct AuthTime(pub DateTime<Utc>);
+
+impl OperationInput for AuthTime {}
+
+impl FromRequestParts<ApiState> for AuthTime {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		token_claims(parts, state)
+			.map_err(IntoResponse::into_response)?
+			.get_claim(AUTH_TIME_CLAIM)
+			.and_then(serde_json::Value::as_i64)
+			.and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+			.map(Self)
+			.ok_or(INVALID_AUTHORIZATION_ERR.into_response())
 	}
 }
 

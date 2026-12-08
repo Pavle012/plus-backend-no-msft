@@ -1,5 +1,6 @@
 mod permissions;
 mod api_tokens;
+mod buyer;
 mod docs;
 mod eos;
 mod lockouts;
@@ -25,7 +26,9 @@ use axum::{
 };
 use schemars::{JsonSchema, schema_for};
 use tokio::net::TcpListener;
-use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+	CompressionLevel, compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer,
+};
 
 use crate::{
 	api::{
@@ -38,6 +41,8 @@ use crate::{
 };
 
 pub(crate) const INTERNAL_MESSAGE: &str = "Internal server error";
+/// Brotli's own default is 11, its slowest level.
+const COMPRESSION_QUALITY: i32 = 4;
 
 /// Turns an error into a response, logging rather than exposing the error
 /// message whenever the status is a server error.
@@ -132,7 +137,10 @@ fn init_openapi_spec<'a>(
 pub(crate) async fn start(args: ServeArgs) {
 	let state = ApiState::new(&args).await;
 	v0::sessions::spawn_session_sweeper(state.clone());
+	v0::bonuses::spawn_window_refresh(state.clone());
 	v1::spawn_expiry_sweeper(state.clone());
+	v1::resume_gift_code_generation(state.database.clone());
+	v1::spawn_gift_code_revoke_sweeper(state.clone());
 	v1::spawn_sync_sweeper(state.clone());
 	v1::party::spawn_invite_sweeper(state.clone());
 	v1::party::spawn_offline_sweep(state.clone());
@@ -192,7 +200,7 @@ pub(crate) async fn start(args: ServeArgs) {
 		))
 		.layer(Extension(args.client_ip_source))
 		.layer(TraceLayer::new_for_http())
-		.layer(CompressionLayer::new())
+		.layer(CompressionLayer::new().quality(CompressionLevel::Precise(COMPRESSION_QUALITY)))
 		.layer(
 			CorsLayer::new()
 				.allow_origin(args.cors_origins)
@@ -207,6 +215,10 @@ pub(crate) async fn start(args: ServeArgs) {
 					header::AUTHORIZATION,
 					header::CONTENT_TYPE,
 					HeaderName::from_static(v0::groups::ACT_AS_HEADER),
+				])
+				.expose_headers([
+					header::CONTENT_DISPOSITION,
+					v1::GIFT_CODES_SKIPPED_HEADER,
 				])
 				// The dashboard's session cookie.
 				.allow_credentials(true),

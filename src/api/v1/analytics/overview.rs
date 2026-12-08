@@ -181,49 +181,13 @@ pub(super) async fn endpoint(
 		end: period.end,
 	};
 
-	let total_users =
-		count_first_logins(&state.database, None, period.end_timestamp_exclusive())
-			.await? as i64;
-	let new_users = count_first_logins(
-		&state.database,
-		period.start_timestamp(),
-		period.end_timestamp_exclusive(),
-	)
-	.await? as i64;
+	let database = &state.database;
 
 	// The same rolling window as the daily series, ending on the period's last day.
 	let window_end = period.end.unwrap_or_else(|| Utc::now().date_naive());
 	let window_start = window_end
 		.checked_sub_days(Days::new(MONTHLY_WINDOW))
 		.unwrap_or(NaiveDate::MIN);
-
-	let monthly_active_users =
-		active_players(Some(window_start), Some(window_end))
-			.count(&state.database)
-			.await? as i64;
-	let active_in_period = active_players(period.start, period.end)
-		.count(&state.database)
-		.await? as i64;
-
-	let linked_accounts = linked_account_totals(&state.database, period.end).await?;
-
-	let owned_counts = owned_items_histogram(&state.database, up_to_end).await?;
-
-	let items_acquired = count_acquired(
-		&state.database,
-		filter_timestamp_period(
-			OwnershipGrant::find(),
-			ownership_grant::Column::GrantedAt,
-			period,
-		),
-	)
-	.await?;
-
-	let average_per_user = if total_users == 0 {
-		0.0
-	} else {
-		owned_counts.total_owned_items as f64 / total_users as f64
-	};
 
 	// Summed from the daily rollup, not daily_playtime; days it has not
 	// reached yet are missing. /analytics/health reports how far behind.
@@ -243,11 +207,8 @@ pub(super) async fn endpoint(
 				"total_sessions",
 			)
 			.into_model::<PlaytimeAggregate>()
-			.one(&state.database)
-			.await?
-			.unwrap_or_default();
-
-	let last_30d_seconds = AnalyticsDaily::find()
+			.one(database);
+	let last_30d = AnalyticsDaily::find()
 		.select_only()
 		.column_as(
 			analytics_daily::Column::PlaytimeSeconds
@@ -258,11 +219,52 @@ pub(super) async fn endpoint(
 		.filter(analytics_daily::Column::Day.gte(window_start))
 		.filter(analytics_daily::Column::Day.lte(window_end))
 		.into_model::<PlaytimeAggregate>()
-		.one(&state.database)
-		.await?
-		.unwrap_or_default()
-		.total_seconds
-		.unwrap_or(0);
+		.one(database);
+
+	let (
+		total_users,
+		new_users,
+		monthly_active_users,
+		active_in_period,
+		linked_accounts,
+		owned_counts,
+		items_acquired,
+		playtime_totals,
+		last_30d,
+	) = tokio::try_join!(
+		count_first_logins(database, None, period.end_timestamp_exclusive()),
+		count_first_logins(
+			database,
+			period.start_timestamp(),
+			period.end_timestamp_exclusive(),
+		),
+		active_players(Some(window_start), Some(window_end)).count(database),
+		active_players(period.start, period.end).count(database),
+		linked_account_totals(database, period.end),
+		owned_items_histogram(database, up_to_end),
+		count_acquired(
+			database,
+			filter_timestamp_period(
+				OwnershipGrant::find(),
+				ownership_grant::Column::GrantedAt,
+				period,
+			),
+		),
+		playtime_totals,
+		last_30d,
+	)?;
+	let total_users = total_users as i64;
+	let new_users = new_users as i64;
+	let monthly_active_users = monthly_active_users as i64;
+	let active_in_period = active_in_period as i64;
+	let playtime_totals = playtime_totals.unwrap_or_default();
+	let last_30d_seconds = last_30d.unwrap_or_default().total_seconds.unwrap_or(0);
+
+	let average_per_user = if total_users == 0 {
+		0.0
+	} else {
+		owned_counts.total_owned_items as f64 / total_users as f64
+	};
 
 	let total_playtime_seconds = playtime_totals.total_seconds.unwrap_or(0);
 	let average_seconds_per_user = if active_in_period == 0 {

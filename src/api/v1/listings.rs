@@ -12,18 +12,18 @@ use axum::{
 	response::IntoResponse,
 };
 use chrono::{DateTime, FixedOffset};
-use entities::{bundles, cosmetic, prelude::*, product_requirement};
+use entities::{cosmetic, prelude::*, product_requirement};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait as _, ActiveValue, TryIntoModel as _, ColumnTrait as _, EntityTrait, PaginatorTrait as _,
-	QueryFilter as _, Set, TransactionTrait as _, sea_query::Expr,
+	QueryFilter as _, Set, TransactionTrait as _,
 };
 use serde::Deserialize;
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	paynow::{PayNowError, models::UpsertProduct},
-	product_settings::{Key, SettingsInfo, infos, push},
+	paynow::PayNowError,
+	store::product_settings::{Key, SettingsInfo, clear_listing, infos, push},
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -36,6 +36,8 @@ pub enum SettingsError {
 	Database(#[from] sea_orm::error::DbErr),
 	#[error("Saved, but PayNow rejected the update: {0}")]
 	PayNow(#[from] PayNowError),
+	#[error("PayNow could not remove the product, nothing was changed: {0}")]
+	Unlist(PayNowError),
 }
 
 impl IntoResponse for SettingsError {
@@ -45,7 +47,7 @@ impl IntoResponse for SettingsError {
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::Invalid(_) => StatusCode::BAD_REQUEST,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
-				Self::PayNow(_) => StatusCode::BAD_GATEWAY,
+				Self::PayNow(_) | Self::Unlist(_) => StatusCode::BAD_GATEWAY,
 			},
 			self,
 		)
@@ -54,7 +56,7 @@ impl IntoResponse for SettingsError {
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(super) enum Kind {
 	Cosmetics,
 	Bundles,
 }
@@ -92,6 +94,10 @@ struct SettingsBody {
 	/// it again extends it; a permanent copy is never affected.
 	#[serde(default)]
 	expires_after_days: Option<i32>,
+	/// Bundles only: sold as a subscription billing every this many months,
+	/// never discounted.
+	#[serde(default)]
+	subscription_months: Option<i32>,
 }
 
 fn enabled() -> bool {
@@ -114,12 +120,60 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		)
 }
 
+fn unlist_doc(op: TransformOperation) -> TransformOperation {
+	op.id("unlistProduct")
+		.summary("Take a product off the store")
+		.description(
+			"Deletes the PayNow product of a cosmetic or bundle, clears its \
+			 `store_product_id` and list price, and drops its listing settings, so \
+			 it shows as not sold. The cosmetic or bundle itself is kept, and \
+			 setting a price again creates a fresh product. `kind` is `cosmetics` \
+			 or `bundles`; a variant id acts on its whole group. Already unlisted \
+			 is a no-op. Requires `MANAGE_STORE`.",
+		)
+		.tag("listings")
+		.response_with::<{ StatusCode::NO_CONTENT.as_u16() }, (), _>(|res| {
+			res.description("It is no longer sold")
+		})
+		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
+			res.description("No such cosmetic or bundle")
+		})
+		.response_with::<{ StatusCode::BAD_GATEWAY.as_u16() }, String, _>(|res| {
+			res.description("PayNow failed to delete the product; nothing was changed")
+		})
+}
+
+#[tracing::instrument(level = "debug", skip(state, _auth))]
+async fn unlist(
+	State(state): State<ApiState>,
+	_auth: Require<{ perm::MANAGE_STORE }>,
+	Path((kind, id)): Path<(Kind, i32)>,
+) -> Result<StatusCode, SettingsError> {
+	let key = key_of(&state, kind, id).await?;
+
+	let txn = state.database.begin().await?;
+	// PayNow before commit, so a failure there leaves the listing as it was.
+	if let Some(product_id) = clear_listing(&txn, key).await? {
+		state
+			.paynow
+			.client
+			.delete_product(&product_id)
+			.await
+			.map_err(SettingsError::Unlist)?;
+	}
+	txn.commit().await?;
+
+	crate::api::v0::cosmetics::notify_catalog_updated(&state);
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
 fn read_doc(op: TransformOperation) -> TransformOperation {
 	op.id("readListing")
 		.summary("Read a product's listing")
 		.description(
 			"Returns the sale window, stock and purchase limits, gifting, discount, \
-			 requirement and rental settings of a cosmetic or bundle, or null when \
+			 requirement, rental and subscription settings of a cosmetic or bundle, or null when \
 			 none are set. `kind` is `cosmetics` or `bundles`; a variant id reads \
 			 its group's. Requires `MANAGE_STORE`.",
 		)
@@ -132,8 +186,8 @@ fn replace_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Replaces every setting of a cosmetic or bundle, enforced at checkout. \
 			 A variant id sets its group's. `for_sale: false` hides it from the \
-			 store and disables it on PayNow. The sale window, gifting and \
-			 coupon settings are also pushed to PayNow; a 502 means they were saved here \
+			 store and disables it on PayNow. The sale window, gifting, coupon and \
+			 subscription settings are also pushed to PayNow; a 502 means they were saved here \
 			 but not there, and `provision-paynow --sync-settings` repairs it. \
 			 Requires `MANAGE_STORE`.",
 		)
@@ -162,7 +216,7 @@ async fn replace(
 	Json(body): Json<SettingsBody>,
 ) -> Result<Json<Option<SettingsInfo>>, SettingsError> {
 	let key = key_of(&state, kind, id).await?;
-	validate(&state, &body).await?;
+	validate(&state, key, &body).await?;
 
 	let txn = state.database.begin().await?;
 
@@ -170,11 +224,7 @@ async fn replace(
 		.filter(key.settings_filter())
 		.one(&txn)
 		.await?;
-	let (cosmetic_id, cosmetic_group_id, bundle_id) = match key {
-		Key::Cosmetic(id) => (Some(id), None, None),
-		Key::Group(id) => (None, Some(id), None),
-		Key::Bundle(id) => (None, None, Some(id)),
-	};
+	let (cosmetic_id, cosmetic_group_id, bundle_id) = key.columns();
 	let active = entities::product_settings::ActiveModel {
 		id: existing.map_or(ActiveValue::NotSet, |row| ActiveValue::Unchanged(row.id)),
 		cosmetic_id: Set(cosmetic_id),
@@ -190,6 +240,7 @@ async fn replace(
 		for_sale: Set(body.for_sale),
 		requires_all: Set(body.requires_all),
 		expires_after_days: Set(body.expires_after_days),
+		subscription_months: Set(body.subscription_months),
 	};
 	let model = active.save(&txn).await?.try_into_model()?;
 
@@ -225,77 +276,11 @@ async fn replace(
 	))
 }
 
-fn unlist_doc(op: TransformOperation) -> TransformOperation {
-	op.id("unlistProduct")
-		.summary("Take a product off the store")
-		.description(
-			"Clears the price and storefront product of a cosmetic (its whole group \
-			 when grouped) or bundle, so it goes back to being an upload that is not \
-			 sold. A PayNow product behind it is hidden, not deleted. Price it again \
-			 to list it. Requires `MANAGE_STORE`.",
-		)
-		.tag("listings")
-}
-
-#[tracing::instrument(level = "debug", skip(state, _auth))]
-async fn unlist(
-	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_STORE }>,
-	Path((kind, id)): Path<(Kind, i32)>,
-) -> Result<StatusCode, SettingsError> {
-	let key = key_of(&state, kind, id).await?;
-	let product_id = key.product_id(&state.database).await?;
-
-	let txn = state.database.begin().await?;
-	match key {
-		Key::Cosmetic(id) => {
-			Cosmetic::update_many()
-				.col_expr(cosmetic::Column::StoreProductId, Expr::value(Option::<String>::None))
-				.col_expr(cosmetic::Column::BasePrice, Expr::value(Option::<f32>::None))
-				.filter(cosmetic::Column::Id.eq(id))
-				.exec(&txn)
-				.await?;
-		}
-		Key::Group(id) => {
-			Cosmetic::update_many()
-				.col_expr(cosmetic::Column::StoreProductId, Expr::value(Option::<String>::None))
-				.col_expr(cosmetic::Column::BasePrice, Expr::value(Option::<f32>::None))
-				.filter(cosmetic::Column::GroupId.eq(id))
-				.exec(&txn)
-				.await?;
-		}
-		Key::Bundle(id) => {
-			Bundles::update_many()
-				.col_expr(bundles::Column::StoreProductId, Expr::value(Option::<String>::None))
-				.col_expr(bundles::Column::BasePrice, Expr::value(Option::<f32>::None))
-				.filter(bundles::Column::Id.eq(id))
-				.exec(&txn)
-				.await?;
-		}
-	}
-	txn.commit().await?;
-
-	// A `local-` id is a free item with no PayNow product to hide.
-	if let Some(product_id) = product_id
-		&& !product_id.starts_with("local-")
-	{
-		state
-			.paynow
-			.client
-			.update_product(
-				&product_id,
-				&UpsertProduct {
-					is_hidden: Some(true),
-					..Default::default()
-				},
-			)
-			.await?;
-	}
-
-	Ok(StatusCode::NO_CONTENT)
-}
-
-async fn key_of(state: &ApiState, kind: Kind, id: i32) -> Result<Key, SettingsError> {
+pub(super) async fn key_of(
+	state: &ApiState,
+	kind: Kind,
+	id: i32,
+) -> Result<Key, SettingsError> {
 	match kind {
 		Kind::Cosmetics => Cosmetic::find_by_id(id)
 			.one(&state.database)
@@ -309,7 +294,11 @@ async fn key_of(state: &ApiState, kind: Kind, id: i32) -> Result<Key, SettingsEr
 	.ok_or(SettingsError::NotFound)
 }
 
-async fn validate(state: &ApiState, body: &SettingsBody) -> Result<(), SettingsError> {
+async fn validate(
+	state: &ApiState,
+	key: Key,
+	body: &SettingsBody,
+) -> Result<(), SettingsError> {
 	if let (Some(from), Some(until)) = (body.available_from, body.available_until)
 		&& from >= until
 	{
@@ -322,6 +311,7 @@ async fn validate(state: &ApiState, body: &SettingsBody) -> Result<(), SettingsE
 		body.customer_limit,
 		body.customer_limit_days,
 		body.expires_after_days,
+		body.subscription_months,
 	]
 		.into_iter()
 		.flatten()
@@ -333,6 +323,9 @@ async fn validate(state: &ApiState, body: &SettingsBody) -> Result<(), SettingsE
 		return Err(SettingsError::Invalid(
 			"customer_limit_days needs customer_limit",
 		));
+	}
+	if let Some(problem) = subscription_conflict(key, body) {
+		return Err(SettingsError::Invalid(problem));
 	}
 
 	let requirements: HashSet<i32> = body.requires.iter().copied().collect();
@@ -347,4 +340,45 @@ async fn validate(state: &ApiState, body: &SettingsBody) -> Result<(), SettingsE
 	}
 
 	Ok(())
+}
+
+/// What a subscription plan cannot also be.
+fn subscription_conflict(key: Key, body: &SettingsBody) -> Option<&'static str> {
+	body.subscription_months?;
+	if !matches!(key, Key::Bundle(_)) {
+		Some("Only a bundle can be a subscription")
+	} else if body.expires_after_days.is_some() {
+		Some("A subscription cannot also be a rental")
+	} else if !body.gifting_disabled {
+		Some("A subscription cannot be gifted; set gifting_disabled")
+	} else if body.stock_limit.is_some() || body.customer_limit.is_some() {
+		Some("A subscription cannot have a stock or customer limit")
+	} else {
+		None
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::{from_value, json};
+
+	use super::*;
+
+	#[test]
+	fn a_subscription_is_a_bundle_and_nothing_else() {
+		let conflict = |key, body| {
+			subscription_conflict(key, &from_value(body).expect("valid settings body"))
+		};
+		let plan = json!({ "subscription_months": 1, "gifting_disabled": true });
+		assert_eq!(conflict(Key::Bundle(1), plan.clone()), None);
+		assert!(conflict(Key::Cosmetic(1), plan).is_some());
+		for body in [
+			json!({ "subscription_months": 1, "gifting_disabled": true, "expires_after_days": 30 }),
+			json!({ "subscription_months": 1 }),
+			json!({ "subscription_months": 1, "gifting_disabled": true, "stock_limit": 10 }),
+			json!({ "subscription_months": 1, "gifting_disabled": true, "customer_limit": 1 }),
+		] {
+			assert!(conflict(Key::Bundle(1), body).is_some());
+		}
+	}
 }

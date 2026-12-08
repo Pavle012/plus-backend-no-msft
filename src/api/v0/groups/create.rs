@@ -32,7 +32,7 @@ use crate::{
 		v0::{
 			account::TokenAccess,
 			groups::{
-				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, find_user_by_uuid,
+				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, find_user_by_uuid, is_special,
 				load_group, member_ids, require_membership,
 			},
 			social::{are_friends, is_blocked_either_way},
@@ -120,8 +120,8 @@ fn claim_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Claims ownership of the eagerly-created Special Chat group (see \
 			 GET /special-chat), turning it into an ordinary group chat you \
-			 own - a fresh Special Chat group is created the next time one is \
-			 needed. Only works on that specific group.",
+			 own. No new Special Chat group is created for that player afterwards. \
+			 Only works on that specific group.",
 		)
 		.tag("groups")
 }
@@ -180,8 +180,9 @@ async fn delegations(
 }
 
 const PARTY_GROUP_NAME: &str = "Party";
+const SUPPORT_GROUP_NAME: &str = "Support";
 
-async fn summarize(
+pub(crate) async fn summarize(
 	state: &ApiState,
 	group: groups::Model,
 	viewer_id: i32,
@@ -202,8 +203,7 @@ async fn summarize(
 		.one(&state.database)
 		.await?;
 
-	let special =
-		group.kind == GroupKind::Group && group.owner_id.is_none() && group.name.is_none();
+	let special = is_special(&group);
 	let mut unread = false;
 	let mut awaiting_reply = false;
 	let last_message = match last_message {
@@ -249,7 +249,11 @@ async fn summarize(
 }
 
 fn display_name(kind: &GroupKind, name: Option<String>) -> Option<String> {
-	name.or_else(|| (*kind == GroupKind::Party).then(|| PARTY_GROUP_NAME.to_string()))
+	name.or_else(|| match kind {
+		GroupKind::Party => Some(PARTY_GROUP_NAME.to_string()),
+		GroupKind::Support => Some(SUPPORT_GROUP_NAME.to_string()),
+		_ => None,
+	})
 }
 
 pub(crate) async fn get_or_create_dm_group(

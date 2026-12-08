@@ -1,9 +1,21 @@
 mod daily;
+mod gift_code_export;
+mod gift_code_groups;
+mod gift_code_redeem;
+mod gift_code_revoke;
+mod gift_codes;
 mod kinds;
 mod requirements;
 mod rewards;
 
-use std::collections::{HashMap, HashSet};
+pub(in crate::api) use gift_code_export::SKIPPED_HEADER as GIFT_CODES_SKIPPED_HEADER;
+pub(in crate::api) use gift_code_groups::resume_gift_code_generation;
+pub(in crate::api) use gift_code_revoke::spawn_revoke_sweeper as spawn_gift_code_revoke_sweeper;
+
+use std::{
+	collections::{HashMap, HashSet},
+	time::Duration,
+};
 
 use aide::{
 	OperationIo,
@@ -20,7 +32,7 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use entities::{event, event_claim, prelude::*};
+use entities::{event, event_claim, prelude::*, sea_orm_active_enums::TransactionProvider};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
@@ -31,7 +43,7 @@ use serde_json::{Error as JsonError, from_value, json, to_value};
 use uuid::Uuid;
 
 use self::{
-	kinds::EventKind,
+	kinds::EventConfig,
 	requirements::{Progress, progress},
 	rewards::{Granted, Reward, deliver, grant},
 };
@@ -65,6 +77,26 @@ pub enum EventError {
 	RequirementsNotMet,
 	#[error("Events can only be used in-game")]
 	NotInGame,
+	#[error("No gift code matches that")]
+	UnknownCode,
+	#[error("Another gift code already uses that code")]
+	CodeTaken,
+	#[error("That gift code has been fully redeemed")]
+	UsedUp,
+	#[error("No gift code group with that id exists")]
+	GroupNotFound,
+	#[error("Couldn't find enough unused codes, try a longer code length")]
+	OutOfCodes,
+	#[error("Use at least {0} random characters for this many codes")]
+	CodeTooShort(usize),
+	#[error("You already redeemed a code from this promotion")]
+	GroupLimit,
+	#[error("This group's codes are still being made. Export it once they're all ready")]
+	StillGenerating,
+	#[error("Rewards from these codes are still being taken back. Try again in a few minutes")]
+	StillRevoking,
+	#[error("Too many attempts, try again later")]
+	RateLimited(Duration),
 	#[error("Stored event is malformed: {0}")]
 	Malformed(#[from] JsonError),
 	#[error(transparent)]
@@ -80,12 +112,24 @@ impl IntoResponse for EventError {
 		let status = match self {
 			Self::Grant(error) => return error.into_response(),
 			Self::Coupon(error) => return error.into_response(),
-			Self::NotFound | Self::NoSlot => StatusCode::NOT_FOUND,
-			Self::Invalid(_) | Self::NotYetAvailable | Self::RequirementsNotMet => {
+			Self::NotFound | Self::NoSlot | Self::UnknownCode | Self::GroupNotFound => {
+				StatusCode::NOT_FOUND
+			}
+			Self::Invalid(_)
+			| Self::CodeTooShort(_)
+			| Self::NotYetAvailable
+			| Self::RequirementsNotMet => {
 				StatusCode::BAD_REQUEST
 			}
-			Self::Expired => StatusCode::GONE,
-			Self::AlreadyClaimed | Self::SlugTaken => StatusCode::CONFLICT,
+			Self::Expired | Self::UsedUp => StatusCode::GONE,
+			Self::AlreadyClaimed
+			| Self::SlugTaken
+			| Self::CodeTaken
+			| Self::OutOfCodes
+			| Self::GroupLimit
+			| Self::StillGenerating
+			| Self::StillRevoking => StatusCode::CONFLICT,
+			Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
 			Self::NotInGame => StatusCode::FORBIDDEN,
 			Self::Malformed(_) | Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 		};
@@ -99,7 +143,7 @@ struct EventBody {
 	#[serde(default)]
 	slug: Option<String>,
 	#[serde(flatten)]
-	config: EventKind,
+	config: EventConfig,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -107,12 +151,12 @@ struct EventView {
 	id: i32,
 	name: String,
 	slug: Option<String>,
-	/// When the first reward opens.
+	/// The scheduled start, or when the first reward opens.
 	starts_at: DateTimeWithTimeZone,
-	/// When the last reward closes.
+	/// The scheduled end, or when the last reward closes.
 	ends_at: DateTimeWithTimeZone,
 	#[serde(flatten)]
-	config: EventKind,
+	config: EventConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -171,6 +215,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/admin/events/{id}/claims", get_with(self::claims, self::claims_doc))
 		.api_route("/events", get_with(self::active, self::active_doc))
 		.api_route("/events/{id}/claim/{slot}", post_with(self::claim, self::claim_doc))
+		.merge(gift_codes::router())
+		.merge(gift_code_groups::router())
+		.merge(gift_code_export::router())
+		.merge(gift_code_redeem::router())
+		.merge(gift_code_revoke::router())
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -185,8 +234,10 @@ fn create_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Create an event")
 		.description(
 			"Creates an event of the given `kind`. Each kind turns its settings \
-			 into rewards a player can claim once while they are open, and the \
-			 event runs from the first opening to the last closing. A \
+			 into rewards a player can claim once while they are open. The event \
+			 is only listed, and its rewards only claimable, from \
+			 `schedule.starts_at` until `schedule.ends_at`. Either left out falls \
+			 back to the first opening or the last closing. A \
 			 `daily_rewards` event opens one reward per UTC day for \
 			 `claim_window_hours`. An optional `slug` of lowercase letters, \
 			 digits and hyphens gives the event a unique handle clients can \
@@ -199,8 +250,8 @@ fn update_doc(op: TransformOperation) -> TransformOperation {
 	op.id("updateEvent")
 		.summary("Replace an event")
 		.description(
-			"Replaces an event's name, `slug` and settings. Leaving `slug` out \
-			 clears it. Claims are kept against their slot, so a slot already \
+			"Replaces an event's name, `slug`, `schedule` and settings. Leaving \
+			 `slug` or `schedule` out clears it. Claims are kept against their slot, so a slot already \
 			 claimed stays claimed. Requires `MANAGE_EVENTS`.",
 		)
 		.tag("events")
@@ -230,7 +281,7 @@ fn active_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listActiveEvents")
 		.summary("List running events")
 		.description(
-			"Lists events that have started and still have something open, \
+			"Lists events that have started and not yet ended, \
 			 with the caller's status for each reward. Game clients only.",
 		)
 		.tag("events")
@@ -361,18 +412,29 @@ async fn active(
 		.map(|claim| Ok(((claim.event_id, claim.slot), from_value(claim.granted)?)))
 		.collect::<Result<_, EventError>>()?;
 
+	let mut lifetime = HashMap::new();
 	let mut views = Vec::with_capacity(events.len());
 	for event in events {
-		let config: EventKind = from_value(event.config)?;
+		let config: EventConfig = from_value(event.config)?;
 		let mut slots = Vec::new();
-		for slot in config.slots() {
+		for slot in config.kind.slots() {
+			let slot = slot.within(event.starts_at, event.ends_at);
 			let granted = claimed.remove(&(event.id, slot.key.clone()));
+			if granted.is_none() && !slot.ever_opens() {
+				continue;
+			}
 			let status = status(slot.opens_at, slot.closes_at, granted.is_some(), now);
 			let window = (status == SlotStatus::Claimable).then_some((slot.opens_at, now));
 			slots.push(SlotView {
 				reward: (status != SlotStatus::Upcoming).then(|| slot.reward.clone()),
-				requirements: progress(&state.database, player.id, slot.requirements, window)
-					.await?,
+				requirements: progress(
+					&state.database,
+					player.id,
+					slot.requirements,
+					window,
+					&mut lifetime,
+				)
+				.await?,
 				slot: slot.key,
 				opens_at: slot.opens_at,
 				closes_at: slot.closes_at,
@@ -408,12 +470,14 @@ async fn claim(
 		.one(&state.database)
 		.await?
 		.ok_or(EventError::NotFound)?;
-	let config: EventKind = from_value(event.config)?;
+	let config: EventConfig = from_value(event.config)?;
 	let slot = config
+		.kind
 		.slots()
 		.into_iter()
 		.find(|slot| slot.key == key)
-		.ok_or(EventError::NoSlot)?;
+		.ok_or(EventError::NoSlot)?
+		.within(event.starts_at, event.ends_at);
 	let now = Utc::now().fixed_offset();
 	match status(slot.opens_at, slot.closes_at, false, now) {
 		SlotStatus::Upcoming => return Err(EventError::NotYetAvailable),
@@ -421,14 +485,15 @@ async fn claim(
 		SlotStatus::Claimable | SlotStatus::Claimed => {}
 	}
 	let window = Some((slot.opens_at, now));
-	let progress = progress(&state.database, player.id, slot.requirements, window).await?;
+	let progress =
+		progress(&state.database, player.id, slot.requirements, window, &mut HashMap::new()).await?;
 	if !progress.iter().all(|requirement| requirement.met) {
 		return Err(EventError::RequirementsNotMet);
 	}
 
 	let txn = state.database.begin().await?;
 	let metadata = json!({ "reason": "event", "event_id": id, "slot": key });
-	let granted = grant(&txn, &player, slot.reward, metadata).await?;
+	let granted = grant(&txn, &player, slot.reward, TransactionProvider::Event, metadata).await?;
 	EventClaim::insert(event_claim::ActiveModel {
 		event_id: Set(id),
 		user_id: Set(player.id),
@@ -458,6 +523,21 @@ fn view(event: event::Model) -> Result<EventView, EventError> {
 		ends_at: event.ends_at,
 		config: from_value(event.config)?,
 	})
+}
+
+/// Each slot that ever opens, by key, with its window cut to the event's.
+pub(super) fn slot_windows(
+	event: &event::Model,
+) -> Result<Vec<(String, DateTimeWithTimeZone, DateTimeWithTimeZone)>, JsonError> {
+	let config: EventConfig = from_value(event.config.clone())?;
+	Ok(config
+		.kind
+		.slots()
+		.into_iter()
+		.map(|slot| slot.within(event.starts_at, event.ends_at))
+		.filter(|slot| slot.ever_opens())
+		.map(|slot| (slot.key, slot.opens_at, slot.closes_at))
+		.collect())
 }
 
 fn slug_conflict(error: DbErr) -> EventError {
@@ -514,7 +594,7 @@ async fn checked_row(
 	}
 	let slug = slug(body.slug.as_deref())?;
 
-	let slots = body.config.slots();
+	let slots = body.config.kind.slots();
 	let mut keys = HashSet::new();
 	for slot in &slots {
 		if !keys.insert(slot.key.as_str()) {
@@ -527,12 +607,12 @@ async fn checked_row(
 			requirement.validate().map_err(EventError::Invalid)?;
 		}
 	}
-	let (Some(starts_at), Some(ends_at)) = (
-		slots.iter().map(|slot| slot.opens_at).min(),
-		slots.iter().map(|slot| slot.closes_at).max(),
-	) else {
+	let Some((starts_at, ends_at)) = body.config.window() else {
 		return Err(EventError::Invalid("An event needs at least one reward"));
 	};
+	if ends_at <= starts_at {
+		return Err(EventError::Invalid("An event must end after it starts"));
+	}
 
 	rewards::validate(db, slots.iter().map(|slot| slot.reward)).await?;
 
@@ -550,9 +630,9 @@ async fn checked_row(
 #[cfg(test)]
 mod tests {
 	use chrono::Duration;
-	use serde_json::{from_value, json};
+	use serde_json::{from_value, json, to_value};
 
-	use super::{EventError, SlotStatus, kinds::EventKind, slug, status};
+	use super::{EventError, SlotStatus, kinds::{EventConfig, EventKind}, slug, status};
 
 	#[test]
 	fn a_daily_reward_stays_claimable_for_its_window() {
@@ -573,6 +653,49 @@ mod tests {
 		assert_eq!(check(71, false), SlotStatus::Claimable, "late on the 3rd");
 		assert_eq!(check(72, false), SlotStatus::Missed);
 		assert_eq!(check(80, true), SlotStatus::Claimed);
+	}
+
+	#[test]
+	fn a_schedule_overrides_the_window_and_limits_the_rewards() {
+		let mut body = json!({
+			"kind": "daily_rewards",
+			"claim_window_hours": 24,
+			"rewards": [
+				{ "day": "2026-12-01", "reward": { "type": "cosmetic", "cosmetic_id": 1 } },
+				{ "day": "2026-12-02", "reward": { "type": "cosmetic", "cosmetic_id": 2 } },
+				{ "day": "2026-12-03", "reward": { "type": "cosmetic", "cosmetic_id": 3 } },
+			],
+		});
+		let unscheduled: EventConfig = from_value(body.clone()).unwrap();
+		let (first, last) = unscheduled.window().unwrap();
+		assert_eq!(last - first, Duration::days(3));
+
+		let (start, end) = (first + Duration::hours(12), first + Duration::hours(36));
+		body["schedule"] = json!({ "starts_at": start });
+		let config: EventConfig = from_value(body.clone()).unwrap();
+		assert_eq!(config.window(), Some((start, last)));
+
+		body["schedule"] = json!({ "starts_at": start, "ends_at": end });
+		let config: EventConfig = from_value(body).unwrap();
+		let config: EventConfig = from_value(to_value(config).unwrap()).unwrap();
+		assert_eq!(config.window(), Some((start, end)));
+
+		let slots: Vec<_> = config
+			.kind
+			.slots()
+			.into_iter()
+			.map(|slot| slot.within(start, end))
+			.collect();
+		assert_eq!((slots[0].opens_at, slots[0].closes_at), (start, first + Duration::hours(24)));
+		assert_eq!((slots[1].opens_at, slots[1].closes_at), (first + Duration::hours(24), end));
+		assert!(!slots[2].ever_opens());
+		for slot in &slots {
+			assert_ne!(
+				status(slot.opens_at, slot.closes_at, false, start - Duration::seconds(1)),
+				SlotStatus::Claimable
+			);
+			assert_eq!(status(slot.opens_at, slot.closes_at, false, end), SlotStatus::Missed);
+		}
 	}
 
 	#[test]

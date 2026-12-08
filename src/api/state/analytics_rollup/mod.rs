@@ -1,5 +1,6 @@
 mod catalog;
 mod clients;
+mod country;
 mod daily;
 mod hourly;
 mod retention;
@@ -10,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use chrono::{Days, NaiveDate, Utc};
 use entities::{
-	analytics_client_daily, analytics_cohort_retention, analytics_cosmetic_daily,
-	analytics_cosmetic_snapshot, analytics_daily, analytics_hourly, analytics_job_state,
-	analytics_session_length_daily, analytics_slot_snapshot, prelude::*, user,
+	analytics_client_daily, analytics_cohort_retention, analytics_cosmetic_snapshot,
+	analytics_country_daily, analytics_daily, analytics_hourly, analytics_item_daily,
+	analytics_item_snapshot, analytics_job_state, analytics_session_length_daily,
+	analytics_slot_snapshot, prelude::*, user,
 };
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait as _, ConnectionTrait as _,
@@ -98,8 +100,10 @@ async fn run_rollup(database: &DatabaseConnection) -> Result<Rollup, DbErr> {
 	let mut rows = Vec::new();
 	let mut hourly = Vec::new();
 	let mut lengths = Vec::new();
-	let mut cosmetics = Vec::new();
+	let mut items = Vec::new();
+	let mut countries = Vec::new();
 	let mut clients = Vec::new();
+	let keys = catalog::item_keys(&txn).await?;
 	let mut day = from;
 	while day <= to {
 		let spans = hourly::session_spans_for_day(&txn, day).await?;
@@ -113,7 +117,8 @@ async fn run_rollup(database: &DatabaseConnection) -> Result<Rollup, DbErr> {
 			computed_at,
 		));
 		lengths.extend(hourly::session_length_rows(day, &spans, computed_at));
-		cosmetics.extend(catalog::cosmetic_rows(&txn, day, computed_at).await?);
+		items.extend(catalog::item_rows(&txn, day, &keys, computed_at).await?);
+		countries.extend(country::country_rows(&txn, day, &spans, computed_at).await?);
 		clients.extend(clients::client_rows(&txn, day, computed_at).await?);
 
 		let Some(next) = day.succ_opt() else { break };
@@ -137,68 +142,24 @@ async fn run_rollup(database: &DatabaseConnection) -> Result<Rollup, DbErr> {
 	)
 	.await?;
 
-	// Both are keyed by what was seen, so a key that is gone on a recompute
-	// would otherwise keep its old count.
+	// Keyed by what was seen, so a key that is gone on a recompute would
+	// otherwise keep its old count.
 	AnalyticsClientDaily::delete_many()
 		.filter(analytics_client_daily::Column::Day.between(from, to))
 		.exec(&txn)
 		.await?;
-	// Views are counted live, so the rolled up columns are zeroed, not deleted.
-	AnalyticsCosmeticDaily::update_many()
-		.col_expr(analytics_cosmetic_daily::Column::Acquisitions, Expr::value(0))
-		.col_expr(analytics_cosmetic_daily::Column::AcquisitionsPaid, Expr::value(0))
-		.col_expr(analytics_cosmetic_daily::Column::AcquisitionsFree, Expr::value(0))
-		.col_expr(analytics_cosmetic_daily::Column::AcquisitionsGranted, Expr::value(0))
-		.col_expr(analytics_cosmetic_daily::Column::RevenueMinor, Expr::value(0i64))
-		.col_expr(analytics_cosmetic_daily::Column::Refunded, Expr::value(0))
-		.col_expr(analytics_cosmetic_daily::Column::ChargedBack, Expr::value(0))
-		.col_expr(analytics_cosmetic_daily::Column::RefundedMinor, Expr::value(0i64))
-		.col_expr(analytics_cosmetic_daily::Column::ChargedBackMinor, Expr::value(0i64))
-		.filter(analytics_cosmetic_daily::Column::Day.between(from, to))
+	AnalyticsItemDaily::delete_many()
+		.filter(analytics_item_daily::Column::Day.between(from, to))
+		.exec(&txn)
+		.await?;
+	AnalyticsCountryDaily::delete_many()
+		.filter(analytics_country_daily::Column::Day.between(from, to))
 		.exec(&txn)
 		.await?;
 
-	upsert(
-		&txn,
-		clients,
-		OnConflict::columns([
-			analytics_client_daily::Column::Day,
-			analytics_client_daily::Column::ClientVersion,
-			analytics_client_daily::Column::MinecraftVersion,
-			analytics_client_daily::Column::Loader,
-			analytics_client_daily::Column::Os,
-			analytics_client_daily::Column::Country,
-		])
-		.update_columns([
-			analytics_client_daily::Column::ActivePlayers,
-			analytics_client_daily::Column::ComputedAt,
-		])
-		.to_owned(),
-	)
-	.await?;
-
-	upsert(
-		&txn,
-		cosmetics,
-		OnConflict::columns([
-			analytics_cosmetic_daily::Column::Day,
-			analytics_cosmetic_daily::Column::CosmeticId,
-		])
-		.update_columns([
-			analytics_cosmetic_daily::Column::Acquisitions,
-			analytics_cosmetic_daily::Column::AcquisitionsPaid,
-			analytics_cosmetic_daily::Column::AcquisitionsFree,
-			analytics_cosmetic_daily::Column::AcquisitionsGranted,
-			analytics_cosmetic_daily::Column::RevenueMinor,
-			analytics_cosmetic_daily::Column::Refunded,
-			analytics_cosmetic_daily::Column::ChargedBack,
-			analytics_cosmetic_daily::Column::RefundedMinor,
-			analytics_cosmetic_daily::Column::ChargedBackMinor,
-			analytics_cosmetic_daily::Column::ComputedAt,
-		])
-		.to_owned(),
-	)
-	.await?;
+	insert(&txn, clients).await?;
+	insert(&txn, items).await?;
+	insert(&txn, countries).await?;
 
 	upsert(
 		&txn,
@@ -246,40 +207,26 @@ async fn run_rollup(database: &DatabaseConnection) -> Result<Rollup, DbErr> {
 	)
 	.await?;
 
-	let week = catalog::week_start(today);
-	let (cosmetic_snapshot, slot_snapshot) =
-		catalog::snapshot_rows(&txn, week, computed_at).await?;
+	if to == today {
+		let week = catalog::week_start(today);
+		let snapshot = catalog::snapshot_rows(&txn, week, computed_at).await?;
 
-	upsert(
-		&txn,
-		cosmetic_snapshot,
-		OnConflict::columns([
-			analytics_cosmetic_snapshot::Column::WeekStart,
-			analytics_cosmetic_snapshot::Column::CosmeticId,
-		])
-		.update_columns([
-			analytics_cosmetic_snapshot::Column::Owners,
-			analytics_cosmetic_snapshot::Column::Equipped,
-			analytics_cosmetic_snapshot::Column::ComputedAt,
-		])
-		.to_owned(),
-	)
-	.await?;
-
-	upsert(
-		&txn,
-		slot_snapshot,
-		OnConflict::columns([
-			analytics_slot_snapshot::Column::WeekStart,
-			analytics_slot_snapshot::Column::Slot,
-		])
-		.update_columns([
-			analytics_slot_snapshot::Column::EquippedPlayers,
-			analytics_slot_snapshot::Column::ComputedAt,
-		])
-		.to_owned(),
-	)
-	.await?;
+		AnalyticsItemSnapshot::delete_many()
+			.filter(analytics_item_snapshot::Column::WeekStart.eq(week))
+			.exec(&txn)
+			.await?;
+		AnalyticsCosmeticSnapshot::delete_many()
+			.filter(analytics_cosmetic_snapshot::Column::WeekStart.eq(week))
+			.exec(&txn)
+			.await?;
+		AnalyticsSlotSnapshot::delete_many()
+			.filter(analytics_slot_snapshot::Column::WeekStart.eq(week))
+			.exec(&txn)
+			.await?;
+		insert(&txn, snapshot.items).await?;
+		insert(&txn, snapshot.cosmetics).await?;
+		insert(&txn, snapshot.slots).await?;
+	}
 
 	txn.commit().await?;
 
@@ -313,6 +260,23 @@ where
 	while rows.peek().is_some() {
 		A::Entity::insert_many(rows.by_ref().take(per_chunk))
 			.on_conflict(on_conflict.clone())
+			.exec_without_returning(txn)
+			.await?;
+	}
+
+	Ok(())
+}
+
+/// For tables whose rows in the window were just deleted.
+async fn insert<A>(txn: &DatabaseTransaction, rows: Vec<A>) -> Result<(), DbErr>
+where
+	A: ActiveModelTrait + Send,
+	<A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
+{
+	let per_chunk = MAX_BIND_PARAMS / <A::Entity as EntityTrait>::Column::iter().count();
+	let mut rows = rows.into_iter().peekable();
+	while rows.peek().is_some() {
+		A::Entity::insert_many(rows.by_ref().take(per_chunk))
 			.exec_without_returning(txn)
 			.await?;
 	}

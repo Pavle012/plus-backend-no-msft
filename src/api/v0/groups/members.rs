@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	v0::groups::{GroupError, OwnPlayer, find_user_by_uuid, load_group, member_cap, member_ids, messages::notify_other_members, require_membership},
+	v0::groups::{GroupError, OwnPlayer, find_user_by_uuid, is_special, load_group, member_cap, member_ids, messages::notify_other_members, require_membership},
 	v0::social::is_blocked_either_way,
 	v0::websocket::structs::ClientBoundPacket,
 };
@@ -90,7 +90,10 @@ async fn rename(
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
 	}
-	if group.kind == GroupKind::Group && group.owner_id.is_none() && group.name.is_none() {
+	if group.kind == GroupKind::Support {
+		return Err(GroupError::SupportManaged);
+	}
+	if is_special(&group) {
 		return Err(GroupError::SpecialChatImmutable);
 	}
 
@@ -118,6 +121,9 @@ async fn add(
 	let group = load_group(&state, id).await?;
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
+	}
+	if group.kind == GroupKind::Support {
+		return Err(GroupError::SupportManaged);
 	}
 	if group.kind == GroupKind::Party {
 		return Err(GroupError::PartyManaged);
@@ -163,10 +169,13 @@ async fn remove(
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
 	}
+	if group.kind == GroupKind::Support {
+		return Err(GroupError::SupportManaged);
+	}
 	if group.kind == GroupKind::Party {
 		return Err(GroupError::PartyManaged);
 	}
-	if group.owner_id.is_none() && group.name.is_none() {
+	if is_special(&group) {
 		return Err(GroupError::SpecialChatImmutable);
 	}
 

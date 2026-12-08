@@ -4,8 +4,6 @@ use aide::{
 	transform::TransformOperation,
 };
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::RngCore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -64,14 +62,10 @@ async fn endpoint(
 		return Err(AuthorizeError::UnsupportedChallengeMethod);
 	}
 
-	let mut code_bytes = [0u8; 32];
-	rand::rng().fill_bytes(&mut code_bytes);
-	let code = URL_SAFE_NO_PAD.encode(code_bytes);
-
-	state
+	let code = state
 		.oidc_codes
-		.insert(
-			code.clone(),
+		.issue(
+			player.id,
 			AuthorizationCode {
 				minecraft_uuid: player.minecraft_uuid,
 				client_id: body.client_id,

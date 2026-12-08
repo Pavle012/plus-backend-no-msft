@@ -6,9 +6,9 @@ use schemars::JsonSchema;
 use sea_orm::{ColumnTrait as _, DbErr, EntityTrait, QueryFilter as _, prelude::*};
 use serde::Serialize;
 
-use super::{Sellable, live_rules, quote};
+use super::{RegionalPrices, Sellable, live_rules, quote};
 use crate::{
-	product_settings::{Key, SettingsInfo},
+	store::product_settings::{Key, SettingsInfo},
 	utils::money::to_cents,
 };
 
@@ -28,7 +28,8 @@ pub struct SaleInfo {
 	pub ends_at: Option<String>,
 }
 
-/// Prices every cosmetic in `cosmetics` against the sales running right now.
+/// Prices every cosmetic in `cosmetics` against the sales running right now,
+/// from the buyer's regional list price.
 ///
 /// Entries with no sale are left out, so a caller can treat a miss as "list
 /// price" without allocating anything per row.
@@ -36,6 +37,7 @@ pub(crate) async fn cosmetic_sales(
 	db: &impl ConnectionTrait,
 	cosmetics: &[cosmetic::Model],
 	settings: &HashMap<Key, SettingsInfo>,
+	prices: &RegionalPrices,
 ) -> Result<HashMap<i32, SaleInfo>, DbErr> {
 	let priced: Vec<&cosmetic::Model> = cosmetics
 		.iter()
@@ -57,13 +59,17 @@ pub(crate) async fn cosmetic_sales(
 			// Keyed by the row, not the storefront product: variants of one
 			// group share a product id and would collide.
 			product_id: row.id.to_string(),
-			list_minor: to_cents(row.base_price.unwrap_or_default()),
+			list_minor: prices.list_minor(
+				Key::of_cosmetic(row),
+				to_cents(row.base_price.unwrap_or_default()),
+			),
 			collection: row.collection,
 			tags: tags.get(&row.id).cloned().unwrap_or_default(),
 			cosmetic_ids: vec![row.id],
 			cosmetic_group_id: row.group_id,
 			bundle_id: None,
 			coupons_disabled: coupons_disabled(settings, Key::of_cosmetic(row)),
+			discounts_disabled: false,
 		})
 		.collect();
 
@@ -74,6 +80,7 @@ pub(crate) async fn bundle_sales(
 	db: &impl ConnectionTrait,
 	bundles: &[bundles::Model],
 	settings: &HashMap<Key, SettingsInfo>,
+	prices: &RegionalPrices,
 ) -> Result<HashMap<i32, SaleInfo>, DbErr> {
 	let priced: Vec<&bundles::Model> = bundles
 		.iter()
@@ -92,10 +99,16 @@ pub(crate) async fn bundle_sales(
 		.iter()
 		.map(|row| Sellable {
 			product_id: row.id.to_string(),
-			list_minor: to_cents(row.base_price.unwrap_or_default()),
+			list_minor: prices.list_minor(
+				Key::from(*row),
+				to_cents(row.base_price.unwrap_or_default()),
+			),
 			collection: row.collection,
 			bundle_id: Some(row.id),
 			coupons_disabled: coupons_disabled(settings, Key::from(*row)),
+			discounts_disabled: settings
+				.get(&Key::from(*row))
+				.is_some_and(|info| info.subscription_months.is_some()),
 			..Default::default()
 		})
 		.collect();
@@ -160,7 +173,7 @@ fn collect(
 	clippy::cast_precision_loss,
 	reason = "catalogue prices are far below the f32 mantissa"
 )]
-fn minor_to_major(minor: i64) -> f32 {
+pub(super) fn minor_to_major(minor: i64) -> f32 {
 	minor as f32 / 100.0
 }
 

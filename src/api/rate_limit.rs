@@ -196,6 +196,26 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientAddress {
 	}
 }
 
+pub(in crate::api) struct ClientOrPeerAddress(pub(in crate::api) Option<IpAddr>);
+
+impl aide::OperationInput for ClientOrPeerAddress {}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientOrPeerAddress {
+	type Rejection = std::convert::Infallible;
+
+	async fn from_request_parts(
+		parts: &mut axum::http::request::Parts,
+		state: &S,
+	) -> Result<Self, Self::Rejection> {
+		let Ok(ClientAddress(ip)) = ClientAddress::from_request_parts(parts, state).await;
+		let peer = parts
+			.extensions
+			.get::<ConnectInfo<SocketAddr>>()
+			.map(|ConnectInfo(addr)| addr.ip());
+		Ok(Self(ip.or(peer)))
+	}
+}
+
 pub(in crate::api) fn address_key(ip: IpAddr) -> IpAddr {
 	match ip.to_canonical() {
 		IpAddr::V6(ip) => {

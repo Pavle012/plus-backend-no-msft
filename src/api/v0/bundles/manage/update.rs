@@ -12,8 +12,11 @@ use serde::Deserialize;
 
 use crate::{
 	api::{ApiState, permissions::{Require, perm}},
-	storefront,
-	paynow::{PayNowError, models::UpsertProduct},
+	paynow::{PayNowError, catalog, models::UpsertProduct},
+	store::{
+		product_settings::Key,
+		storefront,
+	},
 	utils::money::to_cents,
 };
 
@@ -21,8 +24,6 @@ use crate::{
 pub enum UpdateError {
 	#[error("The requested bundle does not exist")]
 	MissingBundle,
-	#[error("The bundle has no storefront product to price")]
-	MissingProduct,
 	#[error(transparent)]
 	Description(#[from] crate::paynow::catalog::DescriptionLength),
 	#[error("Database error: {0}")]
@@ -37,7 +38,6 @@ impl IntoResponse for UpdateError {
 			match self {
 				Self::Description(_) => StatusCode::BAD_REQUEST,
 				Self::MissingBundle => StatusCode::NOT_FOUND,
-				Self::MissingProduct => StatusCode::BAD_REQUEST,
 				Self::PayNow(_) => StatusCode::BAD_GATEWAY,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
@@ -120,13 +120,34 @@ async fn endpoint(
 	// Resolved without calling PayNow yet: its price is a destructive patch,
 	// so the database has to commit first.
 	let price_update = match body.new_price {
-		Some(new_price) => Some(PriceUpdate {
-			store_product_id: bundle
-				.store_product_id
-				.clone()
-				.ok_or(UpdateError::MissingProduct)?,
-			base_price: new_price,
-		}),
+		Some(new_price) => {
+			let store_product_id = match bundle.store_product_id.clone() {
+				Some(product_id) => product_id,
+				// Never provisioned, or unlisted: additive, so safe before the
+				// transaction.
+				None => {
+					let description = match &body.description {
+						Some(description) => description.clone(),
+						None => bundle.description.clone(),
+					};
+					state
+						.paynow
+						.client
+						.create_product(
+							&catalog::bundle_slug(bundle.id),
+							body.name.as_deref().unwrap_or(&bundle.name),
+							description.as_deref(),
+							to_cents(new_price),
+							!body.enabled.unwrap_or(bundle.enabled),
+						)
+						.await?
+				}
+			};
+			Some(PriceUpdate {
+				store_product_id,
+				base_price: new_price,
+			})
+		}
 		None => None,
 	};
 	let visibility_product = bundle.store_product_id.clone();
@@ -153,6 +174,7 @@ async fn endpoint(
 		changed = true;
 	}
 	if let Some(price) = &price_update {
+		active.store_product_id = Set(Some(price.store_product_id.clone()));
 		active.base_price = Set(Some(price.base_price));
 		changed = true;
 	}
@@ -191,6 +213,12 @@ async fn endpoint(
 			.client
 			.set_product_price(&price.store_product_id, to_cents(price.base_price))
 			.await?;
+		storefront::push_regional_prices_or_warn(
+			&state.database,
+			&state.paynow.client,
+			Key::Bundle(body.bundle_id),
+		)
+		.await;
 	}
 
 	if let Some(enabled) = body.enabled
@@ -209,8 +237,9 @@ async fn endpoint(
 			.await?;
 	}
 
-	// A new collection changes which PayNow sales and coupons reach it.
-	if body.collection.is_some() {
+	// A new collection, or a product that did not exist until now, changes
+	// which PayNow sales and coupons reach it.
+	if body.collection.is_some() || price_update.is_some() {
 		storefront::sync_bundle_tags_or_warn(
 			&state.database,
 			&state.paynow.client,

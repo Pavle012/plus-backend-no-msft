@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::{Days, NaiveDate, Utc};
-use entities::{analytics_cohort_retention, daily_playtime, prelude::*};
+use entities::{analytics_cohort_retention, daily_playtime, prelude::*, user};
 use sea_orm::{
 	ActiveValue, ColumnTrait as _, DatabaseTransaction, DbErr, EntityTrait,
 	FromQueryResult, QueryFilter as _, QuerySelect as _, prelude::DateTimeWithTimeZone,
@@ -9,7 +9,7 @@ use sea_orm::{
 
 use super::day_bounds;
 use crate::{
-	database::{first_login_at, first_logins},
+	database::first_logins,
 	utils::time::start_of_day,
 };
 
@@ -42,7 +42,7 @@ pub(super) async fn collect_retention_cells(
 	});
 
 	let cohorts: HashMap<i32, NaiveDate> = first_logins(floor, Some(end))
-		.column_as(first_login_at(), "first_login_at")
+		.column(user::Column::FirstLoginAt)
 		.into_model::<CohortMember>()
 		.all(txn)
 		.await?

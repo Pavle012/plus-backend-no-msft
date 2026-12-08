@@ -132,6 +132,16 @@ pub(crate) struct PageQuery {
 	nb: Option<u64>,
 }
 
+impl PageQuery {
+	fn size(self) -> u64 {
+		self.nb.unwrap_or(default_page_size()).clamp(1, MAX_PAGE_SIZE)
+	}
+
+	fn index(self) -> u64 {
+		self.page.unwrap_or(default_page()).max(1) - 1
+	}
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct NumberedPage<T> {
 	pub(crate) items: Vec<T>,
@@ -158,17 +168,30 @@ where
 	C: ConnectionTrait,
 	S: PaginatorTrait<'db, C>,
 {
-	let size = query.nb.unwrap_or(default_page_size()).clamp(1, MAX_PAGE_SIZE);
-	let paginator = select.paginate(db, size);
+	let paginator = select.paginate(db, query.size());
 	let totals = paginator.num_items_and_pages().await?;
-	let items = paginator
-		.fetch_page(query.page.unwrap_or(default_page()).max(1) - 1)
-		.await?;
+	let items = paginator.fetch_page(query.index()).await?;
 	Ok(NumberedPage {
 		items,
 		total_items: totals.number_of_items,
 		total_pages: totals.number_of_pages,
 	})
+}
+
+/// One page of rows already in memory.
+pub(crate) fn page_of<T>(items: Vec<T>, query: PageQuery) -> NumberedPage<T> {
+	let size = query.size();
+	let total_items = u64::try_from(items.len()).unwrap_or(u64::MAX);
+	let skip = usize::try_from(query.index().saturating_mul(size)).unwrap_or(usize::MAX);
+	NumberedPage {
+		items: items
+			.into_iter()
+			.skip(skip)
+			.take(usize::try_from(size).unwrap_or(usize::MAX))
+			.collect(),
+		total_items,
+		total_pages: total_items.div_ceil(size),
+	}
 }
 
 /// Newest first by `id`, resuming after the cursor.

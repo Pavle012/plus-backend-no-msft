@@ -119,7 +119,7 @@ async fn token(
 		return Err(TokenError::UnsupportedGrant);
 	}
 
-	let Some(authorization) = state.oidc_codes.remove(&body.code).await else {
+	let Some(authorization) = state.oidc_codes.redeem(&body.code).await else {
 		return Err(TokenError::InvalidCode);
 	};
 

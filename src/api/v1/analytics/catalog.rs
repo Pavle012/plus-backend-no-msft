@@ -1,17 +1,21 @@
+use std::{cmp::Reverse, collections::HashMap};
+
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
 	extract::{Query, State},
 };
-use std::collections::HashMap;
-
 use chrono::{NaiveDate, Utc};
-use entities::{analytics_cosmetic_daily, analytics_cosmetic_snapshot, prelude::*};
+use entities::{
+	analytics_cosmetic_daily, analytics_cosmetic_snapshot, analytics_item_daily,
+	analytics_item_snapshot, cosmetic, cosmetic_group, prelude::*,
+	sea_orm_active_enums::CosmeticType,
+};
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait as _, EntityTrait, FromQueryResult, QueryFilter as _, QueryOrder as _,
 	QuerySelect as _,
-	sea_query::{Alias, Expr, SimpleExpr},
+	sea_query::{Alias, Expr},
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +37,8 @@ pub(super) enum CatalogSort {
 	Views,
 	Acquisitions,
 	Conversion,
+	/// Falls back to `acquisitions` without `VIEW_REVENUE`.
+	Revenue,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -41,53 +47,61 @@ pub(super) struct CatalogQuery {
 	period: AnalyticsPeriod,
 	#[serde(default)]
 	sort: CatalogSort,
-	#[serde(default = "default_limit")]
-	limit: u64,
-}
-
-fn default_limit() -> u64 {
-	50
+	/// Defaults to 50.
+	limit: Option<u64>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct CatalogResponse {
 	start: NaiveDate,
 	end: NaiveDate,
-	cosmetics: Vec<CatalogEntry>,
+	items: Vec<CatalogItem>,
 }
 
+/// A variant group, or a cosmetic that has no variants.
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct CatalogEntry {
-	cosmetic_id: i32,
+pub(super) struct CatalogItem {
+	group_id: Option<i32>,
+	cosmetic_id: Option<i32>,
 	name: Option<String>,
+	r#type: CosmeticType,
 	views: i64,
+	/// Distinct players who got the item each day, summed over the period.
 	acquisitions: i64,
-	acquisitions_paid: i64,
-	acquisitions_free: i64,
 	acquisitions_granted: i64,
-	/// A line's total shared evenly between the cosmetics it delivered.
+	acquisitions_event: i64,
+	acquisitions_paid: Option<i64>,
+	acquisitions_free: Option<i64>,
 	revenue_minor: Option<i64>,
-	/// Acquisitions taken back because the customer asked for their money.
 	refunded: Option<i64>,
-	/// Acquisitions taken back because the customer disputed the payment.
 	charged_back: Option<i64>,
 	refunded_minor: Option<i64>,
 	charged_back_minor: Option<i64>,
 	conversion: Option<f64>,
 	owners: Option<i32>,
 	equipped: Option<i32>,
-	/// `equipped / owners`: how many owners actually wear it.
 	shelf_rate: Option<f64>,
+	/// Empty for a standalone cosmetic.
+	variants: Vec<CatalogVariant>,
 }
 
-#[derive(Debug, FromQueryResult)]
-struct CatalogRow {
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct CatalogVariant {
 	cosmetic_id: i32,
-	views: Option<i64>,
+	variant_name: Option<String>,
+	views: i64,
+	owners: Option<i32>,
+	equipped: Option<i32>,
+}
+
+#[derive(Debug, Default, FromQueryResult)]
+struct ItemRow {
+	item_key: i32,
 	acquisitions: Option<i64>,
 	paid: Option<i64>,
 	free: Option<i64>,
 	granted: Option<i64>,
+	event: Option<i64>,
 	revenue: Option<i64>,
 	refunded: Option<i64>,
 	charged_back: Option<i64>,
@@ -95,26 +109,40 @@ struct CatalogRow {
 	charged_back_minor: Option<i64>,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct ViewRow {
+	cosmetic_id: i32,
+	views: Option<i64>,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct CosmeticRow {
+	id: i32,
+	name: Option<String>,
+	variant_name: Option<String>,
+	group_id: Option<i32>,
+	r#type: CosmeticType,
+}
+
 pub(super) fn catalog_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getAnalyticsCatalog")
-		.summary("Get per-cosmetic performance")
+		.summary("Get per-item performance")
 		.description(
-			"Views and acquisitions per cosmetic over the period.\n\nViews are counted \
-			 on `/cosmetics/view/{id}` only, so a cosmetic seen in a list but never \
-			 opened does not count. Conversion is acquisitions divided by views and can \
-			 exceed 1 for cosmetics acquired in a bundle without being opened first.\
-			 \n\n`acquisitions_paid` covers purchases that charged money and \
-			 `acquisitions_free` the ones that came to zero, priced from the order \
-			 line that delivered each cosmetic. `revenue_minor` splits a line's \
-			 total evenly across the cosmetics it delivered, so a bundle's price is \
-			 shared between its contents.\n\nAn acquisition stays counted on its day \
-			 after a refund; the refund shows up in `refunded` on the day it happened. \
-			 Each cosmetic is counted on its own, so variants of one group add up to \
-			 more than `cosmetics_acquired` in `/analytics/daily`.\n\n`refunded` and `charged_back` count \
-			 acquisitions taken back on the day they were taken back, kept apart \
-			 because a dispute says something different about a cosmetic than a \
-			 change of mind does. Both are read from the ownership trail, so they \
-			 survive a recompute; a dispute that was later won drops out.",
+			"Performance per item over the period, an item being a variant group or a \
+			 cosmetic without variants. A player who gets several variants of one group \
+			 counts once.\n\nViews are counted on `/cosmetics/view/{id}` and summed over \
+			 a group's variants. `acquisitions` counts distinct players per item per \
+			 day, summed over the days, so it matches `cosmetics_acquired` in \
+			 `/analytics/daily`. Conversion is acquisitions divided by views and can \
+			 exceed 1 for items acquired in a bundle without being opened.\n\n\
+			 `acquisitions_paid` covers purchases that charged money and \
+			 `acquisitions_free` the ones that came to zero, priced from the order line \
+			 that delivered the item. `revenue_minor` splits a line's total evenly over \
+			 the distinct items it delivered. `refunded` and `charged_back` count \
+			 returned order lines on the day they were returned, with their share of \
+			 the returned amount. Without `VIEW_REVENUE` all of these are null.\n\n\
+			 `owners`, `equipped` and the per-variant figures come from the latest \
+			 weekly snapshot on or before `end`.",
 		)
 		.tag("analytics")
 }
@@ -128,159 +156,173 @@ pub(super) async fn catalog_endpoint(
 	let show_revenue = permissions::has(granted, perm::VIEW_REVENUE);
 	let (start, end) =
 		resolve_series_bounds(query.period.validate()?, Utc::now().date_naive())?;
-	let limit = query.limit.clamp(1, MAX_PAGE_SIZE);
+	let limit = usize::try_from(query.limit.unwrap_or(50).clamp(1, MAX_PAGE_SIZE))
+		.unwrap_or(50);
 
-	let views = Expr::col(analytics_cosmetic_daily::Column::Views)
-		.sum()
-		.cast_as(Alias::new("bigint"));
-	let acquisitions = Expr::col(analytics_cosmetic_daily::Column::Acquisitions)
-		.sum()
-		.cast_as(Alias::new("bigint"));
-
-	let conversion: SimpleExpr = Expr::case(
-		Expr::expr(views.clone()).gt(0),
-		Expr::expr(acquisitions.clone())
-			.cast_as(Alias::new("double precision"))
-			.div(views.clone()),
-	)
-	.finally(0)
-	.into();
-
-	let order = match query.sort {
-		CatalogSort::Views => views.clone(),
-		CatalogSort::Acquisitions => acquisitions.clone(),
-		CatalogSort::Conversion => conversion,
+	let sum = |column: analytics_item_daily::Column| {
+		Expr::col(column).sum().cast_as(Alias::new("bigint"))
 	};
-
-	let rows = AnalyticsCosmeticDaily::find()
-		.filter(analytics_cosmetic_daily::Column::Day.gte(start))
-		.filter(analytics_cosmetic_daily::Column::Day.lte(end))
+	let rows: HashMap<i32, ItemRow> = AnalyticsItemDaily::find()
+		.filter(analytics_item_daily::Column::Day.between(start, end))
 		.select_only()
-		.column(analytics_cosmetic_daily::Column::CosmeticId)
-		.column_as(views, "views")
-		.column_as(acquisitions, "acquisitions")
+		.column(analytics_item_daily::Column::ItemKey)
+		.column_as(sum(analytics_item_daily::Column::Acquisitions), "acquisitions")
+		.column_as(sum(analytics_item_daily::Column::AcquisitionsPaid), "paid")
+		.column_as(sum(analytics_item_daily::Column::AcquisitionsFree), "free")
+		.column_as(sum(analytics_item_daily::Column::AcquisitionsGranted), "granted")
+		.column_as(sum(analytics_item_daily::Column::AcquisitionsEvent), "event")
+		.column_as(sum(analytics_item_daily::Column::RevenueMinor), "revenue")
+		.column_as(sum(analytics_item_daily::Column::Refunded), "refunded")
+		.column_as(sum(analytics_item_daily::Column::ChargedBack), "charged_back")
+		.column_as(sum(analytics_item_daily::Column::RefundedMinor), "refunded_minor")
 		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::AcquisitionsPaid)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"paid",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::AcquisitionsFree)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"free",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::AcquisitionsGranted)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"granted",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::RevenueMinor)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"revenue",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::Refunded)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"refunded",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::ChargedBack)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"charged_back",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::RefundedMinor)
-				.sum()
-				.cast_as(Alias::new("bigint")),
-			"refunded_minor",
-		)
-		.column_as(
-			Expr::col(analytics_cosmetic_daily::Column::ChargedBackMinor)
-				.sum()
-				.cast_as(Alias::new("bigint")),
+			sum(analytics_item_daily::Column::ChargedBackMinor),
 			"charged_back_minor",
 		)
-		.group_by(analytics_cosmetic_daily::Column::CosmeticId)
-		.order_by_desc(order)
-		.limit(limit)
-		.into_model::<CatalogRow>()
-		.all(&state.database)
-		.await?;
-
-	let names: HashMap<i32, Option<String>> = Cosmetic::find()
-		.filter(
-			entities::cosmetic::Column::Id.is_in(rows.iter().map(|row| row.cosmetic_id)),
-		)
+		.group_by(analytics_item_daily::Column::ItemKey)
+		.into_model::<ItemRow>()
 		.all(&state.database)
 		.await?
 		.into_iter()
-		.map(|found| (found.id, found.name))
+		.map(|row| (row.item_key, row))
 		.collect();
 
-	let snapshot_week = AnalyticsCosmeticSnapshot::find()
-		.filter(analytics_cosmetic_snapshot::Column::WeekStart.lte(end))
-		.order_by_desc(analytics_cosmetic_snapshot::Column::WeekStart)
+	let views: HashMap<i32, i64> = AnalyticsCosmeticDaily::find()
+		.filter(analytics_cosmetic_daily::Column::Day.between(start, end))
+		.select_only()
+		.column(analytics_cosmetic_daily::Column::CosmeticId)
+		.column_as(
+			Expr::col(analytics_cosmetic_daily::Column::Views)
+				.sum()
+				.cast_as(Alias::new("bigint")),
+			"views",
+		)
+		.group_by(analytics_cosmetic_daily::Column::CosmeticId)
+		.into_model::<ViewRow>()
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|row| (row.cosmetic_id, row.views.unwrap_or_default()))
+		.collect();
+
+	let cosmetics = Cosmetic::find()
+		.select_only()
+		.column(cosmetic::Column::Id)
+		.column(cosmetic::Column::Name)
+		.column(cosmetic::Column::VariantName)
+		.column(cosmetic::Column::GroupId)
+		.column(cosmetic::Column::Type)
+		.order_by_asc(cosmetic::Column::VariantOrder)
+		.into_model::<CosmeticRow>()
+		.all(&state.database)
+		.await?;
+	let groups: HashMap<i32, cosmetic_group::Model> = CosmeticGroup::find()
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|group| (group.id, group))
+		.collect();
+
+	let week = AnalyticsItemSnapshot::find()
+		.filter(analytics_item_snapshot::Column::WeekStart.lte(end))
+		.order_by_desc(analytics_item_snapshot::Column::WeekStart)
 		.one(&state.database)
 		.await?
 		.map(|row| row.week_start);
-
-	let mut stock: HashMap<i32, (i32, i32)> = HashMap::new();
-	if let Some(week) = snapshot_week {
-		for row in AnalyticsCosmeticSnapshot::find()
+	let mut item_stock: HashMap<i32, (i32, i32)> = HashMap::new();
+	let mut variant_stock: HashMap<i32, (i32, i32)> = HashMap::new();
+	if let Some(week) = week {
+		item_stock = AnalyticsItemSnapshot::find()
+			.filter(analytics_item_snapshot::Column::WeekStart.eq(week))
+			.all(&state.database)
+			.await?
+			.into_iter()
+			.map(|row| (row.item_key, (row.owners, row.equipped)))
+			.collect();
+		variant_stock = AnalyticsCosmeticSnapshot::find()
 			.filter(analytics_cosmetic_snapshot::Column::WeekStart.eq(week))
 			.all(&state.database)
 			.await?
-		{
-			stock.insert(row.cosmetic_id, (row.owners, row.equipped));
+			.into_iter()
+			.map(|row| (row.cosmetic_id, (row.owners, row.equipped)))
+			.collect();
+	}
+
+	let empty = ItemRow::default();
+	let mut items: HashMap<i32, CatalogItem> = HashMap::new();
+	for cosmetic in cosmetics {
+		let key = cosmetic.group_id.unwrap_or(-cosmetic.id);
+		let cosmetic_views = views.get(&cosmetic.id).copied().unwrap_or_default();
+		let item = items.entry(key).or_insert_with(|| {
+			let group = cosmetic.group_id.and_then(|id| groups.get(&id));
+			let row = rows.get(&key).unwrap_or(&empty);
+			let money = |value: Option<i64>| show_revenue.then(|| value.unwrap_or_default());
+			let stock = item_stock.get(&key).copied();
+
+			CatalogItem {
+				group_id: cosmetic.group_id,
+				cosmetic_id: cosmetic.group_id.is_none().then_some(cosmetic.id),
+				name: group.map_or_else(|| cosmetic.name.clone(), |group| Some(group.name.clone())),
+				r#type: group.map_or_else(|| cosmetic.r#type.clone(), |group| group.r#type.clone()),
+				views: 0,
+				acquisitions: row.acquisitions.unwrap_or_default(),
+				acquisitions_granted: row.granted.unwrap_or_default(),
+				acquisitions_event: row.event.unwrap_or_default(),
+				acquisitions_paid: money(row.paid),
+				acquisitions_free: money(row.free),
+				revenue_minor: money(row.revenue),
+				refunded: money(row.refunded),
+				charged_back: money(row.charged_back),
+				refunded_minor: money(row.refunded_minor),
+				charged_back_minor: money(row.charged_back_minor),
+				conversion: None,
+				owners: stock.map(|(owners, _)| owners),
+				equipped: stock.map(|(_, equipped)| equipped),
+				shelf_rate: stock
+					.filter(|&(owners, _)| owners > 0)
+					.map(|(owners, equipped)| f64::from(equipped) / f64::from(owners)),
+				variants: Vec::new(),
+			}
+		});
+
+		item.views += cosmetic_views;
+		if cosmetic.group_id.is_some() {
+			let stock = variant_stock.get(&cosmetic.id).copied();
+			item.variants.push(CatalogVariant {
+				cosmetic_id: cosmetic.id,
+				variant_name: cosmetic.variant_name,
+				views: cosmetic_views,
+				owners: stock.map(|(owners, _)| owners),
+				equipped: stock.map(|(_, equipped)| equipped),
+			});
 		}
 	}
 
-	let cosmetics: Vec<CatalogEntry> = rows
-		.into_iter()
-		.map(|row| {
-			let views = row.views.unwrap_or_default();
-			let acquisitions = row.acquisitions.unwrap_or_default();
+	let mut items: Vec<CatalogItem> = items.into_values().collect();
+	for item in &mut items {
+		#[expect(
+			clippy::cast_precision_loss,
+			reason = "counts are far below the f64 mantissa"
+		)]
+		let conversion = (item.views > 0).then(|| item.acquisitions as f64 / item.views as f64);
+		item.conversion = conversion;
+	}
 
-			CatalogEntry {
-				name: names.get(&row.cosmetic_id).cloned().flatten(),
-				cosmetic_id: row.cosmetic_id,
-				views,
-				acquisitions,
-				acquisitions_paid: row.paid.unwrap_or_default(),
-				acquisitions_free: row.free.unwrap_or_default(),
-				acquisitions_granted: row.granted.unwrap_or_default(),
-				// Money and give-backs only for VIEW_REVENUE; null otherwise.
-				revenue_minor: show_revenue.then(|| row.revenue.unwrap_or_default()),
-				refunded: show_revenue.then(|| row.refunded.unwrap_or_default()),
-				charged_back: show_revenue.then(|| row.charged_back.unwrap_or_default()),
-				refunded_minor: show_revenue.then(|| row.refunded_minor.unwrap_or_default()),
-				charged_back_minor: show_revenue
-					.then(|| row.charged_back_minor.unwrap_or_default()),
-				#[expect(
-					clippy::cast_precision_loss,
-					reason = "counts are far below the f64 mantissa"
-				)]
-				conversion: (views > 0).then(|| acquisitions as f64 / views as f64),
-				owners: stock.get(&row.cosmetic_id).map(|&(owners, _)| owners),
-				equipped: stock.get(&row.cosmetic_id).map(|&(_, equipped)| equipped),
-				shelf_rate: stock
-					.get(&row.cosmetic_id)
-					.filter(|&&(owners, _)| owners > 0)
-					.map(|&(owners, equipped)| f64::from(equipped) / f64::from(owners)),
-			}
-		})
-		.collect();
+	match (query.sort, show_revenue) {
+		(CatalogSort::Views, _) => items.sort_by_key(|item| Reverse(item.views)),
+		(CatalogSort::Revenue, true) => {
+			items.sort_by_key(|item| Reverse(item.revenue_minor.unwrap_or_default()));
+		}
+		(CatalogSort::Acquisitions | CatalogSort::Revenue, _) => {
+			items.sort_by_key(|item| Reverse(item.acquisitions));
+		}
+		(CatalogSort::Conversion, _) => items.sort_by(|a, b| {
+			b.conversion
+				.unwrap_or_default()
+				.total_cmp(&a.conversion.unwrap_or_default())
+		}),
+	}
+	items.truncate(limit);
 
-	Ok(Json(CatalogResponse {
-		start,
-		end,
-		cosmetics,
-	}))
+	Ok(Json(CatalogResponse { start, end, items }))
 }

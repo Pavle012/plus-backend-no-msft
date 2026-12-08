@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{Days, NaiveDate, Utc};
 use entities::{
 	analytics_daily, blocks, daily_login, daily_playtime, game_sessions, group_messages,
@@ -14,30 +16,19 @@ use sea_orm::{
 	ActiveValue, ColumnTrait as _, DatabaseTransaction, DbErr, EntityTrait, JoinType,
 	FromQueryResult, PaginatorTrait as _, QueryFilter as _, QuerySelect as _,
 	QueryTrait as _, RelationTrait as _, Select,
-	prelude::DateTimeWithTimeZone,
+	prelude::{DateTimeWithTimeZone, Json},
 	sea_query::{Alias, Expr, Func},
 };
 
+use serde_json::to_value;
+
 use crate::database::{
-	MONTHLY_WINDOW, active_players, count_acquired, count_first_logins, first_logins,
+	MONTHLY_WINDOW, PURCHASE_PROVIDERS, SALE_STATUSES, acquired_count, active_players, count_acquired, count_first_logins, first_logins,
 };
 
 use super::{CountValue, count_in_day, day_bounds};
 
 const WEEKLY_WINDOW: u64 = 6;
-
-const SALE_STATUSES: [TransactionStatus; 4] = [
-	TransactionStatus::Completed,
-	TransactionStatus::Refunded,
-	TransactionStatus::PartiallyRefunded,
-	TransactionStatus::Chargeback,
-];
-
-const PURCHASE_PROVIDERS: [TransactionProvider; 3] = [
-	TransactionProvider::Stripe,
-	TransactionProvider::Paynow,
-	TransactionProvider::Polyfrost,
-];
 
 #[derive(Debug, Default, FromQueryResult)]
 struct PlaytimeTotals {
@@ -46,7 +37,7 @@ struct PlaytimeTotals {
 }
 
 /// Overwritten on conflict, so a re-run replaces rather than accumulates.
-pub(super) fn rolled_up_columns() -> [analytics_daily::Column; 33] {
+pub(super) fn rolled_up_columns() -> [analytics_daily::Column; 34] {
 	use analytics_daily::Column as C;
 
 	[
@@ -63,6 +54,7 @@ pub(super) fn rolled_up_columns() -> [analytics_daily::Column; 33] {
 		C::CosmeticsAcquiredPaid,
 		C::CosmeticsAcquiredFree,
 		C::CosmeticsAcquiredGranted,
+		C::CosmeticsAcquiredByProvider,
 		C::TransactionsCompleted,
 		C::TransactionsRefunded,
 		C::GiftTransactions,
@@ -145,6 +137,7 @@ pub(super) async fn collect_day(
 			acquired_in_day(txn, OwnershipGrant::find(), bounds).await?,
 		),
 		cosmetics_acquired_paid: ActiveValue::Set(paid_cosmetics),
+		cosmetics_acquired_by_provider: ActiveValue::Set(acquired_by_provider(txn, bounds).await?),
 		cosmetics_acquired_free: ActiveValue::Set(free_cosmetics),
 		cosmetics_acquired_granted: ActiveValue::Set(
 			acquired_in_day(
@@ -177,13 +170,12 @@ pub(super) async fn collect_day(
 				.unwrap_or(i32::MAX),
 		),
 		gift_transactions: ActiveValue::Set(
-			count_in_day(
-				txn,
-				Transaction::find().filter(transaction::Column::Buyer.is_not_null()),
-				transaction::Column::CreatedAt,
-				bounds,
-			)
-			.await?,
+			sales_on_day(bounds)
+				.filter(transaction::Column::Buyer.is_not_null())
+				.count(txn)
+				.await?
+				.try_into()
+				.unwrap_or(i32::MAX),
 		),
 
 		friend_requests_sent: ActiveValue::Set(
@@ -310,7 +302,13 @@ pub(super) async fn collect_day(
 			)
 			.await?,
 		),
-		paying_users: ActiveValue::Set(paying_users(txn, sales_on_day(bounds)).await?),
+		paying_users: ActiveValue::Set(
+			paying_users(
+				txn,
+				sales_on_day(bounds).filter(transaction::Column::AmountMinor.gt(0)),
+			)
+			.await?,
+		),
 		tracked_link_hits: ActiveValue::Set(
 			count_in_day(
 				txn,
@@ -361,6 +359,28 @@ async fn paid_acquisitions(
 	Ok((paid, total - paid))
 }
 
+/// `{provider: count}`, counted like `count_acquired`.
+async fn acquired_by_provider(
+	txn: &DatabaseTransaction,
+	(start, end): (DateTimeWithTimeZone, DateTimeWithTimeZone),
+) -> Result<Json, DbErr> {
+	let counts: HashMap<TransactionProvider, i64> = OwnershipGrant::find()
+		.filter(ownership_grant::Column::GrantedAt.gte(start))
+		.filter(ownership_grant::Column::GrantedAt.lt(end))
+		.join(JoinType::InnerJoin, ownership_grant::Relation::Cosmetic.def())
+		.select_only()
+		.column(ownership_grant::Column::Provider)
+		.column_as(acquired_count(), "count")
+		.group_by(ownership_grant::Column::Provider)
+		.into_tuple::<(TransactionProvider, i64)>()
+		.all(txn)
+		.await?
+		.into_iter()
+		.collect();
+
+	to_value(counts).map_err(|error| DbErr::Json(error.to_string()))
+}
+
 async fn acquired_in_day(
 	txn: &DatabaseTransaction,
 	select: Select<OwnershipGrant>,
@@ -382,6 +402,7 @@ struct MoneyTotal {
 	total: Option<i64>,
 }
 
+/// Orders only: admin grants and event rewards also write transactions.
 fn sales_on_day(
 	(start, end): (DateTimeWithTimeZone, DateTimeWithTimeZone),
 ) -> Select<Transaction> {
@@ -389,6 +410,7 @@ fn sales_on_day(
 		.filter(transaction::Column::CreatedAt.gte(start))
 		.filter(transaction::Column::CreatedAt.lt(end))
 		.filter(transaction::Column::Status.is_in(SALE_STATUSES))
+		.filter(transaction::Column::Provider.is_in(PURCHASE_PROVIDERS))
 }
 
 /// Matched on the refund, not the row's current status: a later chargeback

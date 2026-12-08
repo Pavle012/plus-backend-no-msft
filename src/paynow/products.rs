@@ -1,3 +1,5 @@
+use reqwest::Method;
+
 use super::{
 	PayNowClient, PayNowError,
 	client::Retry,
@@ -89,5 +91,21 @@ impl PayNowClient {
 		.await?;
 
 		Ok(())
+	}
+
+	/// Already gone counts as deleted.
+	pub(crate) async fn delete_product(&self, product_id: &str) -> Result<(), PayNowError> {
+		match self
+			.forward(
+				Method::DELETE,
+				&format!("/products/{product_id}"),
+				None,
+				Retry::Idempotent,
+			)
+			.await
+		{
+			Err(error) if !error.is_not_found() => Err(error),
+			_ => Ok(()),
+		}
 	}
 }

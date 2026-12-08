@@ -1,28 +1,34 @@
 use std::{sync::OnceLock, time::Duration};
 
 use aide::{
-        OperationIo,
-        axum::{ApiRouter, routing::post_with},
-        operation::OperationInput,
-        transform::TransformOperation,
+	OperationIo,
+	axum::{ApiRouter, routing::post_with},
+	transform::TransformOperation,
 };
 use axum::{
-        Json,
-        extract::{FromRequestParts, Query, State, rejection::QueryRejection},
-        http::{StatusCode, request::Parts},
-        response::IntoResponse,
+	Json,
+	extract::{Query, State, rejection::QueryRejection},
+	http::{HeaderValue, StatusCode, header::RETRY_AFTER},
+	response::IntoResponse,
 };
+use chrono::{DateTime, TimeDelta, Utc};
+use entities::user;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::login_key::{self, KeyAuthError, LoginKeyHeader};
+use super::{
+	AuthTime, AuthenticatedPlayer, TokenAccess,
+	login_key::{self, KeyAuthError, LoginKeyHeader},
+	mint_token,
+};
 use crate::{
-        api::ApiState,
-        database::{
-                ClientInfo, DatabaseUserExt, record_client_day, record_client_info,
-                record_daily_login, record_monthly_active_login, record_player_geo,
-        },
+	api::{ApiState, buyer::ClientCountry},
+	database::{
+		ClientInfo, DatabaseUserExt, record_client_day, record_client_info,
+		record_daily_login, record_first_login, record_monthly_active_login,
+		record_player_geo,
+	},
 };
 
 const MOJANG_HAS_JOINED: &str = "https://sessionserver.mojang.com/session/minecraft/hasJoined";
@@ -82,22 +88,42 @@ pub struct SessionserverLoginSuccess {
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum LoginError {
-        #[error("The passed player UUID was not a valid UUID: {0}")]
-        InvalidUuid(#[from] QueryRejection),
-        #[error("Unable to authenticate with the session server: {0}")]
-        SessionserverAuthentication(#[source] reqwest::Error),
-        #[error("Unable to construct authentication token: {0}")]
-        TokenCreation(#[from] pasetors::errors::Error),
-        #[error("Unable to update login analytics: {0}")]
-        Database(#[from] sea_orm::error::DbErr),
-        #[error("Session server authentication did not succeed")]
-        Unauthorized,
-        #[error("This login mode requires the `player` UUID query parameter")]
-        MissingPlayer,
-        #[error("The username is not valid for this login mode")]
-        InvalidUsername,
-        #[error("{0}")]
-        Key(#[from] KeyAuthError),
+	#[error("The passed player UUID was not a valid UUID: {0}")]
+	InvalidUuid(#[from] QueryRejection),
+	#[error("Unable to authenticate with the session server: {0}")]
+	SessionserverAuthentication(#[source] reqwest::Error),
+	#[error("Mojang sessionserver is rate limiting us")]
+	SessionserverRateLimited,
+	#[error("Unable to construct authentication token: {0}")]
+	TokenCreation(#[from] pasetors::errors::Error),
+	#[error("Unable to update login analytics: {0}")]
+	Database(#[from] sea_orm::error::DbErr),
+	#[error("Session server authentication did not succeed")]
+	Unauthorized,
+	#[error("The token's Mojang login is too old to refresh")]
+	RefreshExpired,
+	#[error("This login mode requires the `player` UUID query parameter")]
+	MissingPlayer,
+	#[error("The username is not valid for this login mode")]
+	InvalidUsername,
+	#[error("{0}")]
+	Key(#[from] KeyAuthError),
+}
+
+/// How long `/refresh` keeps extending a Mojang login before `/login` is needed again.
+const REFRESH_WINDOW: TimeDelta = TimeDelta::days(7);
+const TOKEN_TTL: Duration = Duration::from_secs(60 * 60 * 2);
+/// Mojang sends no `Retry-After`, so we pick the back-off.
+const RATE_LIMITED_RETRY_SECS: &str = "60";
+
+fn refresh_endpoint_doc(op: TransformOperation) -> TransformOperation {
+	op.id("refreshToken")
+		.summary("Swap a valid login token for a fresh one")
+		.description(
+			"Mints a new token without asking Mojang, as long as the bearer token is unexpired \
+			 and its `/login` was less than 7 days ago. On 401, call `/login` again.",
+		)
+		.tag("account")
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -120,91 +146,66 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 }
 
 impl IntoResponse for LoginError {
-        fn into_response(self) -> axum::response::Response {
-                crate::api::error_response(
-                        match self {
-                                Self::InvalidUuid(_) => StatusCode::BAD_REQUEST,
-                                Self::SessionserverAuthentication(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                                Self::TokenCreation(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                                Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                                Self::Unauthorized => StatusCode::UNAUTHORIZED,
-                                Self::MissingPlayer => StatusCode::BAD_REQUEST,
-                                Self::InvalidUsername => StatusCode::BAD_REQUEST,
-                                Self::Key(KeyAuthError::Database(_)) => StatusCode::INTERNAL_SERVER_ERROR,
-                                Self::Key(_) => StatusCode::UNAUTHORIZED,
-                        },
-                        self,
-                )
-        }
+	fn into_response(self) -> axum::response::Response {
+		let rate_limited = matches!(self, Self::SessionserverRateLimited);
+		let mut response = crate::api::error_response(
+			match self {
+				Self::InvalidUuid(_) => StatusCode::BAD_REQUEST,
+				Self::SessionserverAuthentication(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::SessionserverRateLimited => StatusCode::SERVICE_UNAVAILABLE,
+				Self::TokenCreation(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Unauthorized | Self::RefreshExpired => StatusCode::UNAUTHORIZED,
+				Self::MissingPlayer => StatusCode::BAD_REQUEST,
+				Self::InvalidUsername => StatusCode::BAD_REQUEST,
+				Self::Key(KeyAuthError::Database(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Key(_) => StatusCode::UNAUTHORIZED,
+			},
+			self,
+		);
+		if rate_limited {
+			response
+				.headers_mut()
+				.insert(RETRY_AFTER, HeaderValue::from_static(RATE_LIMITED_RETRY_SECS));
+		}
+		response
+	}
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct LoginQuery {
-        /// The username of the player to login as
-        #[schemars(example = &"Hypixel")]
-        username: String,
-        /// The serverId that was given to Mojang for authentication
-        ///
-        /// This should ideally be randomly generated on the client
-        #[schemars(example = &"FnuhJQCStLeUOIwnrHgBjiTolqWRBBSe")]
-        server_id: String,
-        /// The player's UUID. Used when the backend runs with `REQUIRE_LOGIN_KEY`
-        /// or `TRUST_CLIENT_LOGIN`; ignored otherwise.
-        player: Option<Uuid>,
-        /// Version of the PolyPlus mod. Optional; older clients omit it.
-        #[schemars(example = &"1.4.2")]
-        client_version: Option<String>,
-        #[schemars(example = &"1.21.4")]
-        minecraft_version: Option<String>,
-        #[schemars(example = &"fabric")]
-        loader: Option<String>,
-        #[schemars(example = &"windows")]
-        os: Option<String>,
-        #[schemars(example = &"10.0.22631")]
-        os_version: Option<String>,
-        #[schemars(example = &"21.0.5")]
-        java_version: Option<String>,
+	/// The username of the player to login as
+	#[schemars(example = &"Hypixel")]
+	username: String,
+	/// The serverId that was given to Mojang for authentication
+	///
+	/// This should ideally be randomly generated on the client
+	#[schemars(example = &"FnuhJQCStLeUOIwnrHgBjiTolqWRBBSe")]
+	server_id: String,
+	/// The player's UUID. Used when the backend runs with `REQUIRE_LOGIN_KEY`
+	/// or `TRUST_CLIENT_LOGIN`; ignored otherwise.
+	player: Option<Uuid>,
+	#[serde(flatten)]
+	client: ClientQuery,
 }
 
-struct ClientCountry(Option<String>);
-
-/// Cloudflare's placeholders: `XX` for an unresolvable address, `T1` for Tor.
-const UNRESOLVED_COUNTRIES: [&str; 2] = ["XX", "T1"];
-
-fn normalize_country(value: &str) -> Option<String> {
-        let country = value.trim().to_ascii_uppercase();
-
-        (country.len() == 2
-                && country.bytes().all(|b| b.is_ascii_uppercase())
-                && !UNRESOLVED_COUNTRIES.contains(&country.as_str()))
-        .then_some(country)
+/// What the game reports about itself; launchers and scripts send none of it.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ClientQuery {
+	/// Version of the PolyPlus mod. Optional; older clients omit it.
+	#[schemars(example = &"1.4.2")]
+	client_version: Option<String>,
+	#[schemars(example = &"1.21.4")]
+	minecraft_version: Option<String>,
+	#[schemars(example = &"fabric")]
+	loader: Option<String>,
+	#[schemars(example = &"windows")]
+	os: Option<String>,
+	#[schemars(example = &"10.0.22631")]
+	os_version: Option<String>,
+	#[schemars(example = &"21.0.5")]
+	java_version: Option<String>,
 }
-
-impl OperationInput for ClientCountry {
-        fn operation_input(
-                _ctx: &mut aide::generate::GenContext,
-                _operation: &mut aide::openapi::Operation,
-        ) {
-        }
-}
-
-impl<S: Sync> FromRequestParts<S> for ClientCountry {
-        type Rejection = std::convert::Infallible;
-
-        async fn from_request_parts(
-                parts: &mut Parts,
-                _state: &S,
-        ) -> Result<Self, Self::Rejection> {
-                Ok(Self(
-                        parts
-                                .headers
-                                .get("cf-ipcountry")
-                                .and_then(|value| value.to_str().ok())
-                                .and_then(normalize_country),
-                ))
-        }
-}
-
 /// Drops anything that does not look like a version or platform string, so
 /// a malformed value cannot skew the rollup.
 fn normalize_client_field(value: Option<String>) -> Option<String> {
@@ -231,7 +232,12 @@ pub struct LoginResponse {
 }
 
 pub(super) fn router() -> ApiRouter<ApiState> {
-        ApiRouter::new().api_route("/login", post_with(self::endpoint, self::endpoint_doc))
+	ApiRouter::new()
+		.api_route("/login", post_with(self::endpoint, self::endpoint_doc))
+		.api_route(
+			"/refresh",
+			post_with(self::refresh_endpoint, self::refresh_endpoint_doc),
+		)
 }
 
 /// Asks a Mojang-compatible session server whether `username` has joined
@@ -249,6 +255,10 @@ async fn verify_has_joined(
                 .send()
                 .await
                 .map_err(LoginError::SessionserverAuthentication)?;
+
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                return Err(LoginError::SessionserverRateLimited);
+        }
 
         // Mojang answers 204 when the player has not joined; some
         // authlib-injector servers answer 403 or 404 instead.
@@ -312,62 +322,104 @@ async fn endpoint(
                 .await?
         };
 
-        let player =
-                entities::prelude::User::get_or_create(&state.database, player_uuid).await?;
-        entities::prelude::User::set_username(&state.database, player.id, &query.username)
-                .await?;
+	let player =
+		entities::prelude::User::get_or_create(&state.database, player_uuid).await?;
+	entities::prelude::User::set_username(&state.database, player.id, &query.username).await?;
 
-        record_monthly_active_login(&state.database, player.id).await?;
-        record_daily_login(&state.database, player.id).await?;
+	let token = sign_in(&state, &player, query.client, country, Utc::now()).await?;
 
-        let client_info = ClientInfo {
-                client_version: normalize_client_field(query.client_version),
-                minecraft_version: normalize_client_field(query.minecraft_version),
-                loader: normalize_client_field(query.loader),
-                os: normalize_client_field(query.os),
-                os_version: normalize_client_field(query.os_version),
-                java_version: normalize_client_field(query.java_version),
-        };
-        // Only the mod reports these, so they are what marks a token as a game client.
-        let is_game_client = !client_info.is_empty();
+	#[cfg(debug_assertions)]
+	tracing::debug!(%token, %player.id, "authenticated player");
 
-        record_client_day(&state.database, player.id, &client_info, country.as_deref())
-                .await?;
-        record_client_info(&state.database, player.id, client_info).await?;
+	Ok(Json(LoginResponse { token }))
+}
 
-        if let Some(country) = country {
-                record_player_geo(&state.database, player.id, &country).await?;
-        }
+#[tracing::instrument(level = "debug", skip(state))]
+async fn refresh_endpoint(
+	State(state): State<ApiState>,
+	AuthenticatedPlayer(player): AuthenticatedPlayer,
+	AuthTime(authenticated_at): AuthTime,
+	ClientCountry(country): ClientCountry,
+	Query(client): Query<ClientQuery>,
+) -> Result<Json<LoginResponse>, LoginError> {
+	if Utc::now() - authenticated_at > REFRESH_WINDOW {
+		return Err(LoginError::RefreshExpired);
+	}
 
-        let token = super::mint_token(
-                &state,
-                player_uuid,
-                is_game_client,
-                Duration::from_secs(60 * 60 * 2 /* 2h */),
-                super::TokenAccess::Player,
-        )?;
+	let token = sign_in(&state, &player, client, country, authenticated_at).await?;
 
-        #[cfg(debug_assertions)]
-        tracing::debug!(%token, %player.id, "authenticated player");
+	Ok(Json(LoginResponse { token }))
+}
 
-        Ok(Json(LoginResponse { token }))
+/// Records the login analytics and mints the token; shared by `/login` and `/refresh`.
+async fn sign_in(
+	state: &ApiState,
+	player: &user::Model,
+	client: ClientQuery,
+	country: Option<String>,
+	authenticated_at: DateTime<Utc>,
+) -> Result<String, LoginError> {
+	record_first_login(&state.database, player).await?;
+	record_monthly_active_login(&state.database, player.id).await?;
+	record_daily_login(&state.database, player.id).await?;
+
+	let client_info = ClientInfo {
+		client_version: normalize_client_field(client.client_version),
+		minecraft_version: normalize_client_field(client.minecraft_version),
+		loader: normalize_client_field(client.loader),
+		os: normalize_client_field(client.os),
+		os_version: normalize_client_field(client.os_version),
+		java_version: normalize_client_field(client.java_version),
+	};
+	// Only the mod reports these, so they are what marks a token as a game client.
+	let is_game_client = !client_info.is_empty();
+
+	record_client_day(&state.database, player.id, &client_info, country.as_deref()).await?;
+	record_client_info(&state.database, player.id, client_info).await?;
+
+	if let Some(country) = country {
+		record_player_geo(&state.database, player.id, &country).await?;
+	}
+
+	Ok(mint_token(
+		state,
+		player.minecraft_uuid,
+		is_game_client,
+		TOKEN_TTL,
+		TokenAccess::Player,
+		Some(authenticated_at),
+	)?)
 }
 
 #[cfg(test)]
 mod tests {
-        use super::normalize_country;
+	use axum::{
+		extract::Query,
+		http::{StatusCode, Uri, header::RETRY_AFTER},
+		response::IntoResponse,
+	};
 
-        #[test]
-        fn keeps_country_codes_and_drops_everything_else() {
-                assert_eq!(normalize_country("pl").as_deref(), Some("PL"));
-                assert_eq!(normalize_country("DE").as_deref(), Some("DE"));
+	use super::{LoginError, LoginQuery};
 
-                for unresolved in ["XX", "T1", "", "GBR", "1", "P1", "  "] {
-                        assert_eq!(
-                                normalize_country(unresolved),
-                                None,
-                                "{unresolved:?} is not a country we can store",
-                        );
-                }
-        }
+	#[test]
+	fn login_query_still_takes_the_client_fields_inline() {
+		let uri: Uri = "/login?username=Hypixel&server_id=abc&client_version=1.4.2&os=windows"
+			.parse()
+			.unwrap();
+		let Query(query) = Query::<LoginQuery>::try_from_uri(&uri).unwrap();
+
+		assert_eq!(query.username, "Hypixel");
+		assert_eq!(query.client.client_version.as_deref(), Some("1.4.2"));
+		assert_eq!(query.client.os.as_deref(), Some("windows"));
+		assert_eq!(query.client.loader, None);
+	}
+
+	#[test]
+	fn mojang_rate_limits_ask_clients_to_back_off() {
+		let response = LoginError::SessionserverRateLimited.into_response();
+
+		assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+		assert!(response.headers().contains_key(RETRY_AFTER));
+	}
 }
+

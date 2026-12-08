@@ -1,19 +1,22 @@
 #![forbid(clippy::unwrap_used, unsafe_code)]
+#[cfg(target_os = "linux")]
+use tikv_jemallocator::Jemalloc;
 use tracing_subscriber::{
 	EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt as _,
 };
 
-use crate::commands::backend_args;
+use crate::{commands::backend_args, utils::diagnostics::spawn_signal_dumps};
 
 mod api;
 mod commands;
 mod database;
-mod ownership;
 mod paynow;
-mod pricing;
-mod product_settings;
-mod storefront;
+mod store;
 mod utils;
+
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
 
 #[tokio::main]
 async fn main() {
@@ -34,9 +37,15 @@ async fn main() {
 	let args = backend_args().run();
 
 	match args.command {
-		commands::Subcommand::Serve(args) => api::start(args).await,
+		commands::Subcommand::Serve(args) => {
+			spawn_signal_dumps();
+			api::start(args).await;
+		}
 		commands::Subcommand::ProvisionPaynow(args) => {
 			commands::provision::run(args).await;
+		}
+		commands::Subcommand::BackfillOrders(args) => {
+			commands::backfill_orders::run(args).await;
 		}
 	}
 }

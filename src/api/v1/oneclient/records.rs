@@ -305,6 +305,9 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 }
 
 pub(super) fn storage(state: &ApiState) -> Result<&SyncStorage, SyncError> {
+	if !state.settings.get().cluster_sharing.enabled {
+		return Err(SyncError::Unavailable);
+	}
 	state.oneclient_sync.as_ref().ok_or(SyncError::Unavailable)
 }
 

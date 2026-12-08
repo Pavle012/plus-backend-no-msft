@@ -28,15 +28,20 @@ use super::{
 	webhook::{broadcast, run},
 };
 use crate::{
-	api::{ApiState, rate_limit::address_key},
+	api::{ApiState, buyer::BuyerRegion, rate_limit::address_key},
 	database::{DatabaseTransactionExt, DatabaseUserExt, OrderCharge},
 	paynow::{
-		PayNowError,
+		Customer, PayNowError,
 		checkouts::NewCheckout,
 		models::{CreateCheckoutLine, OrderLine},
 	},
-	pricing::{Quote, Rule, Sellable, live_rules, normalise_code, quote, redeem},
-	product_settings::{self, Key, Settings},
+	store::{
+		pricing::{
+			Quote, RegionalPrices, Rule, Sellable, live_rules, normalise_code, quote, redeem,
+		},
+		product_settings::{self, Key, Settings},
+		subscriptions,
+	},
 };
 
 /// Wrapped so aide leaves it out of the OpenAPI document. `None` when the
@@ -85,6 +90,12 @@ pub(super) enum CreateError {
 	MissingUrl,
 	#[error("Player already owns {0}")]
 	AlreadyOwned(String),
+	#[error("Player is already subscribed to {0}")]
+	AlreadySubscribed(String),
+	#[error("A subscription has to be bought on its own")]
+	SubscriptionNotAlone,
+	#[error("Promo codes do not apply to subscriptions")]
+	SubscriptionDiscount,
 	#[error("No products were requested")]
 	NoProducts,
 	#[error("A checkout may contain at most {MAX_CHECKOUT_LINES} products")]
@@ -124,6 +135,7 @@ impl IntoResponse for CreateError {
 					StatusCode::INTERNAL_SERVER_ERROR
 				}
 				CreateError::AlreadyOwned(_)
+				| CreateError::AlreadySubscribed(_)
 				| CreateError::SoldOut(_)
 				| CreateError::LimitReached(_) => StatusCode::CONFLICT,
 				CreateError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -135,6 +147,8 @@ impl IntoResponse for CreateError {
 				| CreateError::UnknownReferral(_)
 				| CreateError::NotAvailable(_)
 				| CreateError::GiftingDisabled(_)
+				| CreateError::SubscriptionNotAlone
+				| CreateError::SubscriptionDiscount
 				| CreateError::MissingRequirement(_)
 				| CreateError::RejectedByProvider(_) => StatusCode::BAD_REQUEST,
 			},
@@ -184,7 +198,9 @@ pub fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			"gifted, needs a cosmetic the player lacks, or a promo code or ",
 			"creator code is rejected. A basket that totals nothing after ",
 			"discounts is granted immediately without a hosted checkout, and ",
-			"the return url is sent back instead with `completed` set."
+			"the return url is sent back instead with `completed` set. A ",
+			"subscription must be bought alone, not as a gift and without ",
+			"discounts; 409 when the player already has it renewing."
 		))
 		.tag("checkout")
 }
@@ -193,6 +209,7 @@ pub fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 pub(super) async fn endpoint(
 	State(state): State<ApiState>,
 	BuyerIp(ip): BuyerIp,
+	buyer_region: BuyerRegion,
 	Json(request): Json<CreateRequest>,
 ) -> Result<Json<CreateResponse>, CreateError> {
 	let CreateRequest {
@@ -237,26 +254,46 @@ pub(super) async fn endpoint(
 		}
 	}
 
-	let cosmetics: Vec<_> = resolved
-		.values()
-		.flat_map(Product::cosmetics)
-		.cloned()
-		.collect();
-	reject_already_owned(&state, player, &cosmetics).await?;
-
 	let keys: Vec<Key> = resolved.values().map(Product::key).collect();
 	let settings = product_settings::load(&state.database, &keys).await?;
+
+	let basket: Vec<(String, bool)> = products
+		.iter()
+		.filter_map(|id| resolved.get(id))
+		.map(|product| (product.name(), is_subscription(product, &settings)))
+		.collect();
+	let subscription = subscription_rules(&basket, buyer != player, !promo_codes.is_empty())?;
+	// Renewing extends what it grants, so owning it is no reason to refuse.
+	if subscription {
+		reject_already_subscribed(&state, player, &resolved).await?;
+	} else {
+		let cosmetics: Vec<_> = resolved
+			.values()
+			.flat_map(Product::cosmetics)
+			.cloned()
+			.collect();
+		reject_already_owned(&state, player, &cosmetics).await?;
+	}
+
 	enforce_settings(&state, &products, &resolved, &settings, player, buyer).await?;
 
 	// Priced here, not at PayNow: the sales and coupons are ours, and the
 	// buyer has to be charged the number the store showed them.
+	let BuyerRegion { country, region } = buyer_region;
+	let region_id = region.as_ref().map(|region| region.id.clone());
+	let prices = RegionalPrices::load(&state.database, region, &keys).await?;
 	let applied = apply_discounts(
 		&state,
 		&products,
 		&resolved,
 		&settings,
+		&prices,
 		&promo_codes,
-		referral.as_ref().and_then(|(_, coupon)| coupon.as_deref()),
+		// PayNow's coupons are not usable on a subscription.
+		referral
+			.as_ref()
+			.and_then(|(_, coupon)| coupon.as_deref())
+			.filter(|_| !subscription),
 		buyer,
 	)
 	.await?;
@@ -274,8 +311,14 @@ pub(super) async fn endpoint(
 	if let Some(code) = &referral {
 		metadata.insert("referral".to_string(), code.clone());
 	}
+	if let Some(region) = region_id {
+		metadata.insert("region".to_string(), region);
+	}
+	if let Some(country) = &country {
+		metadata.insert("country".to_string(), country.clone());
+	}
 
-	if applied.quote.total_minor == 0 {
+	if applied.quote.total_minor == 0 && !subscription {
 		return grant_free(&state, player, buyer, applied.quote, metadata, referral).await;
 	}
 
@@ -293,6 +336,7 @@ pub(super) async fn endpoint(
 			quantity: 1,
 			// The checkout's customer is who pays; the line's is who receives.
 			gift_to_customer_id: (buyer != player).then(|| player_customer.clone()),
+			subscription: subscription.then_some(true),
 		})
 		.collect();
 
@@ -307,7 +351,10 @@ pub(super) async fn endpoint(
 			return_url: &state.paynow.return_url,
 			cancel_url: &state.paynow.cancel_url,
 			metadata,
-			customer_ip: ip,
+			customer: Customer {
+				ip,
+				country: country.as_deref(),
+			},
 		})
 		.await
 		// Everything else was validated first, so PayNow blaming the request
@@ -341,6 +388,7 @@ async fn grant_free(
 	referral: Option<String>,
 ) -> Result<Json<CreateResponse>, CreateError> {
 	let order_id = Uuid::now_v7().to_string();
+	let now = Utc::now();
 	let lines: Vec<OrderLine> = quote
 		.lines
 		.iter()
@@ -384,6 +432,11 @@ async fn grant_free(
 					amount_minor: Some(0),
 					currency: Some(quote.currency.clone()),
 					discount_minor: Some(quote.discount_minor),
+					subtotal_minor: Some(0),
+					tax_minor: Some(0),
+					ordered_at: Some(now),
+					completed_at: Some(now),
+					..Default::default()
 				},
 				referral,
 			)
@@ -395,6 +448,7 @@ async fn grant_free(
 					player,
 					transaction: &transaction,
 					currency: quote.currency,
+					completed_at: now,
 				},
 				&lines,
 			)
@@ -505,6 +559,53 @@ async fn reject_already_owned(
 	))
 }
 
+fn is_subscription(product: &Product, settings: &HashMap<Key, Settings>) -> bool {
+	settings
+		.get(&product.key())
+		.is_some_and(|settings| settings.model.subscription_months.is_some())
+}
+
+/// Whether the basket of (name, is subscription) buys a subscription, which
+/// must be bought alone, for oneself, with no promo codes.
+fn subscription_rules(
+	basket: &[(String, bool)],
+	gift: bool,
+	promo_codes: bool,
+) -> Result<bool, CreateError> {
+	let Some((name, _)) = basket.iter().find(|(_, subscription)| *subscription) else {
+		return Ok(false);
+	};
+	if basket.len() > 1 {
+		return Err(CreateError::SubscriptionNotAlone);
+	}
+	if gift {
+		return Err(CreateError::GiftingDisabled(name.clone()));
+	}
+	if promo_codes {
+		return Err(CreateError::SubscriptionDiscount);
+	}
+	Ok(true)
+}
+
+/// A subscription that is ending can be bought again.
+async fn reject_already_subscribed(
+	state: &ApiState,
+	player: Uuid,
+	resolved: &HashMap<String, Product>,
+) -> Result<(), CreateError> {
+	let Some(player_id) = user_id(state, player).await? else {
+		return Ok(());
+	};
+	for product in resolved.values() {
+		if let Key::Bundle(bundle_id) = product.key()
+			&& subscriptions::renewing(&state.database, player_id, bundle_id).await?
+		{
+			return Err(CreateError::AlreadySubscribed(product.name()));
+		}
+	}
+	Ok(())
+}
+
 /// Stock is checked, not reserved: it is virtual, so a rare oversell by a
 /// racing checkout costs nothing.
 async fn enforce_settings(
@@ -611,11 +712,13 @@ struct AppliedDiscounts {
 }
 
 /// Quotes the basket against our own sales and coupons.
+#[expect(clippy::too_many_arguments, reason = "the whole basket")]
 async fn apply_discounts(
 	state: &ApiState,
 	product_ids: &[String],
 	resolved: &HashMap<String, Product>,
 	settings: &HashMap<Key, Settings>,
+	prices: &RegionalPrices,
 	codes: &[String],
 	referral_coupon: Option<&str>,
 	buyer: Uuid,
@@ -683,7 +786,9 @@ async fn apply_discounts(
 				.get(&product.key())
 				.is_some_and(|settings| settings.model.coupons_disabled);
 
-			Some(product.sellable(product_id, &tags, coupons_disabled))
+			let mut line = product.sellable(product_id, &tags, coupons_disabled, prices);
+			line.discounts_disabled = is_subscription(product, settings);
+			Some(line)
 		})
 		.collect();
 
@@ -723,3 +828,37 @@ async fn tags_by_cosmetic(
 /// The store sells in one currency; `provision-paynow` refuses to run against
 /// a store that does not.
 const CHECKOUT_CURRENCY: &str = "usd";
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn basket(lines: &[(&str, bool)]) -> Vec<(String, bool)> {
+		lines
+			.iter()
+			.map(|(name, subscription)| ((*name).to_owned(), *subscription))
+			.collect()
+	}
+
+	#[test]
+	fn a_subscription_is_bought_alone_for_oneself_undiscounted() {
+		let plan = basket(&[("Plus", true)]);
+		assert!(matches!(subscription_rules(&plan, false, false), Ok(true)));
+		assert!(matches!(
+			subscription_rules(&basket(&[("Cape", false), ("Hat", false)]), true, true),
+			Ok(false)
+		));
+		assert!(matches!(
+			subscription_rules(&basket(&[("Plus", true), ("Cape", false)]), false, false),
+			Err(CreateError::SubscriptionNotAlone)
+		));
+		assert!(matches!(
+			subscription_rules(&plan, true, false),
+			Err(CreateError::GiftingDisabled(name)) if name == "Plus"
+		));
+		assert!(matches!(
+			subscription_rules(&plan, false, true),
+			Err(CreateError::SubscriptionDiscount)
+		));
+	}
+}

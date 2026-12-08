@@ -105,4 +105,15 @@ futures = "0.3.32"
 regex = "1.12.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 webp-animation = { version = "0.10", features = ["static"] }
-plusrenderer = { git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.1.0" }
+plusrenderer = { git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.3.1" }
+
+[features]
+nameplate-engine = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["taskdump"] }
+jemalloc_pprof = { version = "0.9", features = ["symbolize"] }
+tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
