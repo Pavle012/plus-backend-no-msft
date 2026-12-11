@@ -1,12 +1,15 @@
+use std::{collections::HashMap, slice};
+
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
 	extract::{Path, State}
 };
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAuthorKind, SupportTicketStatus},
+	support_incidents,
 	support_projects,
 	support_test_builds,
 	support_tickets
@@ -27,7 +30,7 @@ use sea_orm::{
 	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
@@ -52,7 +55,7 @@ use crate::api::{
 			replies::{Reply, after_reply, send_reply, staff_header},
 			test_builds::{BuildUpload, check_upload, presign_upload, project_on_ticket}
 		},
-		test_builds::{self, link_expiry}
+		test_builds::{self, Delivery, link_expiry}
 	}
 };
 
@@ -69,6 +72,48 @@ const WRONG_PROJECT: &str = "wrong_project";
 const HAS_BUILD: &str = "has_build";
 const NOT_SENT: &str = "not_sent";
 const ERROR: &str = "error";
+const UPLOAD_FAILED: &str = "upload_failed";
+const RETRY_STALE_MINUTES: i64 = 10;
+const REASONS: [&str; 10] = [
+	INCIDENT,
+	BLOCKED,
+	CLOSED,
+	GONE,
+	OVER_LIMIT,
+	WRONG_PROJECT,
+	HAS_BUILD,
+	NOT_SENT,
+	ERROR,
+	UPLOAD_FAILED
+];
+const SEND_ROW_SQL: &str = "SELECT kind, test_build_batch_id, text, results FROM \
+                            issue_ticket_sends WHERE id = $1 AND issue_id = $2";
+const SET_RESULT_SQL: &str = concat!(
+	"UPDATE issue_ticket_sends SET results = (SELECT jsonb_agg(CASE WHEN x.e->>'ticket_id' ",
+	"= $2 THEN $3::jsonb ELSE x.e END ORDER BY x.i) FROM jsonb_array_elements(results) ",
+	"WITH ORDINALITY AS x(e, i)) WHERE id = $1 AND EXISTS (SELECT 1 FROM ",
+	"jsonb_array_elements(results) y WHERE y->>'ticket_id' = $2 AND y->>'status' = $4) ",
+	"RETURNING id"
+);
+const SETTLE_SQL: &str = concat!(
+	"UPDATE issue_ticket_sends SET results = (SELECT jsonb_agg(CASE WHEN x.e->>'ticket_id' ",
+	"= $2 AND x.e->>'status' IN ('pending', $4) THEN $3::jsonb ELSE x.e END ORDER BY x.i) ",
+	"FROM jsonb_array_elements(results) WITH ORDINALITY AS x(e, i)) WHERE ",
+	"test_build_batch_id = $1 AND EXISTS (SELECT 1 FROM jsonb_array_elements(results) y ",
+	"WHERE y->>'ticket_id' = $2 AND y->>'status' IN ('pending', $4))"
+);
+const CLAIM_SQL: &str = concat!(
+	"UPDATE issue_ticket_sends SET results = (SELECT jsonb_agg(CASE WHEN x.e->>'ticket_id' ",
+	"= $2 THEN $3::jsonb ELSE x.e END ORDER BY x.i) FROM jsonb_array_elements(results) ",
+	"WITH ORDINALITY AS x(e, i)) WHERE id = $1 AND EXISTS (SELECT 1 FROM ",
+	"jsonb_array_elements(results) y WHERE y->>'ticket_id' = $2 AND (y->>'status' = ",
+	"'failed' OR (y->>'status' = 'pending' AND (y->>'retry_at')::timestamptz < $4))) ",
+	"RETURNING id"
+);
+const BLOCKED_SQL: &str = "SELECT 1 AS blocked FROM support_contacts c LEFT JOIN \"user\" \
+                           u ON u.id = c.user_id WHERE c.id = $1 AND \
+                           (COALESCE(c.blocked_until > now(), false) OR \
+                           COALESCE(u.blacklisted, false))";
 
 const LINKED_OPEN_SQL: &str = concat!(
 	"SELECT k.id, (COALESCE(c.blocked_until > now(), false) OR COALESCE(u.blacklisted, \
@@ -124,7 +169,8 @@ impl SendKind {
 pub(super) enum TicketStatus {
 	Sent,
 	Skipped,
-	Failed
+	Failed,
+	Pending
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -217,15 +263,119 @@ pub(super) fn counts(results: &[TicketResult]) -> (usize, usize, usize) {
 			match result.status {
 				TicketStatus::Sent => (sent + 1, skipped, failed),
 				TicketStatus::Skipped => (sent, skipped + 1, failed),
-				TicketStatus::Failed => (sent, skipped, failed + 1)
+				TicketStatus::Failed => (sent, skipped, failed + 1),
+				TicketStatus::Pending => (sent, skipped, failed)
 			}
 		})
+}
+
+fn pending(results: &[TicketResult]) -> usize {
+	results
+		.iter()
+		.filter(|result| result.status == TicketStatus::Pending)
+		.count()
+}
+
+pub(in crate::api) async fn delivery_skip(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<Option<&'static str>, DbErr> {
+	if ticket.status == SupportTicketStatus::Closed {
+		return Ok(Some(CLOSED));
+	}
+	if ticket.incident_id.is_some() {
+		return Ok(Some(INCIDENT));
+	}
+	let blocked = db
+		.query_one(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			BLOCKED_SQL,
+			[ticket.contact_id.into()]
+		))
+		.await?
+		.is_some();
+	Ok(blocked.then_some(BLOCKED))
+}
+
+async fn settle(
+	db: &impl ConnectionTrait,
+	batch_id: Uuid,
+	ticket_id: Uuid,
+	status: TicketStatus,
+	reason: Option<&'static str>
+) -> Result<(), DbErr> {
+	let entry = json!({ "ticket_id": ticket_id, "status": status, "reason": reason });
+	let also = if status == TicketStatus::Sent { "failed" } else { "pending" };
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		SETTLE_SQL,
+		[
+			batch_id.into(),
+			ticket_id.to_string().into(),
+			entry.into(),
+			also.into()
+		]
+	))
+	.await?;
+	Ok(())
+}
+
+pub(in crate::api) async fn batch_delivered(
+	db: &impl ConnectionTrait,
+	batch_id: Uuid,
+	ticket_id: Uuid
+) -> Result<(), DbErr> {
+	settle(db, batch_id, ticket_id, TicketStatus::Sent, None).await
+}
+
+pub(in crate::api) async fn batch_skipped(
+	db: &impl ConnectionTrait,
+	batch_id: Uuid,
+	ticket_id: Uuid,
+	reason: &'static str
+) -> Result<(), DbErr> {
+	settle(db, batch_id, ticket_id, TicketStatus::Skipped, Some(reason)).await
+}
+
+pub(in crate::api) async fn batch_failed(
+	db: &impl ConnectionTrait,
+	batch_id: Uuid,
+	ticket_id: Uuid,
+	uploaded: bool
+) -> Result<(), DbErr> {
+	let reason = if uploaded { NOT_SENT } else { UPLOAD_FAILED };
+	settle(db, batch_id, ticket_id, TicketStatus::Failed, Some(reason)).await
+}
+
+async fn reconcile(
+	db: &impl ConnectionTrait,
+	batch_id: Uuid,
+	results: &mut [TicketResult]
+) -> Result<(), DbErr> {
+	for result in results
+		.iter_mut()
+		.filter(|result| result.status == TicketStatus::Failed)
+	{
+		let delivered = SupportTestBuilds::find()
+			.filter(support_test_builds::Column::BatchId.eq(batch_id))
+			.filter(support_test_builds::Column::TicketId.eq(result.ticket_id))
+			.filter(support_test_builds::Column::SentAt.is_not_null())
+			.count(db)
+			.await? > 0;
+		if delivered {
+			batch_delivered(db, batch_id, result.ticket_id).await?;
+			result.status = TicketStatus::Sent;
+			result.reason = None;
+		}
+	}
+	Ok(())
 }
 
 struct Plan {
 	targets: Vec<support_tickets::Model>,
 	skipped: Vec<TicketResult>,
-	over_limit: usize
+	over_limit: usize,
+	incidents: HashMap<Uuid, Uuid>
 }
 
 async fn plan(
@@ -249,11 +399,13 @@ async fn plan(
 	let mut plan = Plan {
 		targets: Vec::new(),
 		skipped: Vec::new(),
-		over_limit: 0
+		over_limit: 0,
+		incidents: HashMap::new()
 	};
 	for linked in linked_open(db, staff, issue_id).await? {
 		let ticket = linked.ticket;
-		let reason = if ticket.incident_id.is_some() {
+		let reason = if let Some(incident_id) = ticket.incident_id {
+			plan.incidents.insert(ticket.id, incident_id);
 			Some(INCIDENT)
 		} else if linked.blocked {
 			Some(BLOCKED)
@@ -397,7 +549,9 @@ pub(super) struct PreviewTicket {
 	number: i64,
 	send: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	reason: Option<&'static str>
+	reason: Option<&'static str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	incident_title: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -417,7 +571,8 @@ pub(super) fn preview_doc(op: TransformOperation) -> TransformOperation {
 			 the caller can open, plus the tickets of incidents filed against the \
 			 issue, newest first, with `send: true` for the ones a send \
 			 would reach. Skipped tickets carry a `reason`: `incident` (they get the \
-			 incident's messages), `blocked`, `over_limit` (past \
+			 incident's messages; `incident_title` names it), `blocked`, `over_limit` \
+			 (past \
 			 `issue_tracker.send_to_tickets.max_tickets`, newest kept), and for test \
 			 builds `wrong_project` or `has_build` (the ticket already has the build \
 			 named by `test_build_id`). `kind: test_build` needs `SUPPORT_DEV` as a \
@@ -452,6 +607,18 @@ pub(super) async fn preview(
 		source.as_ref()
 	)
 	.await?;
+	let incident_ids: Vec<Uuid> = plan.incidents.values().copied().collect();
+	let titles: HashMap<Uuid, String> = if incident_ids.is_empty() {
+		HashMap::new()
+	} else {
+		SupportIncidents::find()
+			.filter(support_incidents::Column::Id.is_in(incident_ids))
+			.all(db)
+			.await?
+			.into_iter()
+			.map(|incident| (incident.id, incident.title))
+			.collect()
+	};
 	let mut tickets: Vec<PreviewTicket> = plan
 		.targets
 		.iter()
@@ -459,14 +626,20 @@ pub(super) async fn preview(
 			ticket_id: ticket.id,
 			number: ticket.number,
 			send: true,
-			reason: None
+			reason: None,
+			incident_title: None
 		})
 		.collect();
 	tickets.extend(plan.skipped.iter().map(|result| PreviewTicket {
 		ticket_id: result.ticket_id,
 		number: result.number,
 		send: false,
-		reason: result.reason
+		reason: result.reason,
+		incident_title: plan
+			.incidents
+			.get(&result.ticket_id)
+			.and_then(|id| titles.get(id))
+			.cloned()
 	}));
 	Ok(Json(SendPreview {
 		kind: body.kind,
@@ -507,6 +680,7 @@ pub(super) struct SendOutcome {
 	sent: usize,
 	skipped: usize,
 	failed: usize,
+	pending: usize,
 	results: Vec<TicketResult>,
 	test_build_batch_id: Option<Uuid>,
 	upload: Option<BuildUpload>
@@ -518,8 +692,8 @@ pub(super) fn send_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Reaches the tickets `previewSendToLinkedTickets` marks `send: true` and \
 			 answers with a result per ticket: `sent`, `skipped` (with the preview's \
-			 `reason`, or `closed` and `gone` when a ticket changed meanwhile) or \
-			 `failed`. `kind: question` takes `text` (at most 500 characters), sent as \
+			 `reason`, or `closed` and `gone` when a ticket changed meanwhile), \
+			 `failed` or `pending`. `kind: question` takes `text` (at most 500 characters), sent as \
 			 a helper reply from the caller that doesn't claim tickets; it needs a \
 			 maintainer of the issue's project or `MANAGE_SUPPORT`. `kind: test_build` \
 			 needs `SUPPORT_DEV` as a maintainer of the issue's project and takes \
@@ -528,8 +702,9 @@ pub(super) fn send_doc(op: TransformOperation) -> TransformOperation {
 			 optional `target_version` and `mod_id`). Every ticket gets its own build \
 			 sharing the file and `test_build_batch_id`. With `upload` the answer \
 			 carries a pre-signed `upload` like `createSupportTestBuild`, and the \
-			 tickets get the build once the file lands. Test builds go out from the \
-			 panel only, not over MCP. `409 no_tickets` when no ticket can get it."
+			 tickets get the build once the file lands: their results stay `pending` \
+			 until then, and `getSendToLinkedTickets` shows where they stand. Test \
+			 builds go out from the panel only, not over MCP. `409 no_tickets` when no ticket can get it."
 		)
 		.tag("issues")
 }
@@ -553,8 +728,8 @@ async fn ask(
 	let Some(ticket) = releases::lock_ticket(&txn, ticket_id).await? else {
 		return Ok(Some(GONE));
 	};
-	if ticket.status == SupportTicketStatus::Closed {
-		return Ok(Some(CLOSED));
+	if let Some(reason) = delivery_skip(&txn, &ticket).await? {
+		return Ok(Some(reason));
 	}
 	let name = contacts::display_name(&staff.user);
 	let sent = send_reply(&txn, cipher, ticket, Reply {
@@ -757,25 +932,7 @@ pub(super) async fn send(
 			.await?;
 			txn.commit().await?;
 			for (ticket, id) in plan.targets.iter().zip(ids) {
-				let result = match test_builds::send(&state, id).await {
-					Ok(true) => TicketResult::of(ticket, TicketStatus::Sent, None),
-					Ok(false) => {
-						let sent = SupportTestBuilds::find_by_id(id)
-							.filter(support_test_builds::Column::SentAt.is_not_null())
-							.count(db)
-							.await? > 0;
-						if sent {
-							TicketResult::of(ticket, TicketStatus::Sent, None)
-						} else {
-							TicketResult::of(ticket, TicketStatus::Failed, Some(NOT_SENT))
-						}
-					}
-					Err(error) => {
-						tracing::warn!(%error, ticket_id = %ticket.id, "couldn't send a test build to a linked ticket");
-						TicketResult::of(ticket, TicketStatus::Failed, Some(ERROR))
-					}
-				};
-				results.push(result);
+				results.push(send_build(&state, ticket, id).await);
 			}
 			batch = Some(batch_id);
 		}
@@ -821,14 +978,13 @@ pub(super) async fn send(
 			results.extend(
 				plan.targets
 					.iter()
-					.map(|ticket| TicketResult::of(ticket, TicketStatus::Sent, None))
+					.map(|ticket| TicketResult::of(ticket, TicketStatus::Pending, None))
 			);
 			batch = Some(batch_id);
 		}
 		_ => return Err(SupportError::invalid("Send either test_build_id or upload"))
 	}
 	results.extend(plan.skipped);
-	let (sent, skipped, failed) = counts(&results);
 	let id = Uuid::now_v7();
 	db.execute(Statement::from_sql_and_values(
 		DbBackend::Postgres,
@@ -845,6 +1001,11 @@ pub(super) async fn send(
 		]
 	))
 	.await?;
+	if let Some(batch_id) = batch {
+		reconcile(db, batch_id, &mut results).await?;
+	}
+	let (sent, skipped, failed) = counts(&results);
+	let pending = pending(&results);
 	write_event(
 		db,
 		path.id,
@@ -856,7 +1017,8 @@ pub(super) async fn send(
 			"test_build_batch_id": batch,
 			"sent": sent,
 			"skipped": skipped,
-			"failed": failed
+			"failed": failed,
+			"pending": pending
 		})
 	)
 	.await?;
@@ -867,8 +1029,380 @@ pub(super) async fn send(
 		sent,
 		skipped,
 		failed,
+		pending,
 		results,
 		test_build_batch_id: batch,
 		upload: presigned
 	}))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SendTicketPath {
+	id: Uuid,
+	send_id: Uuid,
+	ticket_id: Uuid
+}
+
+#[derive(Debug, FromQueryResult)]
+struct SendRow {
+	kind: String,
+	test_build_batch_id: Option<Uuid>,
+	text: Option<String>,
+	results: Value
+}
+
+fn retry_cutoff() -> DateTime<Utc> { Utc::now() - TimeDelta::minutes(RETRY_STALE_MINUTES) }
+
+fn stale_claim(entry: &Value, cutoff: DateTime<Utc>) -> bool {
+	entry
+		.get("retry_at")
+		.and_then(Value::as_str)
+		.and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+		.is_some_and(|at| at < cutoff)
+}
+
+fn stored_entries(results: &Value) -> Vec<(Uuid, TicketStatus, Option<&'static str>)> {
+	let cutoff = retry_cutoff();
+	results
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|entry| {
+			let ticket_id = entry
+				.get("ticket_id")
+				.and_then(Value::as_str)
+				.and_then(|id| Uuid::parse_str(id).ok())?;
+			let status = status_of(entry.get("status").and_then(Value::as_str)?);
+			if status == TicketStatus::Pending && stale_claim(entry, cutoff) {
+				return Some((ticket_id, TicketStatus::Failed, Some(NOT_SENT)));
+			}
+			let reason = entry
+				.get("reason")
+				.and_then(Value::as_str)
+				.and_then(|reason| REASONS.into_iter().find(|known| *known == reason));
+			Some((ticket_id, status, reason))
+		})
+		.collect()
+}
+
+fn stored_status(results: &Value, ticket_id: Uuid) -> Option<(TicketStatus, Option<&'static str>)> {
+	stored_entries(results)
+		.into_iter()
+		.find(|(id, ..)| *id == ticket_id)
+		.map(|(_, status, reason)| (status, reason))
+}
+
+fn status_of(status: &str) -> TicketStatus {
+	match status {
+		"sent" => TicketStatus::Sent,
+		"skipped" => TicketStatus::Skipped,
+		"pending" => TicketStatus::Pending,
+		_ => TicketStatus::Failed
+	}
+}
+
+fn kind_of(kind: &str) -> SendKind {
+	match kind {
+		"question" => SendKind::Question,
+		_ => SendKind::TestBuild
+	}
+}
+
+async fn set_result(
+	db: &impl ConnectionTrait,
+	send_id: Uuid,
+	result: &TicketResult,
+	from: &str
+) -> Result<bool, DbErr> {
+	let entry = json!({
+		"ticket_id": result.ticket_id,
+		"status": result.status,
+		"reason": result.reason
+	});
+	Ok(db
+		.query_one(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			SET_RESULT_SQL,
+			[
+				send_id.into(),
+				result.ticket_id.to_string().into(),
+				entry.into(),
+				from.into()
+			]
+		))
+		.await?
+		.is_some())
+}
+
+async fn claim(db: &impl ConnectionTrait, send_id: Uuid, ticket_id: Uuid) -> Result<bool, DbErr> {
+	let entry = json!({
+		"ticket_id": ticket_id,
+		"status": TicketStatus::Pending,
+		"reason": null,
+		"retry_at": Utc::now().to_rfc3339()
+	});
+	Ok(db
+		.query_one(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			CLAIM_SQL,
+			[
+				send_id.into(),
+				ticket_id.to_string().into(),
+				entry.into(),
+				retry_cutoff().fixed_offset().into()
+			]
+		))
+		.await?
+		.is_some())
+}
+
+async fn send_build(
+	state: &ApiState,
+	ticket: &support_tickets::Model,
+	build_id: Uuid
+) -> TicketResult {
+	match test_builds::send(state, build_id).await {
+		Ok(Delivery::Sent) => TicketResult::of(ticket, TicketStatus::Sent, None),
+		Ok(Delivery::Skipped(reason)) =>
+			TicketResult::of(ticket, TicketStatus::Skipped, Some(reason)),
+		Ok(Delivery::NotSent) => {
+			let sent = SupportTestBuilds::find_by_id(build_id)
+				.filter(support_test_builds::Column::SentAt.is_not_null())
+				.count(&state.database)
+				.await
+				.is_ok_and(|count| count > 0);
+			if sent {
+				TicketResult::of(ticket, TicketStatus::Sent, None)
+			} else {
+				TicketResult::of(ticket, TicketStatus::Failed, Some(NOT_SENT))
+			}
+		}
+		Err(error) => {
+			tracing::warn!(%error, ticket_id = %ticket.id, "couldn't send a test build to a linked ticket");
+			TicketResult::of(ticket, TicketStatus::Failed, Some(ERROR))
+		}
+	}
+}
+
+async fn rebuild(
+	db: &impl ConnectionTrait,
+	batch_id: Uuid,
+	ticket: &support_tickets::Model,
+	uploader: i32
+) -> Result<Option<Uuid>, DbErr> {
+	let Some(source) = SupportTestBuilds::find()
+		.filter(support_test_builds::Column::BatchId.eq(batch_id))
+		.filter(support_test_builds::Column::SentAt.is_not_null())
+		.filter(support_test_builds::Column::Bad.eq(false))
+		.filter(support_test_builds::Column::ReleasedAt.is_null())
+		.filter(support_test_builds::Column::ExpiresAt.gt(Utc::now().fixed_offset()))
+		.one(db)
+		.await?
+	else {
+		return Ok(None);
+	};
+	let file = FileFacts {
+		label: source.label.clone(),
+		s3_key: source.s3_key.clone(),
+		file_name: source.file_name.clone(),
+		sha256: source.sha256.clone(),
+		size_bytes: source.size_bytes,
+		target_version: source.target_version.clone(),
+		mod_id: source.mod_id.clone()
+	};
+	let uploader = source.uploaded_by.unwrap_or(uploader);
+	Ok(insert_builds(
+		db,
+		slice::from_ref(ticket),
+		source.project_id,
+		uploader,
+		batch_id,
+		&file
+	)
+	.await?
+	.pop())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SendPath {
+	id: Uuid,
+	send_id: Uuid
+}
+
+pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
+	op.id("getSendToLinkedTickets")
+		.summary("Where a send to linked tickets stands")
+		.description(
+			"The stored result of one `sendToLinkedTickets` send, shaped like its \
+			 answer without `upload`. With `upload`, the tickets stay `pending` until \
+			 the file lands and each ticket gets the build, then turn `sent`. A ticket \
+			 that closed, joined an incident or got blocked meanwhile turns `skipped` \
+			 with that `reason`. One that never got the build turns `failed`: \
+			 `upload_failed` when the file never landed within the hour, `not_sent` \
+			 when it landed but the ticket couldn't get it. `retrySendToLinkedTicket` \
+			 tries a `failed` ticket again. Lists only tickets the caller can open. \
+			 Same permissions as the send."
+		)
+		.tag("issues")
+}
+
+pub(super) async fn get(
+	State(state): State<ApiState>,
+	StaffGate(staff): SendGate,
+	Path(path): Path<SendPath>
+) -> SupportResult<Json<SendOutcome>> {
+	let db = &state.database;
+	let viewer = Viewer::of(db, &staff).await?;
+	let row = visible_row(&state, &viewer, path.id).await?;
+	let project = project_of(db, row.project_id).await?;
+	let send = SendRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		SEND_ROW_SQL,
+		[path.send_id.into(), path.id.into()]
+	))
+	.one(db)
+	.await?
+	.ok_or(SupportError::NotFound)?;
+	let kind = kind_of(&send.kind);
+	may_send(&staff, &viewer, project.as_ref(), kind)?;
+	let entries = stored_entries(&send.results);
+	let tickets = SupportTickets::find()
+		.filter(support_tickets::Column::Id.is_in(entries.iter().map(|(id, ..)| *id)))
+		.all(db)
+		.await?;
+	let mut results = Vec::with_capacity(entries.len());
+	for (ticket_id, status, reason) in entries {
+		let Some(ticket) = tickets.iter().find(|ticket| ticket.id == ticket_id) else {
+			continue;
+		};
+		if staff.ticket_access(db, ticket).await?.is_none() {
+			continue;
+		}
+		results.push(TicketResult::of(ticket, status, reason));
+	}
+	let (sent, skipped, failed) = counts(&results);
+	Ok(Json(SendOutcome {
+		id: path.send_id,
+		kind,
+		sent,
+		skipped,
+		failed,
+		pending: pending(&results),
+		results,
+		test_build_batch_id: send.test_build_batch_id,
+		upload: None
+	}))
+}
+
+pub(super) fn retry_doc(op: TransformOperation) -> TransformOperation {
+	op.id("retrySendToLinkedTicket")
+		.summary("Try a failed send again on one ticket")
+		.description(
+			"Sends a `sendToLinkedTickets` send again to one ticket whose result was \
+			 `failed`, and answers with that ticket's new result, which is also stored \
+			 on the send. A ticket whose result isn't `failed` is left alone and its \
+			 stored result comes back, so retrying twice sends once. Same permissions \
+			 as the send; test builds only from the panel. 404 when the send or the \
+			 ticket isn't part of it."
+		)
+		.tag("issues")
+}
+
+pub(super) async fn retry(
+	State(state): State<ApiState>,
+	StaffGate(staff): SendGate,
+	Path(path): Path<SendTicketPath>
+) -> SupportResult<Json<TicketResult>> {
+	state.support_runtime.cipher()?;
+	let db = &state.database;
+	let viewer = Viewer::of(db, &staff).await?;
+	let row = visible_row(&state, &viewer, path.id).await?;
+	let project = project_of(db, row.project_id).await?;
+	let send = SendRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		SEND_ROW_SQL,
+		[path.send_id.into(), path.id.into()]
+	))
+	.one(db)
+	.await?
+	.ok_or(SupportError::NotFound)?;
+	let kind = kind_of(&send.kind);
+	may_send(&staff, &viewer, project.as_ref(), kind)?;
+	if kind == SendKind::TestBuild && over_mcp() {
+		return Err(SupportError::Forbidden(
+			"Test builds go out from the panel, not over MCP"
+		));
+	}
+	let ticket = SupportTickets::find_by_id(path.ticket_id)
+		.one(db)
+		.await?
+		.ok_or(SupportError::NotFound)?;
+	if staff.ticket_access(db, &ticket).await?.is_none() {
+		return Err(SupportError::NotFound);
+	}
+	let (status, reason) =
+		stored_status(&send.results, ticket.id).ok_or(SupportError::NotFound)?;
+	let stored = TicketResult::of(&ticket, status, reason);
+	if stored.status != TicketStatus::Failed {
+		return Ok(Json(stored));
+	}
+	if !claim(db, path.send_id, ticket.id).await? {
+		let send = SendRow::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			SEND_ROW_SQL,
+			[path.send_id.into(), path.id.into()]
+		))
+		.one(db)
+		.await?
+		.ok_or(SupportError::NotFound)?;
+		let (status, reason) =
+			stored_status(&send.results, ticket.id).ok_or(SupportError::NotFound)?;
+		return Ok(Json(TicketResult::of(&ticket, status, reason)));
+	}
+	let result = match (kind, send.text.as_deref(), send.test_build_batch_id) {
+		(SendKind::Question, Some(text), _) => match ask(&state, &staff, ticket.id, text).await {
+			Ok(None) => TicketResult::of(&ticket, TicketStatus::Sent, None),
+			Ok(Some(reason)) => TicketResult::of(&ticket, TicketStatus::Skipped, Some(reason)),
+			Err(error) => {
+				tracing::warn!(%error, ticket_id = %ticket.id, "couldn't send a question to a linked ticket");
+				TicketResult::of(&ticket, TicketStatus::Failed, Some(ERROR))
+			}
+		},
+		(SendKind::TestBuild, _, Some(batch_id)) => {
+			let build = SupportTestBuilds::find()
+				.filter(support_test_builds::Column::BatchId.eq(batch_id))
+				.filter(support_test_builds::Column::TicketId.eq(ticket.id))
+				.one(db)
+				.await?;
+			let build_id = match build {
+				Some(build) => Some(build.id),
+				None => rebuild(db, batch_id, &ticket, staff.user.id).await?
+			};
+			match build_id {
+				Some(id) => send_build(&state, &ticket, id).await,
+				None => TicketResult::of(&ticket, TicketStatus::Failed, Some(UPLOAD_FAILED))
+			}
+		}
+		_ => TicketResult::of(&ticket, TicketStatus::Failed, Some(NOT_SENT))
+	};
+	set_result(db, path.send_id, &result, "pending").await?;
+	let (sent, skipped, failed) = counts(slice::from_ref(&result));
+	write_event(
+		db,
+		path.id,
+		Some(staff.user.id),
+		SEND_EVENT,
+		json!({
+			"send_id": path.send_id,
+			"kind": kind,
+			"test_build_batch_id": send.test_build_batch_id,
+			"retry_ticket_id": ticket.id,
+			"sent": sent,
+			"skipped": skipped,
+			"failed": failed
+		})
+	)
+	.await?;
+	tracing::info!(by = staff.user.id, issue_id = %path.id, send_id = %path.send_id, ticket_id = %ticket.id, "Retried a send to a linked ticket");
+	Ok(Json(result))
 }

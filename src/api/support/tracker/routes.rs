@@ -1117,6 +1117,14 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			post_with(send::send, send::send_doc)
 		)
 		.api_route(
+			"/admin/issues/{id}/send-to-tickets/{send_id}",
+			get_with(send::get, send::get_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/send-to-tickets/{send_id}/tickets/{ticket_id}/retry",
+			post_with(send::retry, send::retry_doc)
+		)
+		.api_route(
 			"/admin/issues/{id}/workaround",
 			put_with(workaround::set, workaround::set_doc)
 				.delete_with(workaround::clear, workaround::clear_doc)

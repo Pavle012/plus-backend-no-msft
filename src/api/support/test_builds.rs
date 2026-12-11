@@ -66,7 +66,8 @@ use crate::api::{
 		realtime::{self, SupportPacketTestBuild},
 		releases::{self, NewWatch, SOURCE_SELF, Target, after_deliver, deliver_any_age},
 		staff::{access::owner_of, views::user_names},
-		tickets
+		tickets,
+		tracker::{batch_delivered, batch_failed, batch_skipped, delivery_skip}
 	},
 	v0::websocket::structs::ClientBoundPacket
 };
@@ -231,6 +232,12 @@ fn header_safe(file_name: &str) -> String {
 			}
 		})
 		.collect()
+}
+
+pub(super) enum Delivery {
+	Sent,
+	Skipped(&'static str),
+	NotSent
 }
 
 pub(super) fn link_expiry(now: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
@@ -791,6 +798,20 @@ async fn drop_unsent(
 		.filter(support_test_builds::Column::SentAt.is_null())
 		.exec(&state.database)
 		.await?;
+	if let Some(batch_id) = build.batch_id {
+		batch_failed(&state.database, batch_id, build.ticket_id, shared > 0).await?;
+	}
+	Ok(())
+}
+
+async fn drop_unused_object(state: &ApiState, key: &str) -> Result<(), DbErr> {
+	let users = SupportTestBuilds::find()
+		.filter(support_test_builds::Column::S3Key.eq(key))
+		.count(&state.database)
+		.await?;
+	if users == 0 {
+		attachments::remove_objects(&state.s3_bucket, &[key.to_owned()]).await;
+	}
 	Ok(())
 }
 
@@ -847,15 +868,15 @@ async fn send_uploaded(state: &ApiState) -> SupportResult<()> {
 	Ok(())
 }
 
-pub(super) async fn send(state: &ApiState, build_id: Uuid) -> SupportResult<bool> {
+pub(super) async fn send(state: &ApiState, build_id: Uuid) -> SupportResult<Delivery> {
 	let cipher = state.support_runtime.cipher()?;
 	let db = &state.database;
 	let Some(peek) = SupportTestBuilds::find_by_id(build_id).one(db).await? else {
-		return Ok(false);
+		return Ok(Delivery::NotSent);
 	};
 	let txn = db.begin().await?;
 	let Some(ticket) = releases::lock_ticket(&txn, peek.ticket_id).await? else {
-		return Ok(false);
+		return Ok(Delivery::NotSent);
 	};
 	let Some(build) = SupportTestBuilds::find_by_id(build_id)
 		.filter(support_test_builds::Column::TicketId.eq(ticket.id))
@@ -865,8 +886,21 @@ pub(super) async fn send(state: &ApiState, build_id: Uuid) -> SupportResult<bool
 		.one(&txn)
 		.await?
 	else {
-		return Ok(false);
+		return Ok(Delivery::NotSent);
 	};
+	if let Some(batch_id) = build.batch_id
+		&& let Some(reason) = delivery_skip(&txn, &ticket).await?
+	{
+		SupportTestBuilds::delete_many()
+			.filter(support_test_builds::Column::Id.eq(build.id))
+			.filter(support_test_builds::Column::SentAt.is_null())
+			.exec(&txn)
+			.await?;
+		txn.commit().await?;
+		drop_unused_object(state, &build.s3_key).await?;
+		batch_skipped(db, batch_id, ticket.id, reason).await?;
+		return Ok(Delivery::Skipped(reason));
+	}
 	let now = Utc::now().fixed_offset();
 	let mut active: support_test_builds::ActiveModel = build.into();
 	active.sent_at = Set(Some(now));
@@ -908,12 +942,17 @@ pub(super) async fn send(state: &ApiState, build_id: Uuid) -> SupportResult<bool
 	)
 	.await?;
 	txn.commit().await?;
+	if let Some(batch_id) = build.batch_id
+		&& let Err(error) = batch_delivered(db, batch_id, ticket.id).await
+	{
+		tracing::warn!(%error, build_id = %build.id, "couldn't record a test build delivery on its send");
+	}
 	after_deliver(state, &delivered).await;
 	announce_updated(state, build.id).await;
 	if self_hosted && watch.is_some() {
 		releases::kick(state, build.project_id);
 	}
-	Ok(true)
+	Ok(Delivery::Sent)
 }
 
 pub(super) fn router() -> ApiRouter<ApiState> {

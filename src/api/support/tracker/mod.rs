@@ -59,6 +59,12 @@ use tokio::sync::{
 };
 use uuid::Uuid;
 
+pub(in crate::api) use self::send::{
+	batch_delivered,
+	batch_failed,
+	batch_skipped,
+	delivery_skip
+};
 pub(in crate::api) use self::workaround::{
 	approved_by_number as approved_workarounds_by_number,
 	approved_for as approved_workaround,
