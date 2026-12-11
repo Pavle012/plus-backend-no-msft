@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
@@ -48,22 +50,32 @@ const ALREADY_SENT: &str = "already_sent";
 const NOT_DELIVERED: &str = "not_delivered";
 const TICKET_EVENT: &str = "workaround";
 
-const ROW_SQL: &str = "SELECT text, draft_text, written_by, written_at, approved_by, \
-                       approved_at, sent_at, sent_by FROM issue_workarounds WHERE \
-                       issue_id = $1";
+const ROW_SQL: &str = "SELECT text, draft_text, draft_revision, written_by, written_at, \
+                       approved_by, approved_at, sent_at, sent_by FROM \
+                       issue_workarounds WHERE issue_id = $1";
 const APPROVED_SQL: &str = "SELECT w.text FROM issue_workarounds w JOIN github_issues g \
                             ON g.id = w.issue_id WHERE g.support_issue_id = $1 AND \
                             w.text IS NOT NULL";
+const APPROVED_ON_SQL: &str =
+	"SELECT text FROM issue_workarounds WHERE issue_id = $1 AND text IS NOT NULL";
+const APPROVED_BY_NUMBER_SQL: &str =
+	"SELECT g.number, w.text FROM issue_workarounds w JOIN github_issues g ON g.id = \
+	 w.issue_id JOIN github_repos r ON r.id = g.repo_id WHERE lower(r.full_name) = \
+	 lower($1) AND g.number = ANY($2) AND r.removed_at IS NULL AND w.text IS NOT NULL";
 const SAVE_SQL: &str = "INSERT INTO issue_workarounds (issue_id, draft_text, \
-                        written_by, written_at, updated_at) VALUES ($1, $2, $3, now(), \
-                        now()) ON CONFLICT (issue_id) DO UPDATE SET draft_text = \
-                        EXCLUDED.draft_text, written_by = EXCLUDED.written_by, \
-                        written_at = now(), updated_at = now()";
+                        draft_revision, written_by, written_at, updated_at) VALUES ($1, \
+                        $2, 1, $3, now(), now()) ON CONFLICT (issue_id) DO UPDATE SET \
+                        draft_text = EXCLUDED.draft_text, draft_revision = \
+                        issue_workarounds.draft_revision + 1, written_by = \
+                        EXCLUDED.written_by, written_at = now(), updated_at = now()";
 const APPROVE_SQL: &str = "UPDATE issue_workarounds SET text = draft_text, draft_text = \
                            NULL, approved_by = $2, approved_at = now(), updated_at = \
                            now() WHERE issue_id = $1 AND draft_text IS NOT NULL AND \
-                           written_by IS DISTINCT FROM $2";
-const CLEAR_SQL: &str = "DELETE FROM issue_workarounds WHERE issue_id = $1";
+                           written_by IS DISTINCT FROM $2 AND draft_revision = $3";
+const CLEAR_SQL: &str = "UPDATE issue_workarounds SET text = NULL, draft_text = NULL, \
+                         approved_by = NULL, approved_at = NULL, sent_at = NULL, sent_by \
+                         = NULL, updated_at = now() WHERE issue_id = $1 AND (text IS NOT \
+                         NULL OR draft_text IS NOT NULL)";
 const CLAIM_SQL: &str = "UPDATE issue_workarounds SET sent_at = now(), sent_by = $2, \
                          updated_at = now() WHERE issue_id = $1 AND text IS NOT NULL \
                          AND approved_at IS NOT NULL RETURNING text, approved_at";
@@ -83,6 +95,7 @@ const UNMARK_SENT_SQL: &str = "DELETE FROM issue_workaround_sends WHERE issue_id
 struct WorkaroundRow {
 	text: Option<String>,
 	draft_text: Option<String>,
+	draft_revision: i32,
 	written_by: Option<i32>,
 	written_at: DateTime<FixedOffset>,
 	approved_by: Option<i32>,
@@ -97,6 +110,12 @@ struct ApprovedRow {
 }
 
 #[derive(Debug, FromQueryResult)]
+struct NumberedRow {
+	number: i32,
+	text: String
+}
+
+#[derive(Debug, FromQueryResult)]
 struct ClaimedRow {
 	text: String,
 	approved_at: DateTime<FixedOffset>
@@ -106,6 +125,7 @@ struct ClaimedRow {
 pub(super) struct KnownWorkaround {
 	approved_text: Option<String>,
 	draft_text: Option<String>,
+	revision: i32,
 	waiting_for_approval: bool,
 	written_by: Option<i32>,
 	written_by_name: Option<String>,
@@ -156,7 +176,10 @@ pub(super) async fn known_workaround(
 	db: &impl ConnectionTrait,
 	issue_id: Uuid
 ) -> Result<Option<KnownWorkaround>, DbErr> {
-	let Some(row) = row_of(db, issue_id).await? else {
+	let Some(row) = row_of(db, issue_id)
+		.await?
+		.filter(|row| row.text.is_some() || row.draft_text.is_some())
+	else {
 		return Ok(None);
 	};
 	let names = user_names(
@@ -175,6 +198,7 @@ pub(super) async fn known_workaround(
 		sent_by_name: name(row.sent_by),
 		approved_text: row.text,
 		draft_text: row.draft_text,
+		revision: row.draft_revision,
 		written_by: row.written_by,
 		written_at: row.written_at,
 		approved_at: row.approved_at,
@@ -195,6 +219,44 @@ pub(in crate::api) async fn approved_for(
 		.one(db)
 		.await?
 		.and_then(|row| row.text)
+	)
+}
+
+pub(in crate::api) async fn approved_on(
+	db: &impl ConnectionTrait,
+	issue_id: Uuid
+) -> Result<Option<String>, DbErr> {
+	Ok(
+		ApprovedRow::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			APPROVED_ON_SQL,
+			[issue_id.into()]
+		))
+		.one(db)
+		.await?
+		.and_then(|row| row.text)
+	)
+}
+
+pub(in crate::api) async fn approved_by_number(
+	db: &impl ConnectionTrait,
+	repo: &str,
+	numbers: Vec<i32>
+) -> Result<HashMap<i32, String>, DbErr> {
+	if numbers.is_empty() {
+		return Ok(HashMap::new());
+	}
+	Ok(
+		NumberedRow::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			APPROVED_BY_NUMBER_SQL,
+			[repo.into(), numbers.into()]
+		))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|row| (row.number, row.text))
+		.collect()
 	)
 }
 
@@ -248,6 +310,11 @@ fn check_text(state: &ApiState, text: &str) -> SupportResult<()> {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct WorkaroundBody {
 	text: String
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct ApproveBody {
+	revision: i32
 }
 
 pub(super) fn set_doc(op: TransformOperation) -> TransformOperation {
@@ -318,14 +385,22 @@ pub(super) async fn set(
 	Ok(Json(detail_of(&state, &viewer, path.id).await?))
 }
 
+fn draft_changed() -> SupportError {
+	SupportError::conflict(
+		"draft_changed",
+		"The draft changed since you opened it. Check it and approve again."
+	)
+}
+
 pub(super) fn approve_doc(op: TransformOperation) -> TransformOperation {
 	op.id("approveIssueWorkaround")
 		.summary("Approve an issue's draft workaround")
 		.description(
 			"The draft becomes the text players get: the agent adds it to the bug-filed \
-			 reply for new matching tickets. `409 own_workaround` for the person who \
-			 wrote the draft, `409 no_draft` when nothing waits for approval. Needs \
-			 `MANAGE_SUPPORT`."
+			 reply for new matching tickets. `revision` is the `known_workaround.revision` \
+			 of the draft the approver read: `409 draft_changed` when the draft was \
+			 edited since. `409 own_workaround` for the person who wrote the draft, \
+			 `409 no_draft` when nothing waits for approval. Needs `MANAGE_SUPPORT`."
 		)
 		.tag("issues")
 }
@@ -333,7 +408,8 @@ pub(super) fn approve_doc(op: TransformOperation) -> TransformOperation {
 pub(super) async fn approve(
 	State(state): State<ApiState>,
 	StaffGate(staff): ApproveGate,
-	Path(path): Path<IssuePath>
+	Path(path): Path<IssuePath>,
+	Json(body): Json<ApproveBody>
 ) -> SupportResult<Json<IssueDetail>> {
 	let db = &state.database;
 	let viewer = Viewer::of(db, &staff).await?;
@@ -345,6 +421,9 @@ pub(super) async fn approve(
 			"There's no workaround waiting for approval"
 		));
 	};
+	if current.draft_revision != body.revision {
+		return Err(draft_changed());
+	}
 	if current.written_by == Some(staff.user.id) {
 		return Err(SupportError::conflict(
 			"own_workaround",
@@ -355,16 +434,13 @@ pub(super) async fn approve(
 		.execute(Statement::from_sql_and_values(
 			DbBackend::Postgres,
 			APPROVE_SQL,
-			[path.id.into(), staff.user.id.into()]
+			[path.id.into(), staff.user.id.into(), body.revision.into()]
 		))
 		.await?
 		.rows_affected()
 		> 0;
 	if !approved {
-		return Err(SupportError::conflict(
-			"no_draft",
-			"The draft changed meanwhile. Check it and try again."
-		));
+		return Err(draft_changed());
 	}
 	write_event(
 		db,

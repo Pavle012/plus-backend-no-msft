@@ -76,7 +76,7 @@ use crate::{
 			settings::AgentMode,
 			staff::views::{open_json, user_names},
 			tickets,
-			tracker::{approved_workaround, fingerprints}
+			tracker::{approved_workaround, approved_workaround_on, fingerprints}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -411,7 +411,7 @@ pub(super) async fn matching_issue(
 		&& let Some(found) = fingerprints::matching_issue(db, fingerprint, repos).await?
 	{
 		return Ok(Some(AgentMatchingIssue {
-			workaround: None,
+			workaround: approved_workaround_on(db, found.id).await?,
 			issue_id: found.support_issue_id,
 			repo: found.repo,
 			number: Some(found.number),
