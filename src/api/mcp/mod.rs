@@ -650,9 +650,6 @@ impl Shared {
 		call: &McpCall,
 		status: StatusCode
 	) {
-		if entry.spec.is_none() {
-			return;
-		}
 		let row = audit_entry(entry, arguments, caller, call, status);
 		let db = self.state.database.clone();
 		tokio::spawn(async move { admin_audit::record(&db, row).await });
