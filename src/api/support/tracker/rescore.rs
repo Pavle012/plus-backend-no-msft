@@ -36,7 +36,7 @@ use super::{
 		detect_repro,
 		release_window
 	},
-	settings::{IssueTrackerSettings, ONECLIENT_BUNDLES, ReachKind, ReachSource},
+	settings::{IssueTrackerSettings, ONECLIENT_BUNDLES},
 	store::write_event
 };
 use crate::api::{
@@ -442,17 +442,7 @@ fn inputs_for(
 			},
 			None => Reach {
 				players: 0,
-				source: if row
-					.project_slug
-					.as_deref()
-					.and_then(|slug| settings.reach.get(slug))
-					== Some(&ReachSource::Named(ReachKind::OneclientActive))
-				{
-					"OneClient launcher users aren't counted yet"
-				} else {
-					"No player count for this project"
-				}
-				.to_owned()
+				source: "No player count for this project".to_owned()
 			}
 		});
 

@@ -32,6 +32,10 @@ const POLYPLUS_SQL: &str = concat!(
 	"SELECT count(DISTINCT player_id)::int AS players FROM daily_playtime ",
 	"WHERE day > current_date - 30 AND total_seconds > 0"
 );
+const ONECLIENT_SQL: &str = concat!(
+	"SELECT count(DISTINCT player_id)::int AS players FROM daily_login ",
+	"WHERE day > current_date - 30"
+);
 
 fn statement(sql: &str, values: Vec<SqlValue>) -> Statement {
 	Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
@@ -45,12 +49,26 @@ async fn active(db: &impl ConnectionTrait, sql: &str) -> Result<i32, DbErr> {
 		.unwrap_or(0))
 }
 
+async fn cached(
+	db: &impl ConnectionTrait,
+	slot: &mut Option<i32>,
+	sql: &str
+) -> Result<i32, DbErr> {
+	if let Some(players) = *slot {
+		return Ok(players);
+	}
+	let players = active(db, sql).await?;
+	*slot = Some(players);
+	Ok(players)
+}
+
 pub(super) async fn refresh(state: &ApiState) -> Result<(), DbErr> {
 	let db = &state.database;
 	let settings = state.settings.get().issue_tracker.clone();
 	db.execute(statement(MOD_REACH_SQL, Vec::new())).await?;
 	let projects: Vec<support_projects::Model> = SupportProjects::find().all(db).await?;
 	let mut kept: Vec<Uuid> = Vec::new();
+	let mut oneclient = None;
 	let mut polyplus = None;
 	for project in projects {
 		if !project.mod_ids.is_empty() {
@@ -63,18 +81,10 @@ pub(super) async fn refresh(state: &ApiState) -> Result<(), DbErr> {
 		let (players, source) = match *source {
 			ReachSource::Manual(players) =>
 				(i32::try_from(players).unwrap_or(i32::MAX), "manual"),
-			ReachSource::Named(ReachKind::OneclientActive) => continue,
-			ReachSource::Named(ReachKind::PolyplusActive) => {
-				let players = match polyplus {
-					Some(players) => players,
-					None => {
-						let players = active(db, POLYPLUS_SQL).await?;
-						polyplus = Some(players);
-						players
-					}
-				};
-				(players, "polyplus_active")
-			}
+			ReachSource::Named(ReachKind::OneclientActive) =>
+				(cached(db, &mut oneclient, ONECLIENT_SQL).await?, "oneclient_active"),
+			ReachSource::Named(ReachKind::PolyplusActive) =>
+				(cached(db, &mut polyplus, POLYPLUS_SQL).await?, "polyplus_active"),
 		};
 		db.execute(statement(SET_REACH_SQL, vec![
 			project.id.into(),
