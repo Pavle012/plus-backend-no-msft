@@ -14,8 +14,9 @@ use crate::api::{
 	ApiState,
 	permissions::{has, perm, roles_of, union},
 	support::{
-		alerts::{FEED_UPSERT, raise, view},
+		alerts::{FEED_UPSERT, ISSUE_ALERT, raise, view},
 		away::is_away,
+		push::PushKind,
 		staff::{access::maintained_projects, events::StaffEvent}
 	}
 };
@@ -24,7 +25,6 @@ pub(super) const ENTERED_P0: &str = "entered_p0";
 pub(super) const BAND_JUMP: &str = "band_jump";
 pub(super) const STALE_P0: &str = "stale_p0";
 const SCORING_CHANGE: &str = "scoring_change";
-const FEED_KIND: &str = "issue_alert";
 const PUSH_TITLE: &str = "Issue alert";
 
 const CLAIM_SQL: &str = concat!(
@@ -255,7 +255,7 @@ fn deliver(state: &ApiState, alert: &support_alerts::Model, user_id: i32, body: 
 	state
 		.support_runtime
 		.push()
-		.notice(user_id, PUSH_TITLE, body, url);
+		.notice_of(PushKind::IssueAlert, user_id, PUSH_TITLE, body, url);
 }
 
 fn push_body(kind: &str, facts: &Facts, moved: Option<&Moved>, settings: &AlertSettings) -> String {
@@ -306,7 +306,7 @@ async fn send(
 	for user_id in &users {
 		let alert = raise(
 			db,
-			FEED_KIND,
+			ISSUE_ALERT,
 			json!({
 				"user_id": user_id,
 				"alert": kind,
@@ -386,7 +386,7 @@ pub(super) async fn scoring_changed(state: &ApiState, entered_p0: usize) -> Resu
 		let url = if lists_issues { "/issues?band=p0" } else { "/issues/scoring" }.to_owned();
 		let alert = raise(
 			db,
-			FEED_KIND,
+			ISSUE_ALERT,
 			json!({
 				"user_id": user_id,
 				"alert": SCORING_CHANGE,
