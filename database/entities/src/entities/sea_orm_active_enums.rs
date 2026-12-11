@@ -1562,3 +1562,26 @@ pub enum StaffAccessScope {
 	#[sea_orm(string_value = "report")]
 	Report,
 }
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "group_adds_from")]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAddsFrom {
+	#[sea_orm(string_value = "friends")]
+	Friends,
+	#[sea_orm(string_value = "friends_of_friends")]
+	FriendsOfFriends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}

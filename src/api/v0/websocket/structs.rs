@@ -651,6 +651,16 @@ pub enum ClientBoundPacket {
 		group_id: i32,
 		unread: u64,
 		total: u64,
+		unmuted_total: u64,
+	},
+	GroupOwnerChanged {
+		group_id: i32,
+		owner: Uuid,
+		previous: Option<Uuid>,
+	},
+	GroupMuteChanged {
+		group_id: i32,
+		muted_until: Option<DateTime<FixedOffset>>,
 	},
 	GlobalChatMessageReceived {
 		message_id: i64,

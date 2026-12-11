@@ -24,7 +24,11 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use entities::{
-	blocks, prelude::*, relationships, sea_orm_active_enums::FriendRequestsFrom, user,
+	blocks,
+	prelude::*,
+	relationships,
+	sea_orm_active_enums::{FriendRequestsFrom, GroupAddsFrom},
+	user,
 };
 use sea_orm::{
 	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
@@ -394,6 +398,29 @@ pub(crate) async fn accepts_requests_from(
 					.is_disjoint(&senders)
 		}
 	})
+}
+
+pub(crate) async fn group_adds_refused(
+	state: &ApiState,
+	adder_id: i32,
+	target_id: i32,
+) -> Result<Option<GroupAddsFrom>, DbErr> {
+	let setting = settings::load_social_settings(&state.database, target_id)
+		.await?
+		.group_adds_from;
+	let allowed = match setting {
+		GroupAddsFrom::Nobody => false,
+		GroupAddsFrom::Friends => are_friends(state, adder_id, target_id).await?,
+		GroupAddsFrom::FriendsOfFriends => {
+			let adders = friend_ids(&state.database, adder_id).await?;
+			adders.contains(&target_id)
+				|| (!adders.is_empty()
+					&& !friend_ids(&state.database, target_id)
+						.await?
+						.is_disjoint(&adders))
+		}
+	};
+	Ok((!allowed).then_some(setting))
 }
 
 pub(crate) async fn is_blocked_either_way(

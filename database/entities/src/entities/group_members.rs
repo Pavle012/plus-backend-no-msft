@@ -12,6 +12,8 @@ pub struct Model {
 	pub user_id: i32,
 	pub role: GroupMemberRole,
 	pub joined_at: DateTimeWithTimeZone,
+	pub added_by: Option<i32>,
+	pub muted_until: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

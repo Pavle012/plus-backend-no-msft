@@ -16,7 +16,7 @@ use chrono::{DateTime, FixedOffset};
 use entities::{
 	prelude::*,
 	relationships,
-	sea_orm_active_enums::{PlayerStatus, RelationshipKind},
+	sea_orm_active_enums::{GroupAddsFrom, PlayerStatus, RelationshipKind},
 	user,
 };
 use schemars::JsonSchema;
@@ -32,7 +32,8 @@ use crate::{
 			account::AuthenticatedPlayer,
 			social::{
 				SocialError, activity::last_seen_of, canonical_pair, find_user_by_uuid,
-				presence::forget_friends, settings::load_friend_settings,
+				presence::forget_friends,
+				settings::{load_friend_settings, load_social_settings_for},
 			},
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
@@ -57,6 +58,7 @@ pub struct Friend {
 	last_seen_at: Option<DateTime<FixedOffset>>,
 	notify_online: bool,
 	best_friend: bool,
+	accepts_group_adds: bool,
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -151,6 +153,13 @@ async fn load(
 
 	let settings =
 		load_friend_settings(&state.database, player_id, others.keys().copied()).await?;
+	let closed_to_adds: HashSet<i32> =
+		load_social_settings_for(&state.database, others.keys().copied())
+			.await?
+			.into_iter()
+			.filter(|(_, social)| social.group_adds_from == GroupAddsFrom::Nobody)
+			.map(|(id, _)| id)
+			.collect();
 	let online: HashSet<Uuid> = {
 		let connections_by_owner = state.realtime.connections_by_owner.read().await;
 		others
@@ -208,6 +217,7 @@ async fn load(
 				last_seen_at: last_seen.get(&friend_id).copied(),
 				notify_online,
 				best_friend,
+				accepts_group_adds: !closed_to_adds.contains(&friend_id),
 			})
 		})
 		.collect();

@@ -139,6 +139,7 @@ async fn get_or_create_special_chat_group(
 						user_id: Set(target.id),
 						role: Set(GroupMemberRole::Member),
 						joined_at: ActiveValue::NotSet,
+						..Default::default()
 					})
 					.exec_without_returning(&txn)
 					.await
@@ -188,6 +189,7 @@ async fn get_or_create_special_chat_group(
 			user_id: Set(member_id),
 			role: Set(GroupMemberRole::Member),
 			joined_at: ActiveValue::NotSet,
+			..Default::default()
 		})
 		.exec_without_returning(&txn)
 		.await

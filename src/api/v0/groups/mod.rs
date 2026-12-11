@@ -1,6 +1,7 @@
 mod create;
 mod members;
 pub(crate) mod messages;
+mod mute;
 pub(crate) mod unread;
 
 pub(crate) use create::get_or_create_dm_group;
@@ -13,15 +14,24 @@ use axum::{
 	http::{StatusCode, request::Parts},
 	response::{IntoResponse, Response},
 };
-use entities::{groups, sea_orm_active_enums::GroupKind, user};
+use entities::{
+	groups,
+	sea_orm_active_enums::{GroupAddsFrom, GroupKind},
+	user,
+};
+use schemars::JsonSchema;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
 	permissions::{self, perm},
 	text_filter,
-	v0::account::{AuthenticatedPlayer, TokenAccess},
+	v0::{
+		account::{AuthenticatedPlayer, TokenAccess},
+		websocket::structs::ClientBoundPacket,
+	},
 };
 
 pub(crate) const ACT_AS_HEADER: &str = "x-polyplus-act-as";
@@ -164,6 +174,35 @@ impl FromRequestParts<ApiState> for OwnPlayer {
 	}
 }
 
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RefusedAdd {
+	pub player: Uuid,
+	pub group_adds_from: GroupAddsFrom,
+	pub message: String,
+}
+
+impl RefusedAdd {
+	pub(super) fn new(player: &user::Model, setting: GroupAddsFrom) -> Self {
+		let name = player.username.as_deref().unwrap_or("This player");
+		let message = match setting {
+			GroupAddsFrom::Friends => {
+				format!("{name} only lets friends add them to group chats.")
+			}
+			GroupAddsFrom::FriendsOfFriends => format!(
+				"{name} only lets friends and friends of friends add them to group chats."
+			),
+			GroupAddsFrom::Nobody => {
+				format!("{name} doesn't let people add them to group chats.")
+			}
+		};
+		Self {
+			player: player.minecraft_uuid,
+			group_adds_from: setting,
+			message,
+		}
+	}
+}
+
 pub(super) const MAX_DM_MEMBERS: usize = 2;
 pub(super) const MAX_GROUP_MEMBERS: usize = 50;
 pub(super) const MAX_PARTY_GROUP_MEMBERS: usize = 8;
@@ -223,6 +262,14 @@ pub enum GroupError {
 	NotSpecialChatAccount,
 	#[error("You can only edit a message for {0} min after sending it.")]
 	EditWindowClosed(u64),
+	#[error("{}", .0.message)]
+	GroupAddsClosed(RefusedAdd),
+	#[error("They aren't in this group anymore.")]
+	TargetNotMember,
+	#[error("This player can't be the group owner.")]
+	OwnerUnavailable,
+	#[error("You're changing this too quickly. Try again in a moment.")]
+	TooManyChanges,
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 }
@@ -237,10 +284,20 @@ impl IntoResponse for GroupError {
 			});
 			return (StatusCode::CONFLICT, axum::Json(body)).into_response();
 		}
+		if let Self::GroupAddsClosed(refused) = self {
+			let body = serde_json::json!({
+				"error": "group_adds_closed",
+				"message": refused.message,
+				"player": refused.player,
+				"group_adds_from": refused.group_adds_from,
+			});
+			return (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
+		}
 		let code = match self {
 			Self::Blocked => Some("unavailable"),
 			Self::NoLongerFriends => Some("not_friends"),
-			Self::AccountUnavailable => Some("account_unavailable"),
+			Self::AccountUnavailable | Self::OwnerUnavailable => Some("account_unavailable"),
+			Self::TargetNotMember => Some("not_member"),
 			_ => None,
 		};
 		if let Some(code) = code {
@@ -257,6 +314,8 @@ impl IntoResponse for GroupError {
 				| Self::NotFriends
 				| Self::NoLongerFriends
 				| Self::AccountUnavailable
+				| Self::TargetNotMember
+				| Self::OwnerUnavailable
 				| Self::DmImmutable
 				| Self::SpecialChatImmutable
 				| Self::PartyManaged
@@ -268,10 +327,11 @@ impl IntoResponse for GroupError {
 				Self::InvalidContent(_) | Self::InvalidName | Self::NameNotAllowed => {
 					StatusCode::BAD_REQUEST
 				}
-				Self::NotAMember | Self::NotOwner | Self::MessageForbidden => {
-					StatusCode::FORBIDDEN
-				}
-				Self::RateLimited | Self::TooManyMessages => {
+				Self::NotAMember
+				| Self::NotOwner
+				| Self::MessageForbidden
+				| Self::GroupAddsClosed(_) => StatusCode::FORBIDDEN,
+				Self::RateLimited | Self::TooManyMessages | Self::TooManyChanges => {
 					StatusCode::TOO_MANY_REQUESTS
 				}
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -297,6 +357,37 @@ pub(crate) async fn find_user_by_uuid(
 		.one(&state.database)
 		.await?
 		.ok_or(GroupError::PlayerMissing)
+}
+
+pub(crate) async fn announce_owner_change(
+	state: &ApiState,
+	group_id: i32,
+	previous: Option<Uuid>,
+) -> Result<(), sea_orm::DbErr> {
+	use entities::prelude::*;
+
+	let Some(owner_id) = Groups::find_by_id(group_id)
+		.one(&state.database)
+		.await?
+		.filter(|group| group.kind == GroupKind::Group)
+		.and_then(|group| group.owner_id)
+	else {
+		return Ok(());
+	};
+	let Some(owner) = User::find_by_id(owner_id).one(&state.database).await? else {
+		return Ok(());
+	};
+	if Some(owner.minecraft_uuid) == previous {
+		return Ok(());
+	}
+	messages::notify_members(state, group_id, None, || {
+		ClientBoundPacket::GroupOwnerChanged {
+			group_id,
+			owner: owner.minecraft_uuid,
+			previous,
+		}
+	})
+	.await
 }
 
 pub(crate) async fn load_group(
@@ -476,6 +567,7 @@ pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 		.merge(create::v1_router())
 		.merge(members::v1_router())
 		.merge(messages::v1_router())
+		.merge(mute::v1_router())
 		.merge(unread::v1_router())
 }
 

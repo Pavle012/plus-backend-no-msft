@@ -33,6 +33,7 @@ use crate::api::{
 		account::AuthenticatedPlayer,
 		social::{
 			SocialApiError, accepts_requests_from, activity, custom_status, friend_ids,
+			group_adds_refused,
 		},
 		websocket::{send_to_owner_connections, structs::ClientBoundPacket},
 	},
@@ -166,6 +167,7 @@ struct Profile {
 	mutual_friends: Option<MutualFriends>,
 	shared_groups: Vec<SharedGroup>,
 	accepts_friend_requests: bool,
+	accepts_group_adds: bool,
 	settings: Option<ProfileSettings>,
 }
 
@@ -177,7 +179,9 @@ fn view_doc(op: TransformOperation) -> TransformOperation {
 			 blocked player either way, a banned account and an unknown player all return \
 			 the same 404. `settings` is only filled on your own profile. \
 			 `accepts_friend_requests` is false when the player's friend request setting \
-			 rules the caller out, and on your own profile or a friend's.",
+			 rules the caller out, and on your own profile or a friend's. \
+			 `accepts_group_adds` is false when the player's group chat setting rules the \
+			 caller out, and on your own profile.",
 		)
 		.tag("profiles")
 }
@@ -324,6 +328,8 @@ async fn view(
 	let accepts_friend_requests = !is_self
 		&& !is_friend
 		&& accepts_requests_from(&state, viewer.id, target.id).await?;
+	let accepts_group_adds =
+		!is_self && group_adds_refused(&state, viewer.id, target.id).await?.is_none();
 
 	let connected = state
 		.realtime
@@ -386,6 +392,7 @@ async fn view(
 		mutual_friends,
 		shared_groups,
 		accepts_friend_requests,
+		accepts_group_adds,
 		settings: is_self.then_some(settings),
 	}))
 }

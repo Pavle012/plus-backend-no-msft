@@ -1,4 +1,4 @@
-use super::sea_orm_active_enums::FriendRequestsFrom;
+use super::sea_orm_active_enums::{FriendRequestsFrom, GroupAddsFrom};
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
@@ -10,6 +10,7 @@ pub struct Model {
 	pub notify_best_friends_only: bool,
 	pub record_encounters: bool,
 	pub friend_requests_from: FriendRequestsFrom,
+	pub group_adds_from: GroupAddsFrom,
 	pub updated_at: DateTimeWithTimeZone,
 }
 

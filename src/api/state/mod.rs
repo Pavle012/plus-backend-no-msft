@@ -110,6 +110,8 @@ const HOSTED_JOIN_WINDOW: Duration = Duration::from_secs(60);
 const HOSTED_JOINS_PER_WINDOW: u32 = 10;
 const SOCIAL_SETTINGS_WINDOW: Duration = Duration::from_secs(60);
 const SOCIAL_SETTINGS_PER_WINDOW: u32 = 30;
+const GROUP_CHANGE_WINDOW: Duration = Duration::from_secs(60);
+const GROUP_CHANGES_PER_WINDOW: u32 = 30;
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const PROFILE_EDITS_PER_HOUR: u32 = 10;
 const REPORTS_PER_HOUR: u32 = 3;
@@ -213,6 +215,7 @@ pub(super) struct ApiStateInner {
 	pub(super) profile_edit_limit: RateLimiter<i32>,
 	pub(super) profile_view_limit: RateLimiter<i32>,
 	pub(super) report_limit: RateLimiter<i32>,
+	pub(super) group_change_limit: RateLimiter<i32>,
 }
 
 #[derive(Clone)]
@@ -443,6 +446,11 @@ impl ApiState {
 				PROFILE_VIEW_WINDOW,
 			),
 			report_limit: lockouts.limiter("reports", REPORTS_PER_HOUR, HOUR),
+			group_change_limit: lockouts.limiter(
+				"group_changes",
+				GROUP_CHANGES_PER_WINDOW,
+				GROUP_CHANGE_WINDOW,
+			),
 			s3_public_url: args.s3_public_url.trim_end_matches('/').into(),
 			s3_bucket,
 			database,

@@ -10,7 +10,7 @@ use axum::{
 	extract::{Path, Query, State},
 	http::StatusCode,
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
 	dm_delegates, group_members, group_messages, groups,
 	prelude::*,
@@ -33,11 +33,12 @@ use crate::{
 		v0::{
 			account::TokenAccess,
 			groups::{
-				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, check_group_name,
-				find_user_by_uuid, is_special, load_group, member_ids,
-				require_membership, unread::unread_in,
+				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, RefusedAdd,
+				check_group_name, find_user_by_uuid, is_special, load_group, member_ids,
+				require_membership,
+				unread::{push_for_group, unread_in},
 			},
-			social::{are_friends, is_blocked_either_way},
+			social::{are_friends, group_adds_refused, is_blocked_either_way},
 		},
 	},
 	utils::pagination::{Cursor, CursorPage, CursorQuery, Page, split_page},
@@ -61,6 +62,15 @@ pub struct GroupSummary {
 	special: bool,
 	/// A Special Chat group whose last message is from the player, not staff.
 	awaiting_reply: bool,
+	added_by: Option<Uuid>,
+	muted_until: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreatedGroup {
+	#[serde(flatten)]
+	group: GroupSummary,
+	refused: Vec<RefusedAdd>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -96,6 +106,12 @@ fn dm_doc(op: TransformOperation) -> TransformOperation {
 fn create_doc(op: TransformOperation) -> TransformOperation {
 	op.id("createGroup")
 		.summary("Create a group chat")
+		.description(
+			"Players whose `group_adds_from` setting doesn't allow the caller are left \
+			 out and listed in `refused`. When every player asked for is refused, \
+			 nothing is created and the first refusal comes back as 403 \
+			 `group_adds_closed`.",
+		)
 		.tag("groups")
 }
 
@@ -208,6 +224,22 @@ pub(crate) async fn summarize(
 		},
 		None => None,
 	};
+	let membership = GroupMembers::find_by_id((group.id, viewer_id))
+		.one(&state.database)
+		.await?;
+	let added_by = match membership.as_ref().and_then(|member| member.added_by) {
+		Some(adder_id) => match users.iter().find(|user| user.id == adder_id) {
+			Some(user) => Some(user.minecraft_uuid),
+			None => User::find_by_id(adder_id)
+				.one(&state.database)
+				.await?
+				.map(|user| user.minecraft_uuid),
+		},
+		None => None,
+	};
+	let muted_until = membership
+		.and_then(|member| member.muted_until)
+		.filter(|until| *until > Utc::now());
 	let peer_unavailable = group.kind == GroupKind::Dm
 		&& users
 			.iter()
@@ -257,6 +289,8 @@ pub(crate) async fn summarize(
 		last_message,
 		unread: unread_count > 0,
 		unread_count,
+		added_by,
+		muted_until,
 	})
 }
 
@@ -318,6 +352,7 @@ pub(crate) async fn get_or_create_dm_group(
 			user_id: Set(member),
 			role: Set(GroupMemberRole::Member),
 			joined_at: ActiveValue::NotSet,
+			..Default::default()
 		})
 		.exec_without_returning(&txn)
 		.await?;
@@ -399,20 +434,30 @@ async fn create_group(
 	State(state): State<ApiState>,
 	OwnPlayer(player): OwnPlayer,
 	Json(body): Json<CreateGroupRequest>,
-) -> Result<(StatusCode, Json<GroupSummary>), GroupError> {
+) -> Result<(StatusCode, Json<CreatedGroup>), GroupError> {
 	check_group_name(&state, &body.name)?;
 	let mut member_ids = vec![player.id];
+	let mut refused = Vec::new();
 	for uuid in body.members {
 		let user = find_user_by_uuid(&state, uuid).await?;
-		if user.id == player.id {
+		if user.id == player.id
+			|| member_ids.contains(&user.id)
+			|| refused.iter().any(|refusal: &RefusedAdd| refusal.player == user.minecraft_uuid)
+		{
 			continue;
 		}
 		if is_blocked_either_way(&state, player.id, user.id).await? {
 			return Err(GroupError::Blocked);
 		}
-		if !member_ids.contains(&user.id) {
-			member_ids.push(user.id);
+		if let Some(setting) = group_adds_refused(&state, player.id, user.id).await? {
+			refused.push(RefusedAdd::new(&user, setting));
+			continue;
 		}
+		member_ids.push(user.id);
+	}
+
+	if member_ids.len() == 1 && !refused.is_empty() {
+		return Err(GroupError::GroupAddsClosed(refused.swap_remove(0)));
 	}
 
 	if member_ids.len() > MAX_GROUP_MEMBERS {
@@ -439,14 +484,20 @@ async fn create_group(
 				GroupMemberRole::Member
 			}),
 			joined_at: ActiveValue::NotSet,
+			added_by: Set((member != player.id).then_some(player.id)),
+			muted_until: ActiveValue::NotSet,
 		})
 		.exec_without_returning(&state.database)
 		.await?;
 	}
+	push_for_group(&state, group.id);
 
 	Ok((
 		StatusCode::CREATED,
-		Json(summarize(&state, group, player.id).await?),
+		Json(CreatedGroup {
+			group: summarize(&state, group, player.id).await?,
+			refused,
+		}),
 	))
 }
 

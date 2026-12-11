@@ -423,6 +423,7 @@ async fn insert_member(
 			user_id: Set(user_id),
 			role: Set(GroupMemberRole::Member),
 			joined_at: ActiveValue::NotSet,
+			..Default::default()
 		})
 		.on_conflict(
 			OnConflict::columns([

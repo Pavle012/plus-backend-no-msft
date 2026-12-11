@@ -33,10 +33,13 @@ const UNREAD_FROM: &str = "FROM group_members gm \
 	 AND m.sender_id <> gm.user_id AND m.sent_at >= gm.joined_at \
 	 AND (r.last_read_message_id IS NULL OR m.id > r.last_read_message_id)";
 
+const MUTED: &str = "gm.muted_until > now()";
+
 #[derive(Debug, FromQueryResult)]
 struct GroupCount {
 	group_id: i32,
 	unread: i64,
+	muted: bool,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -44,6 +47,7 @@ struct MemberCount {
 	minecraft_uuid: Uuid,
 	in_group: i64,
 	total: i64,
+	unmuted_total: i64,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -55,6 +59,7 @@ struct GroupUnread {
 #[derive(Debug, Serialize, JsonSchema)]
 struct UnreadSummary {
 	total: u64,
+	unmuted_total: u64,
 	groups: Vec<GroupUnread>,
 }
 
@@ -68,6 +73,7 @@ struct ReadResponse {
 	group_id: i32,
 	unread: u64,
 	total: u64,
+	unmuted_total: u64,
 }
 
 fn count(value: i64) -> u64 {
@@ -81,8 +87,8 @@ async fn counts_for(
 	GroupCount::find_by_statement(Statement::from_sql_and_values(
 		db.get_database_backend(),
 		format!(
-			"SELECT gm.group_id, COUNT(m.id) AS unread {UNREAD_FROM} WHERE gm.user_id = $1 \
-			 GROUP BY gm.group_id"
+			"SELECT gm.group_id, COUNT(m.id) AS unread, COALESCE(bool_or({MUTED}), false) AS \
+			 muted {UNREAD_FROM} WHERE gm.user_id = $1 GROUP BY gm.group_id"
 		),
 		[user_id.into()],
 	))
@@ -99,8 +105,9 @@ pub(crate) async fn unread_in(
 		GroupCount::find_by_statement(Statement::from_sql_and_values(
 			db.get_database_backend(),
 			format!(
-				"SELECT gm.group_id, COUNT(m.id) AS unread {UNREAD_FROM} WHERE gm.user_id = $1 \
-			 AND gm.group_id = $2 GROUP BY gm.group_id"
+				"SELECT gm.group_id, COUNT(m.id) AS unread, COALESCE(bool_or({MUTED}), false) \
+				 AS muted {UNREAD_FROM} WHERE gm.user_id = $1 AND gm.group_id = $2 GROUP BY \
+				 gm.group_id"
 			),
 			[user_id.into(), group_id.into()],
 		))
@@ -131,7 +138,8 @@ async fn push_group(state: &ApiState, group_id: i32) -> Result<(), DbErr> {
 		db.get_database_backend(),
 		format!(
 			"SELECT u.minecraft_uuid, COUNT(m.id) FILTER (WHERE gm.group_id = $1) AS in_group, \
-			 COUNT(m.id) AS total {UNREAD_FROM} JOIN \"user\" u ON u.id = gm.user_id WHERE \
+			 COUNT(m.id) AS total, COUNT(m.id) FILTER (WHERE NOT COALESCE({MUTED}, false)) AS \
+			 unmuted_total {UNREAD_FROM} JOIN \"user\" u ON u.id = gm.user_id WHERE \
 			 gm.user_id IN (SELECT user_id FROM group_members WHERE group_id = $1) GROUP BY \
 			 u.minecraft_uuid"
 		),
@@ -143,12 +151,17 @@ async fn push_group(state: &ApiState, group_id: i32) -> Result<(), DbErr> {
 		.into_iter()
 		.filter(|member| locked.binary_search(&member.minecraft_uuid).is_ok())
 	{
-		let (unread, total) = (count(member.in_group), count(member.total));
+		let (unread, total, unmuted_total) = (
+			count(member.in_group),
+			count(member.total),
+			count(member.unmuted_total),
+		);
 		send_to_owner(state, member.minecraft_uuid, || {
 			ClientBoundPacket::GroupUnreadChanged {
 				group_id,
 				unread,
 				total,
+				unmuted_total,
 			}
 		})
 		.await;
@@ -165,18 +178,33 @@ pub(crate) fn push_for_group(state: &ApiState, group_id: i32) {
 	});
 }
 
+pub(crate) struct Totals {
+	pub(crate) unread: u64,
+	pub(crate) total: u64,
+	pub(crate) unmuted_total: u64,
+}
+
 async fn totals(
 	db: &impl ConnectionTrait,
 	group_id: i32,
 	user_id: i32,
-) -> Result<(u64, u64), DbErr> {
+) -> Result<Totals, DbErr> {
 	let counts = counts_for(db, user_id).await?;
 	let unread = counts
 		.iter()
 		.find(|row| row.group_id == group_id)
 		.map_or(0, |row| count(row.unread));
 	let total = counts.iter().map(|row| count(row.unread)).sum();
-	Ok((unread, total))
+	let unmuted_total = counts
+		.iter()
+		.filter(|row| !row.muted)
+		.map(|row| count(row.unread))
+		.sum();
+	Ok(Totals {
+		unread,
+		total,
+		unmuted_total,
+	})
 }
 
 pub(crate) async fn mark_read_up_to(
@@ -184,7 +212,7 @@ pub(crate) async fn mark_read_up_to(
 	group_id: i32,
 	player: &entities::user::Model,
 	message_id: i64,
-) -> Result<(u64, u64), DbErr> {
+) -> Result<Totals, DbErr> {
 	let db = &state.database;
 	let newest = GroupMessages::find()
 		.filter(group_messages::Column::GroupId.eq(group_id))
@@ -213,16 +241,17 @@ pub(crate) async fn mark_read_up_to(
 		.unread_pushes
 		.lock(player.minecraft_uuid)
 		.await;
-	let (unread, total) = totals(db, group_id, player.id).await?;
+	let totals = totals(db, group_id, player.id).await?;
 	send_to_owner(state, player.minecraft_uuid, || {
 		ClientBoundPacket::GroupUnreadChanged {
 			group_id,
-			unread,
-			total,
+			unread: totals.unread,
+			total: totals.total,
+			unmuted_total: totals.unmuted_total,
 		}
 	})
 	.await;
-	Ok((unread, total))
+	Ok(totals)
 }
 
 fn summary_doc(op: TransformOperation) -> TransformOperation {
@@ -260,10 +289,18 @@ async fn summary(
 	State(state): State<ApiState>,
 	ChatPlayer { player, .. }: ChatPlayer,
 ) -> Result<Json<UnreadSummary>, GroupError> {
-	let groups = counts_for(&state.database, player.id)
+	let counts = counts_for(&state.database, player.id)
 		.await?
 		.into_iter()
 		.filter(|row| row.unread > 0)
+		.collect::<Vec<_>>();
+	let unmuted_total = counts
+		.iter()
+		.filter(|row| !row.muted)
+		.map(|row| count(row.unread))
+		.sum();
+	let groups = counts
+		.into_iter()
 		.map(|row| GroupUnread {
 			group_id: row.group_id,
 			unread: count(row.unread),
@@ -271,6 +308,7 @@ async fn summary(
 		.collect::<Vec<_>>();
 	Ok(Json(UnreadSummary {
 		total: groups.iter().map(|group| group.unread).sum(),
+		unmuted_total,
 		groups,
 	}))
 }
@@ -283,11 +321,11 @@ async fn read(
 	Json(body): Json<ReadRequest>,
 ) -> Result<Json<ReadResponse>, GroupError> {
 	require_membership(&state, id, player.id).await?;
-	let (unread, total) =
-		mark_read_up_to(&state, id, &player, body.up_to_message_id).await?;
+	let totals = mark_read_up_to(&state, id, &player, body.up_to_message_id).await?;
 	Ok(Json(ReadResponse {
 		group_id: id,
-		unread,
-		total,
+		unread: totals.unread,
+		total: totals.total,
+		unmuted_total: totals.unmuted_total,
 	}))
 }

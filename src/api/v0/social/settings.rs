@@ -13,7 +13,9 @@ use axum::{
 };
 use chrono::Utc;
 use entities::{
-	friend_settings, prelude::*, sea_orm_active_enums::FriendRequestsFrom,
+	friend_settings,
+	prelude::*,
+	sea_orm_active_enums::{FriendRequestsFrom, GroupAddsFrom},
 	social_settings, user,
 };
 use schemars::JsonSchema;
@@ -41,6 +43,7 @@ pub struct SocialSettingsView {
 	pub notify_best_friends_only: bool,
 	pub record_encounters: bool,
 	pub friend_requests_from: FriendRequestsFrom,
+	pub group_adds_from: GroupAddsFrom,
 }
 
 impl Default for SocialSettingsView {
@@ -50,6 +53,7 @@ impl Default for SocialSettingsView {
 			notify_best_friends_only: false,
 			record_encounters: true,
 			friend_requests_from: FriendRequestsFrom::Everyone,
+			group_adds_from: GroupAddsFrom::Friends,
 		}
 	}
 }
@@ -61,6 +65,7 @@ impl From<social_settings::Model> for SocialSettingsView {
 			notify_best_friends_only: row.notify_best_friends_only,
 			record_encounters: row.record_encounters,
 			friend_requests_from: row.friend_requests_from,
+			group_adds_from: row.group_adds_from,
 		}
 	}
 }
@@ -71,6 +76,7 @@ struct SocialSettingsUpdate {
 	notify_best_friends_only: Option<bool>,
 	record_encounters: Option<bool>,
 	friend_requests_from: Option<FriendRequestsFrom>,
+	group_adds_from: Option<GroupAddsFrom>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -141,8 +147,9 @@ fn account_view_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSocialSettings")
 		.summary("Get your social settings")
 		.description(
-			"Online notification switches, whether encounters are recorded, and who may \
-			 send friend requests. Defaults apply until the player changes one.",
+			"Online notification switches, whether encounters are recorded, who may send \
+			 friend requests and who may add the player to group chats. Defaults apply \
+			 until the player changes one.",
 		)
 		.tag("account")
 }
@@ -229,6 +236,7 @@ async fn update_account(
 		friend_requests_from: body
 			.friend_requests_from
 			.unwrap_or(current.friend_requests_from),
+		group_adds_from: body.group_adds_from.unwrap_or(current.group_adds_from),
 	};
 
 	SocialSettings::insert(social_settings::ActiveModel {
@@ -237,6 +245,7 @@ async fn update_account(
 		notify_best_friends_only: Set(next.notify_best_friends_only),
 		record_encounters: Set(next.record_encounters),
 		friend_requests_from: Set(next.friend_requests_from),
+		group_adds_from: Set(next.group_adds_from),
 		updated_at: Set(Utc::now().into()),
 	})
 	.on_conflict(
@@ -246,6 +255,7 @@ async fn update_account(
 				social_settings::Column::NotifyBestFriendsOnly,
 				social_settings::Column::RecordEncounters,
 				social_settings::Column::FriendRequestsFrom,
+				social_settings::Column::GroupAddsFrom,
 				social_settings::Column::UpdatedAt,
 			])
 			.to_owned(),
