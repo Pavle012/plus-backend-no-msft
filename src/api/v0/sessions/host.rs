@@ -20,7 +20,10 @@ use uuid::Uuid;
 use super::{SessionError, invites::expire_invites_for_sessions, load_session, session_ttl};
 use crate::api::{
 	ApiState,
-	v0::account::{AuthenticatedPlayer, mods::valid_version},
+	v0::{
+		account::{AuthenticatedPlayer, mods::valid_version},
+		social::activity::refresh_hosted,
+	},
 	v1::party::cancel_hosted_joins_for_session,
 };
 
@@ -97,6 +100,7 @@ async fn create(
 	})
 	.exec_with_returning(&state.database)
 	.await?;
+	refresh_hosted(&state, &player).await;
 
 	Ok((
 		StatusCode::CREATED,
@@ -148,6 +152,7 @@ async fn close(
 	active.update(&state.database).await?;
 	cancel_hosted_joins_for_session(&state, id).await;
 	expire_invites_for_sessions(&state, vec![id]).await?;
+	refresh_hosted(&state, &player).await;
 
 	Ok(StatusCode::NO_CONTENT)
 }

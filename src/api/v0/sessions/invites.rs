@@ -21,14 +21,17 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	message_privacy::seal,
 	v0::{
 		account::AuthenticatedPlayer,
-		groups::get_or_create_dm_group,
+		groups::{get_or_create_dm_group, unread::push_for_group},
 		sessions::{SessionError, find_user_by_uuid, load_session},
 		social::{are_friends, is_blocked_either_way},
 		websocket::{send_to_owner, structs::ClientBoundPacket},
 	},
 };
+
+const INVITE_MESSAGE: &str = "Invited you to their world";
 
 async fn post_invite_message(
 	state: &ApiState,
@@ -43,7 +46,7 @@ async fn post_invite_message(
 	let message = GroupMessages::insert(group_messages::ActiveModel {
 		group_id: Set(dm_group.id),
 		sender_id: Set(sender.id),
-		content: Set("Invited you to their world".to_string()),
+		content: Set(seal(state, INVITE_MESSAGE)),
 		sent_at: ActiveValue::NotSet,
 		edited_at: Set(None),
 		deleted_at: Set(None),
@@ -53,13 +56,15 @@ async fn post_invite_message(
 	})
 	.exec_with_returning(&state.database)
 	.await?;
+	push_for_group(state, dm_group.id);
 
 	send_to_owner(state, recipient.minecraft_uuid, || {
 		ClientBoundPacket::GroupMessageReceived {
 			group_id: dm_group.id,
 			message_id: message.id,
 			sender: sender.minecraft_uuid,
-			content: message.content.clone(),
+			content: INVITE_MESSAGE.to_owned(),
+			sent_at: message.sent_at,
 			session_invite_id: Some(invite_id),
 			session_invite_status: Some(SessionInviteStatus::Pending),
 		}
