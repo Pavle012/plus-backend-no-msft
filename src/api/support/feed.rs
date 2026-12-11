@@ -820,6 +820,14 @@ pub(super) async fn load(
 	Ok(items)
 }
 
+fn shows_alert(
+	staff: &SupportStaff,
+	hidden: &HashSet<Uuid>,
+	alert: &support_alerts::Model
+) -> bool {
+	!hidden.contains(&alert.id) && alerts::shown_to(staff, &alert.kind, &alert.data)
+}
+
 pub(super) async fn badge_count(
 	db: &impl ConnectionTrait,
 	staff: &SupportStaff
@@ -838,24 +846,23 @@ pub(super) async fn badge_count(
 		);
 	}
 	let tickets = tickets.count(db).await?;
-	let open: Vec<(Uuid, Value)> = SupportAlerts::find()
-		.select_only()
-		.columns([support_alerts::Column::Id, support_alerts::Column::Data])
+	let open = SupportAlerts::find()
 		.filter(support_alerts::Column::ResolvedAt.is_null())
 		.filter(support_alerts::Column::Kind.is_not_in(alerts::not_in_feed()))
 		.order_by_desc(support_alerts::Column::CreatedAt)
 		.limit(ALERT_LIMIT)
-		.into_tuple()
 		.all(db)
 		.await?;
 	let hidden = if staff.sees_appeals() {
-		0
+		HashSet::new()
 	} else {
-		alerts::about_appeals(db, open.iter().map(|(id, data)| (*id, data)))
-			.await?
-			.len()
+		alerts::about_appeals(db, open.iter().map(|alert| (alert.id, &alert.data))).await?
 	};
-	Ok(Some(tickets + (open.len() - hidden) as u64))
+	let shown = open
+		.iter()
+		.filter(|alert| shows_alert(staff, &hidden, alert))
+		.count();
+	Ok(Some(tickets + shown as u64))
 }
 
 pub(in crate::api) async fn delivery_failed(
