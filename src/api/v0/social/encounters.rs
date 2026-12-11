@@ -22,7 +22,7 @@ use entities::{
 	prelude::*,
 	relationship_requests, relationships,
 	sea_orm_active_enums::{
-		EncounterContext, FriendRequestsFrom, RelationshipRequestStatus,
+		EncounterContext, FriendRequestsFrom, GroupAddsFrom, RelationshipRequestStatus,
 	},
 	user,
 };
@@ -45,7 +45,7 @@ use crate::{
 			account::AuthenticatedPlayer,
 			social::{
 				SocialApiError, friend_ids,
-				settings::{load_social_settings, load_social_settings_for},
+				settings::{SocialSettingsView, load_social_settings, load_social_settings_for},
 			},
 		},
 	},
@@ -71,6 +71,8 @@ struct RecentPlayer {
 	context: EncounterContext,
 	relationship: Relationship,
 	accepts_friend_requests: bool,
+	accepts_group_adds: bool,
+	group_adds_from: Option<GroupAddsFrom>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -356,7 +358,10 @@ fn recent_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Newest first. Current friends are left out unless `include_friends=true`. \
 			 Empty while the caller's `record_encounters` setting is off. Players who \
-			 turned it off, banned players and blocks either way are never listed.",
+			 turned it off, banned players and blocks either way are never listed. \
+			 `accepts_group_adds` says whether the caller may add the player to a group \
+			 chat; when not, `group_adds_from` is the player's setting that rules it \
+			 out.",
 		)
 		.tag("social")
 }
@@ -517,7 +522,9 @@ async fn recent(
 
 	let others = kept.iter().map(|(row, _)| row.other_id).collect::<Vec<_>>();
 	let requests = relationships_with(db, player.id, &others).await?;
-	let accepting = accepting_requests(db, &friends, &others).await?;
+	let settings = load_social_settings_for(db, others.iter().copied()).await?;
+	let accepting = accepting_requests(db, &friends, &others, &settings).await?;
+	let group_adds = accepting_group_adds(db, &friends, &others, &settings).await?;
 	let items = kept
 		.into_iter()
 		.map(|(row, uuid)| RecentPlayer {
@@ -534,18 +541,95 @@ async fn recent(
 			},
 			accepts_friend_requests: !friends.contains(&row.other_id)
 				&& accepting.contains(&row.other_id),
+			accepts_group_adds: group_adds.contains(&row.other_id),
+			group_adds_from: (!group_adds.contains(&row.other_id)).then(|| {
+				settings
+					.get(&row.other_id)
+					.copied()
+					.unwrap_or_default()
+					.group_adds_from
+			}),
 		})
 		.collect();
 
 	Ok(Json(CursorPage { items, cursor }))
 }
 
+async fn accepting_group_adds(
+	db: &impl ConnectionTrait,
+	viewer_friends: &HashSet<i32>,
+	others: &[i32],
+	settings: &HashMap<i32, SocialSettingsView>,
+) -> Result<HashSet<i32>, DbErr> {
+	let mut accepting = HashSet::new();
+	let mut friends_of_friends = Vec::new();
+	for other in others {
+		let setting = settings
+			.get(other)
+			.copied()
+			.unwrap_or_default()
+			.group_adds_from;
+		match setting {
+			GroupAddsFrom::Nobody => {}
+			_ if viewer_friends.contains(other) => {
+				accepting.insert(*other);
+			}
+			GroupAddsFrom::Friends => {}
+			GroupAddsFrom::FriendsOfFriends => friends_of_friends.push(*other),
+		}
+	}
+	accepting.extend(with_mutual_friend(db, viewer_friends, &friends_of_friends).await?);
+	Ok(accepting)
+}
+
+async fn with_mutual_friend(
+	db: &impl ConnectionTrait,
+	viewer_friends: &HashSet<i32>,
+	candidates: &[i32],
+) -> Result<HashSet<i32>, DbErr> {
+	let mut found = HashSet::new();
+	if candidates.is_empty() || viewer_friends.is_empty() {
+		return Ok(found);
+	}
+	let viewer_friends_list = viewer_friends.iter().copied().collect::<Vec<_>>();
+	let rows = Relationships::find()
+		.filter(
+			Condition::any()
+				.add(
+					relationships::Column::UserAId
+						.is_in(candidates.to_vec())
+						.and(
+							relationships::Column::UserBId
+								.is_in(viewer_friends_list.clone()),
+						),
+				)
+				.add(
+					relationships::Column::UserBId
+						.is_in(candidates.to_vec())
+						.and(relationships::Column::UserAId.is_in(viewer_friends_list)),
+				),
+		)
+		.all(db)
+		.await?;
+	for row in rows {
+		for (target, friend) in [
+			(row.user_a_id, row.user_b_id),
+			(row.user_b_id, row.user_a_id),
+		] {
+			if candidates.contains(&target) && viewer_friends.contains(&friend) {
+				found.insert(target);
+			}
+		}
+	}
+	Ok(found)
+}
+
 async fn accepting_requests(
 	db: &impl ConnectionTrait,
 	viewer_friends: &HashSet<i32>,
 	others: &[i32],
+	settings: &HashMap<i32, SocialSettingsView>,
 ) -> Result<HashSet<i32>, DbErr> {
-	let settings = load_social_settings_for(db, others.iter().copied()).await?;
 	let mut accepting = HashSet::new();
 	let mut friends_of_friends = Vec::new();
 	for other in others {
@@ -561,40 +645,7 @@ async fn accepting_requests(
 			FriendRequestsFrom::FriendsOfFriends => friends_of_friends.push(*other),
 		}
 	}
-	if friends_of_friends.is_empty() || viewer_friends.is_empty() {
-		return Ok(accepting);
-	}
-
-	let viewer_friends_list = viewer_friends.iter().copied().collect::<Vec<_>>();
-	let rows = Relationships::find()
-		.filter(
-			Condition::any()
-				.add(
-					relationships::Column::UserAId
-						.is_in(friends_of_friends.clone())
-						.and(
-							relationships::Column::UserBId
-								.is_in(viewer_friends_list.clone()),
-						),
-				)
-				.add(
-					relationships::Column::UserBId
-						.is_in(friends_of_friends.clone())
-						.and(relationships::Column::UserAId.is_in(viewer_friends_list)),
-				),
-		)
-		.all(db)
-		.await?;
-	for row in rows {
-		for (target, friend) in [
-			(row.user_a_id, row.user_b_id),
-			(row.user_b_id, row.user_a_id),
-		] {
-			if friends_of_friends.contains(&target) && viewer_friends.contains(&friend) {
-				accepting.insert(target);
-			}
-		}
-	}
+	accepting.extend(with_mutual_friend(db, viewer_friends, &friends_of_friends).await?);
 	Ok(accepting)
 }
 
