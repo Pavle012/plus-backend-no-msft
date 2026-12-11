@@ -94,7 +94,9 @@ fn context_rank(context: EncounterContext) -> u8 {
 	}
 }
 
-async fn together_now(state: &ApiState) -> HashMap<(Uuid, Uuid), EncounterContext> {
+async fn together_now(
+	state: &ApiState,
+) -> (HashMap<(Uuid, Uuid), EncounterContext>, HashSet<Uuid>) {
 	let mut pairs = HashMap::new();
 
 	let (watching, online) = {
@@ -147,7 +149,7 @@ async fn together_now(state: &ApiState) -> HashMap<(Uuid, Uuid), EncounterContex
 		}
 	}
 
-	pairs
+	(pairs, online)
 }
 
 async fn tick(state: &ApiState) {
@@ -163,7 +165,7 @@ async fn tick(state: &ApiState) {
 		return;
 	}
 	let threshold = Duration::from_secs(settings.social.encounter_threshold_secs);
-	let together = together_now(state).await;
+	let (together, online) = together_now(state).await;
 
 	let reached = {
 		let mut tracker = state
@@ -177,7 +179,9 @@ async fn tick(state: &ApiState) {
 			.map_or(TICK, |last| now.duration_since(last))
 			.min(TICK * 2);
 		tracker.last_tick = Some(now);
-		tracker.pairs.retain(|pair, _| together.contains_key(pair));
+		tracker
+			.pairs
+			.retain(|(a, b), _| online.contains(a) && online.contains(b));
 
 		let mut reached = Vec::new();
 		for (pair, context) in together {
