@@ -14,6 +14,7 @@ pub struct Model {
 	pub content: String,
 	#[sea_orm(column_type = "JsonBinary")]
 	pub edits: Json,
+	pub is_context: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

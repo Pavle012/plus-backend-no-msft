@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use aide::{
 	axum::{
@@ -23,7 +23,8 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveValue::{NotSet, Set},
-	ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+	ColumnTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+	TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_value, to_value};
@@ -42,6 +43,8 @@ use crate::{
 
 const MAX_MESSAGES: usize = 50;
 const MAX_NOTE_CHARS: usize = 1000;
+const CONTEXT_EACH_SIDE: u64 = 10;
+const MAX_CONTEXT: usize = 100;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReportRequest {
@@ -95,6 +98,7 @@ struct ReportedMessage {
 	deleted_at: Option<DateTime<FixedOffset>>,
 	content: String,
 	edits: Vec<EditVersion>,
+	is_context: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -120,7 +124,8 @@ fn create_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Needs at least one of `target_player`, `message_ids` or `lfg_card_id`. \
 			 Messages must come from one chat the caller is in; their content and every \
-			 earlier version are copied into the report. A deleted message can be \
+			 earlier version are copied into the report, with the 10 messages before and \
+			 after each one as context (at most 100). A deleted message can be \
 			 reported until its content is erased, 30 days after deletion (410 \
 			 `message_unavailable` after that). `reason` is one of `harassment`, \
 			 `hate_speech`, `spam`, `inappropriate_profile` or `other`. Limited to 3 an \
@@ -144,7 +149,8 @@ fn view_doc(op: TransformOperation) -> TransformOperation {
 		.summary("View a player report")
 		.description(
 			"The report with the messages it captured, including deleted ones and every \
-			 earlier version of edited ones. Requires `VIEW_REPORTS`.",
+			 earlier version of edited ones. Messages copied as context around the \
+			 reported ones have `is_context`. Requires `VIEW_REPORTS`.",
 		)
 		.tag("reports")
 }
@@ -159,6 +165,49 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 struct Snapshot {
 	message: group_messages::Model,
 	edits: Vec<EditVersion>,
+	is_context: bool,
+}
+
+async fn capture_context(
+	state: &ApiState,
+	group_id: i32,
+	ticked: &BTreeSet<i64>,
+) -> Result<Vec<group_messages::Model>, DbErr> {
+	let mut nearest = HashMap::<i64, (usize, group_messages::Model)>::new();
+	for &id in ticked {
+		let before = GroupMessages::find()
+			.filter(group_messages::Column::GroupId.eq(group_id))
+			.filter(group_messages::Column::Id.lt(id))
+			.order_by_desc(group_messages::Column::Id)
+			.limit(CONTEXT_EACH_SIDE)
+			.all(&state.database)
+			.await?;
+		let after = GroupMessages::find()
+			.filter(group_messages::Column::GroupId.eq(group_id))
+			.filter(group_messages::Column::Id.gt(id))
+			.order_by_asc(group_messages::Column::Id)
+			.limit(CONTEXT_EACH_SIDE)
+			.all(&state.database)
+			.await?;
+		for (distance, message) in before.into_iter().enumerate().chain(after.into_iter().enumerate()) {
+			if ticked.contains(&message.id) {
+				continue;
+			}
+			match nearest.entry(message.id) {
+				Entry::Occupied(mut entry) => {
+					let closest = &mut entry.get_mut().0;
+					*closest = (*closest).min(distance);
+				}
+				Entry::Vacant(entry) => {
+					entry.insert((distance, message));
+				}
+			}
+		}
+	}
+	let mut rows = nearest.into_values().collect::<Vec<_>>();
+	rows.sort_by_key(|(distance, message)| (*distance, message.id));
+	rows.truncate(MAX_CONTEXT);
+	Ok(rows.into_iter().map(|(_, message)| message).collect())
 }
 
 async fn capture_messages(
@@ -238,6 +287,23 @@ async fn capture_messages(
 		});
 	}
 
+	let context = capture_context(state, message_group, message_ids)
+		.await?
+		.into_iter()
+		.map(|mut message| {
+			let blanked = message.deleted_at.is_some_and(|deleted_at| {
+				now - deleted_at.with_timezone(&Utc) > retention
+			});
+			if blanked {
+				message.content.clear();
+			}
+			Snapshot {
+				message,
+				edits: Vec::new(),
+				is_context: true,
+			}
+		});
+
 	Ok((
 		Some(message_group),
 		messages
@@ -245,7 +311,9 @@ async fn capture_messages(
 			.map(|message| Snapshot {
 				edits: edits.remove(&message.id).unwrap_or_default(),
 				message,
+				is_context: false,
 			})
+			.chain(context)
 			.collect(),
 	))
 }
@@ -297,6 +365,7 @@ async fn create(
 	let target_id = target_id.or_else(|| {
 		let senders = snapshots
 			.iter()
+			.filter(|snapshot| !snapshot.is_context)
 			.map(|snapshot| snapshot.message.sender_id)
 			.collect::<HashSet<_>>();
 		(senders.len() == 1)
@@ -339,6 +408,7 @@ async fn create(
 				deleted_at: Set(snapshot.message.deleted_at),
 				content: Set(seal_if_plain(&state, snapshot.message.content)),
 				edits: Set(to_value(snapshot.edits).unwrap_or_default()),
+				is_context: Set(snapshot.is_context),
 			}
 		}))
 		.exec_without_returning(&txn)
@@ -380,6 +450,7 @@ async fn summarize(
 	for row in rows {
 		let message_count = ReportMessages::find()
 			.filter(report_messages::Column::ReportId.eq(row.id))
+			.filter(report_messages::Column::IsContext.eq(false))
 			.count(&state.database)
 			.await?;
 		summaries.push(ReportSummary {
@@ -488,6 +559,7 @@ async fn view(
 					..edit
 				})
 				.collect(),
+			is_context: row.is_context,
 		})
 		.collect();
 
