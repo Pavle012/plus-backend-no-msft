@@ -82,7 +82,7 @@ use crate::api::{
 
 const TICK: Duration = Duration::from_secs(60);
 const PRUNE_EVERY: u32 = 10;
-const ADMIN_ALERT_TTL: TimeDelta = TimeDelta::days(7);
+const ALERT_TTL: TimeDelta = TimeDelta::days(7);
 const FIRST_OVERDUE_HOURS: i64 = 4;
 const LATE_OVERDUE_HOURS: i64 = 24;
 const HANDOFF_OVERDUE: [i64; 2] = [FIRST_OVERDUE_HOURS, LATE_OVERDUE_HOURS];
@@ -975,11 +975,14 @@ async fn settle_delivery_alerts(state: &ApiState) -> Result<(), DbErr> {
 	Ok(())
 }
 
-async fn settle_admin_alerts(state: &ApiState) -> Result<(), DbErr> {
+async fn settle_old_alerts(state: &ApiState) -> Result<(), DbErr> {
 	let db = &state.database;
-	let before = (Utc::now() - ADMIN_ALERT_TTL).fixed_offset();
+	let before = (Utc::now() - ALERT_TTL).fixed_offset();
 	let old = SupportAlerts::find()
-		.filter(support_alerts::Column::Kind.eq(alerts::ADMIN_ALERT))
+		.filter(
+			support_alerts::Column::Kind
+				.is_in([alerts::ADMIN_ALERT, alerts::ISSUE_ALERT])
+		)
 		.filter(support_alerts::Column::ResolvedAt.is_null())
 		.filter(support_alerts::Column::CreatedAt.lt(before))
 		.all(db)
@@ -1301,7 +1304,7 @@ async fn tick(state: &ApiState, ticks: u32) {
 	logged("overdue feed items", sweep_overdue(state).await);
 	logged("stale feed items", drop_stale_rows(state).await);
 	logged("delivery alerts", settle_delivery_alerts(state).await);
-	logged("admin alerts", settle_admin_alerts(state).await);
+	logged("old alerts", settle_old_alerts(state).await);
 	logged("escalation alerts", escalation::sweep(state).await);
 	if ticks.is_multiple_of(PRUNE_EVERY) {
 		logged("push subscriptions", push::prune(&state.database).await);
