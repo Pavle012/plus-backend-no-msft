@@ -408,6 +408,7 @@ pub struct AuditEvent {
 	input: Value,
 	status: u16,
 	outcome: Outcome,
+	confirmed_by: Option<String>,
 	created_at: DateTime<FixedOffset>
 }
 
@@ -587,7 +588,8 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 			 them (a dashboard player or an API token), whether they came from the \
 			 panel, MCP or a direct API call, the route and its IDs, a readable \
 			 `action`, the input with secrets, file bytes and message text left out, \
-			 and the response status. Filter by `actor` (a player UUID, or \
+			 the response status, and for a confirm tool how the person confirmed it \
+			 (`confirmed_by`: `elicitation` or `code`). Filter by `actor` (a player UUID, or \
 			 `token:<id>`), `via` (`panel`, `mcp` or `api`), `route` (the exact route \
 			 template, such as `/v1/admin/settings`), `target` (what the call was \
 			 about, typed as `<kind>:<id>` such as `player:<uuid>`, `cosmetic:12`, \
@@ -773,6 +775,7 @@ async fn page(
 				input: row.input,
 				status: u16::try_from(row.status).unwrap_or_default(),
 				outcome: outcome_of(row.status),
+				confirmed_by: row.confirmed_by,
 				created_at: row.created_at
 			}
 		})
