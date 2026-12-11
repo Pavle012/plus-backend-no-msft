@@ -3,21 +3,27 @@ mod admin_alerts;
 mod admin_audit;
 mod api_tokens;
 mod buyer;
+mod client_features;
 mod docs;
 mod eos;
 mod lockouts;
 mod mcp;
+mod message_privacy;
 mod oauth;
 mod rate_limit;
 mod settings;
 mod state;
 mod support;
+mod text_filter;
 mod v0;
 mod v1;
 
-pub(crate) use self::support::ENCRYPTED_COLUMNS as SUPPORT_ENCRYPTED_COLUMNS;
+pub(crate) use self::{
+	message_privacy::COLUMNS as SOCIAL_ENCRYPTED_COLUMNS,
+	support::ENCRYPTED_COLUMNS as SUPPORT_ENCRYPTED_COLUMNS,
+};
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, process::exit};
 
 use aide::{
 	axum::ApiRouter,
@@ -144,6 +150,9 @@ fn init_openapi_spec<'a>(
 }
 
 pub(crate) async fn start(args: ServeArgs) {
+	if !message_privacy::storage_allowed(&args) {
+		exit(1);
+	}
 	let state = ApiState::new(&args).await;
 	v0::sessions::spawn_session_sweeper(state.clone());
 	v0::bonuses::spawn_window_refresh(state.clone());
@@ -167,6 +176,9 @@ pub(crate) async fn start(args: ServeArgs) {
 	support::spawn_issue_sync(state.clone());
 	oauth::spawn_sweeper(state.clone());
 	support::spawn_tracker(state.clone());
+	v0::groups::messages::spawn_deleted_content_sweeper(state.clone());
+	v0::social::encounters::spawn_encounter_tracker(state.clone());
+	v0::social::custom_status::spawn_custom_status_sweeper(state.clone());
 
 	let mut openapi_v0 = OpenApi::default();
 	let v0 = v0::setup_router()
