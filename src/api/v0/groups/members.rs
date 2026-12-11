@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::api::{
 	ApiState,
 	v0::groups::{
-		GroupError, OwnPlayer, RefusedAdd, announce_owner_change, check_group_name,
+		GroupError, OwnPlayer, RefusedAdd, announce_member_left, check_group_name,
 		find_user_by_uuid, is_special, load_group, member_cap, member_ids,
 		messages::{notify_members, notify_other_members},
 		require_membership, unread::push_for_group,
@@ -87,7 +87,10 @@ fn remove_doc(op: TransformOperation) -> TransformOperation {
 			"The group owner may remove any member; any member may remove \
 			 themself (leave). Not applicable to DMs. When the owner leaves or is \
 			 removed, the member who joined first becomes the owner and members get \
-			 `GroupOwnerChanged`.",
+			 `GroupOwnerChanged`. When anyone else leaves or is removed, members get \
+			 `GroupMemberLeft`, with `removed_by` set when the owner removed them. The \
+			 player who left or was removed always gets `GroupMemberLeft` on their own \
+			 connections.",
 		)
 		.tag("groups")
 }
@@ -232,9 +235,9 @@ async fn remove(
 	if result.rows_affected == 0 {
 		return Err(GroupError::NotAMember);
 	}
-	if group.owner_id == Some(target.id) {
-		announce_owner_change(&state, id, Some(target.minecraft_uuid)).await?;
-	}
+	let removed_by = (!is_self).then_some(player.minecraft_uuid);
+	let was_owner = group.owner_id == Some(target.id);
+	announce_member_left(&state, id, target.minecraft_uuid, removed_by, was_owner).await?;
 
 	Ok(StatusCode::NO_CONTENT)
 }

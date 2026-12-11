@@ -667,6 +667,11 @@ pub enum ClientBoundPacket {
 		owner: Uuid,
 		previous: Option<Uuid>,
 	},
+	GroupMemberLeft {
+		group_id: i32,
+		player: Uuid,
+		removed_by: Option<Uuid>,
+	},
 	GroupMuteChanged {
 		group_id: i32,
 		muted_until: Option<DateTime<FixedOffset>>,

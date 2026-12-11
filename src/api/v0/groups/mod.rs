@@ -31,7 +31,7 @@ use crate::api::{
 	text_filter,
 	v0::{
 		account::{AuthenticatedPlayer, TokenAccess},
-		websocket::structs::ClientBoundPacket,
+		websocket::{send_to_owner, structs::ClientBoundPacket},
 	},
 };
 
@@ -396,6 +396,26 @@ pub(crate) async fn announce_owner_change(
 		}
 	})
 	.await
+}
+
+pub(crate) async fn announce_member_left(
+	state: &ApiState,
+	group_id: i32,
+	player: Uuid,
+	removed_by: Option<Uuid>,
+	was_owner: bool,
+) -> Result<(), sea_orm::DbErr> {
+	let packet = || ClientBoundPacket::GroupMemberLeft {
+		group_id,
+		player,
+		removed_by,
+	};
+	if was_owner {
+		announce_owner_change(state, group_id, Some(player)).await?;
+	}
+	messages::notify_members(state, group_id, None, packet).await?;
+	send_to_owner(state, player, packet).await;
+	Ok(())
 }
 
 pub(crate) async fn load_group(

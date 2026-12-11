@@ -33,7 +33,7 @@ use crate::{
 	api::{
 		ApiState,
 		v0::{
-			groups::{announce_owner_change, is_special},
+			groups::{announce_member_left, is_special},
 			social::presence::forget_friends,
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
@@ -393,9 +393,8 @@ pub(super) async fn leave_group(
 	if removed.rows_affected == 0 {
 		return Err(AdminPlayerError::Missing("The player is not in that group"));
 	}
-	if group.owner_id == Some(player.id) {
-		announce_owner_change(&state, group_id, Some(player.minecraft_uuid)).await?;
-	}
+	let was_owner = group.owner_id == Some(player.id);
+	announce_member_left(&state, group_id, player.minecraft_uuid, None, was_owner).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
