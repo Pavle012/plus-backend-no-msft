@@ -36,11 +36,13 @@ use sea_orm::{
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
+	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	Set,
-	TransactionTrait
+	TransactionTrait,
+	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -725,6 +727,28 @@ pub(super) async fn add_build_watch(
 	.map(Some)
 }
 
+pub(super) async fn unshared_keys(
+	db: &impl ConnectionTrait,
+	ticket_ids: Vec<Uuid>
+) -> Result<Vec<String>, DbErr> {
+	if ticket_ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	SupportTestBuilds::find()
+		.select_only()
+		.column(support_test_builds::Column::S3Key)
+		.distinct()
+		.filter(support_test_builds::Column::TicketId.is_in(ticket_ids.clone()))
+		.filter(Expr::cust_with_values(
+			"NOT EXISTS (SELECT 1 FROM support_test_builds o WHERE o.s3_key = \
+			 support_test_builds.s3_key AND NOT (o.ticket_id = ANY($1)))",
+			[ticket_ids]
+		))
+		.into_tuple()
+		.all(db)
+		.await
+}
+
 pub(in crate::api) fn spawn_test_build_sender(state: ApiState) {
 	tokio::spawn(async move {
 		let mut interval = tokio::time::interval(SEND_EVERY);
@@ -753,7 +777,15 @@ async fn drop_unsent(
 	state: &ApiState,
 	build: &support_test_builds::Model
 ) -> Result<(), DbErr> {
-	attachments::remove_objects(&state.s3_bucket, from_ref(&build.s3_key)).await;
+	let shared = SupportTestBuilds::find()
+		.filter(support_test_builds::Column::S3Key.eq(build.s3_key.clone()))
+		.filter(support_test_builds::Column::Id.ne(build.id))
+		.filter(support_test_builds::Column::SentAt.is_not_null())
+		.count(&state.database)
+		.await?;
+	if shared == 0 {
+		attachments::remove_objects(&state.s3_bucket, from_ref(&build.s3_key)).await;
+	}
 	SupportTestBuilds::delete_many()
 		.filter(support_test_builds::Column::Id.eq(build.id))
 		.filter(support_test_builds::Column::SentAt.is_null())
@@ -764,12 +796,26 @@ async fn drop_unsent(
 
 async fn send_uploaded(state: &ApiState) -> SupportResult<()> {
 	let cutoff = Utc::now() - TimeDelta::from_std(UPLOAD_TTL).unwrap_or_default();
-	let pending = SupportTestBuilds::find()
+	let keys: Vec<String> = SupportTestBuilds::find()
+		.select_only()
+		.column(support_test_builds::Column::S3Key)
 		.filter(support_test_builds::Column::SentAt.is_null())
-		.order_by_asc(support_test_builds::Column::CreatedAt)
+		.group_by(support_test_builds::Column::S3Key)
+		.order_by_asc(Expr::col(support_test_builds::Column::CreatedAt).min())
 		.limit(SEND_BATCH)
+		.into_tuple()
 		.all(&state.database)
 		.await?;
+	if keys.is_empty() {
+		return Ok(());
+	}
+	let pending = SupportTestBuilds::find()
+		.filter(support_test_builds::Column::SentAt.is_null())
+		.filter(support_test_builds::Column::S3Key.is_in(keys))
+		.order_by_asc(support_test_builds::Column::CreatedAt)
+		.all(&state.database)
+		.await?;
+	let mut checked: HashMap<String, Option<bool>> = HashMap::new();
 	for build in pending {
 		if build.created_at.with_timezone(&Utc) <= cutoff {
 			drop_unsent(state, &build).await?;
@@ -778,7 +824,15 @@ async fn send_uploaded(state: &ApiState) -> SupportResult<()> {
 		if build.bad {
 			continue;
 		}
-		match uploaded(&state.s3_bucket, &build).await {
+		let found = match checked.get(&build.s3_key) {
+			Some(found) => *found,
+			None => {
+				let found = uploaded(&state.s3_bucket, &build).await;
+				checked.insert(build.s3_key.clone(), found);
+				found
+			}
+		};
+		match found {
 			Some(true) =>
 				if let Err(error) = send(state, build.id).await {
 					tracing::warn!(error = %error, build_id = %build.id, "couldn't send a test build");
@@ -793,7 +847,7 @@ async fn send_uploaded(state: &ApiState) -> SupportResult<()> {
 	Ok(())
 }
 
-async fn send(state: &ApiState, build_id: Uuid) -> SupportResult<bool> {
+pub(super) async fn send(state: &ApiState, build_id: Uuid) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
 	let db = &state.database;
 	let Some(peek) = SupportTestBuilds::find_by_id(build_id).one(db).await? else {
@@ -928,7 +982,8 @@ mod tests {
 				.unwrap_or_default()
 				.fixed_offset(),
 			sent_at: None,
-			target_set_at: None
+			target_set_at: None,
+			batch_id: None
 		}
 	}
 

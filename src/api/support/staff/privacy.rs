@@ -15,7 +15,6 @@ use entities::{
 	support_needs_you,
 	support_pointer_replies,
 	support_queued_messages,
-	support_test_builds,
 	support_ticket_issues,
 	support_tickets,
 	support_uploads
@@ -54,7 +53,8 @@ use crate::api::{
 			issues::{IssueFields, panel_origin, render},
 			needs_you::{AdminGate, GITHUB_PURGE, SCAN_DATA_REMOVAL}
 		},
-		sweepers::{purge, queue_purges, stored_keys}
+		sweepers::{purge, queue_purges, stored_keys},
+		test_builds
 	}
 };
 
@@ -207,16 +207,7 @@ pub(in crate::api) async fn run(
 		keys.extend(stored_keys(db, ticket.id).await?);
 		maintainers.insert(ticket.id, maintainers_of(db, ticket).await?);
 	}
-	if !ticket_ids.is_empty() {
-		let builds: Vec<String> = SupportTestBuilds::find()
-			.select_only()
-			.column(support_test_builds::Column::S3Key)
-			.filter(support_test_builds::Column::TicketId.is_in(ticket_ids.clone()))
-			.into_tuple()
-			.all(db)
-			.await?;
-		keys.extend(builds);
-	}
+	keys.extend(test_builds::unshared_keys(db, ticket_ids.clone()).await?);
 	keys.extend(exports::keys_for(db, &contact_ids).await?);
 	if !contact_ids.is_empty() {
 		let uploads: Vec<String> = SupportUploads::find()
