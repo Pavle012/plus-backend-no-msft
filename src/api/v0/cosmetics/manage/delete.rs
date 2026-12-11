@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-	api::{ApiState, permissions::{Require, perm}},
+	api::{ApiState, admin_audit, permissions::{Require, perm}},
 	paynow::PayNowError,
 	store::product_settings::{Key, clear_listing},
 };
@@ -184,6 +184,9 @@ async fn delete_permanently(
 	else {
 		return Err(DeleteError::MissingCosmetic);
 	};
+	if let Some(group_id) = target.group_id {
+		admin_audit::note_target("cosmetic_group_id", group_id);
+	}
 	let siblings = match target.group_id {
 		Some(group_id) => {
 			Cosmetic::find()

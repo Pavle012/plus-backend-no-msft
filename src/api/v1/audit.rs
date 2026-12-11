@@ -14,7 +14,8 @@ use axum::{
 };
 use chrono::{DateTime, FixedOffset};
 use entities::{
-	admin_audit_events, api_token, prelude::*, sea_orm_active_enums::AuditVia, user
+	admin_audit_events, api_token, bundles, cosmetic, discount, prelude::*, role,
+	sea_orm_active_enums::AuditVia, user
 };
 use schemars::JsonSchema;
 use sea_orm::{
@@ -34,6 +35,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		admin_audit::{PLAYER_KIND, target_ref},
 		permissions::{Require, RequirePlayer, perm}
 	},
 	utils::pagination::{Cursor, CursorPage, CursorQuery, Page, split_page}
@@ -357,7 +359,7 @@ impl IntoResponse for AuditError {
 	}
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
 	Ok,
@@ -402,9 +404,18 @@ pub struct AuditEvent {
 	method: String,
 	route: String,
 	target: Value,
+	targets: Vec<AuditTarget>,
 	input: Value,
 	status: u16,
+	outcome: Outcome,
 	created_at: DateTime<FixedOffset>
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AuditTarget {
+	kind: String,
+	id: String,
+	label: Option<String>
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -426,6 +437,114 @@ fn parse_actor(raw: &str) -> Result<ActorFilter, AuditError> {
 }
 
 fn cleaned(raw: Option<&str>) -> Option<&str> { raw.map(str::trim).filter(|raw| !raw.is_empty()) }
+
+fn typed_target(raw: &str) -> Option<String> {
+	let (kind, id) = raw.split_once(':')?;
+	(!kind.trim().is_empty() && !id.trim().is_empty()).then(|| target_ref(kind, id))
+}
+
+fn outcome_of(status: i16) -> Outcome {
+	match status {
+		401 | 403 => Outcome::Denied,
+		400.. => Outcome::Failed,
+		_ => Outcome::Ok
+	}
+}
+
+fn id_text(value: &Value) -> Option<String> {
+	match value {
+		Value::String(text) => Some(text.clone()),
+		Value::Number(number) => Some(number.to_string()),
+		_ => None
+	}
+}
+
+fn targets_of(target: &Value) -> Vec<(String, String)> {
+	let Value::Object(target) = target else {
+		return Vec::new();
+	};
+	target
+		.iter()
+		.flat_map(|(kind, value)| {
+			let ids: Vec<String> = match value {
+				Value::Array(items) => items.iter().filter_map(id_text).collect(),
+				other => id_text(other).into_iter().collect()
+			};
+			ids.into_iter().map(move |id| (kind.clone(), id))
+		})
+		.collect()
+}
+
+fn numeric(targets: &[(String, String)], wanted: &str) -> Vec<i32> {
+	targets
+		.iter()
+		.filter(|(kind, _)| kind == wanted)
+		.filter_map(|(_, id)| id.parse().ok())
+		.collect()
+}
+
+async fn target_labels(
+	state: &ApiState,
+	targets: &[(String, String)]
+) -> Result<HashMap<(String, String), String>, sea_orm::error::DbErr> {
+	let db = &state.database;
+	let mut labels = HashMap::new();
+	let players: Vec<Uuid> = targets
+		.iter()
+		.filter(|(kind, _)| kind == PLAYER_KIND)
+		.filter_map(|(_, id)| Uuid::parse_str(id).ok())
+		.collect();
+	if !players.is_empty() {
+		for player in User::find()
+			.filter(user::Column::MinecraftUuid.is_in(players))
+			.all(db)
+			.await?
+		{
+			if let Some(name) = player.username {
+				labels.insert(
+					(PLAYER_KIND.to_owned(), player.minecraft_uuid.to_string()),
+					name
+				);
+			}
+		}
+	}
+	let ids = numeric(targets, "cosmetic");
+	if !ids.is_empty() {
+		for row in Cosmetic::find().filter(cosmetic::Column::Id.is_in(ids)).all(db).await? {
+			if let Some(name) = row.name {
+				labels.insert(("cosmetic".to_owned(), row.id.to_string()), name);
+			}
+		}
+	}
+	let ids = numeric(targets, "bundle");
+	if !ids.is_empty() {
+		for row in Bundles::find().filter(bundles::Column::Id.is_in(ids)).all(db).await? {
+			labels.insert(("bundle".to_owned(), row.id.to_string()), row.name);
+		}
+	}
+	let ids = numeric(targets, "discount");
+	if !ids.is_empty() {
+		for row in Discount::find().filter(discount::Column::Id.is_in(ids)).all(db).await? {
+			labels.insert(
+				("discount".to_owned(), row.id.to_string()),
+				row.code.unwrap_or(row.name)
+			);
+		}
+	}
+	let ids = numeric(targets, "role");
+	if !ids.is_empty() {
+		for row in Role::find().filter(role::Column::Id.is_in(ids)).all(db).await? {
+			labels.insert(("role".to_owned(), row.id.to_string()), row.name);
+		}
+	}
+	let ids = numeric(targets, "token");
+	if !ids.is_empty() {
+		for row in ApiToken::find().filter(api_token::Column::Id.is_in(ids)).all(db).await? {
+			labels.insert(("token".to_owned(), row.id.to_string()), row.label);
+		}
+	}
+	Ok(labels)
+}
 
 fn outcome_condition(outcome: Outcome) -> Condition {
 	let status = admin_audit_events::Column::Status;
@@ -470,8 +589,9 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 			 `action`, the input with secrets, file bytes and message text left out, \
 			 and the response status. Filter by `actor` (a player UUID, or \
 			 `token:<id>`), `via` (`panel`, `mcp` or `api`), `route` (the exact route \
-			 template, such as `/v1/admin/settings`), `target` (any ID the call was \
-			 about, such as a player UUID or a cosmetic, bundle or discount ID), \
+			 template, such as `/v1/admin/settings`), `target` (what the call was \
+			 about, typed as `<kind>:<id>` such as `player:<uuid>`, `cosmetic:12`, \
+			 `bundle:12` or `discount:5`, or a bare ID that matches any kind), \
 			 `outcome` (`ok`, `failed` or `denied`), `tool` (the MCP tool name) and \
 			 `from`/`to` (RFC 3339 times). Pass the returned `cursor` back for the \
 			 next page. Requires `ADMINISTRATOR`."
@@ -539,10 +659,16 @@ async fn list(
 		select = select.filter(admin_audit_events::Column::Route.eq(route));
 	}
 	if let Some(target) = cleaned(filter.target.as_deref()) {
-		select = select.filter(Expr::cust_with_values(
-			"admin_audit_target_ids(admin_audit_events.target) @> ARRAY[lower($1)]",
-			[target.to_owned()]
-		));
+		select = select.filter(match typed_target(target) {
+			Some(reference) => Expr::cust_with_values(
+				"admin_audit_target_refs(admin_audit_events.target) @> ARRAY(SELECT $1)",
+				[reference]
+			),
+			None => Expr::cust_with_values(
+				"admin_audit_target_ids(admin_audit_events.target) @> ARRAY(SELECT lower($1))",
+				[target.to_owned()]
+			)
+		});
 	}
 	let select = narrow(
 		select,
@@ -611,12 +737,23 @@ async fn page(
 		.into_iter()
 		.map(|token| (token.id, token.label))
 		.collect();
+	let targets: Vec<(String, String)> =
+		rows.iter().flat_map(|row| targets_of(&row.target)).collect();
+	let labels = target_labels(state, &targets).await?;
 
 	let items = rows
 		.into_iter()
 		.map(|row| {
 			let player = row.actor_user_id.and_then(|id| players.get(&id));
 			let (operation_id, action) = action_of(&row.method, &row.route);
+			let targets = targets_of(&row.target)
+				.into_iter()
+				.map(|(kind, id)| AuditTarget {
+					label: labels.get(&(kind.clone(), id.clone())).cloned(),
+					kind,
+					id
+				})
+				.collect();
 			AuditEvent {
 				id: row.id,
 				actor_uuid: player.map(|player| player.minecraft_uuid),
@@ -632,8 +769,10 @@ async fn page(
 				method: row.method,
 				route: row.route,
 				target: row.target,
+				targets,
 				input: row.input,
 				status: u16::try_from(row.status).unwrap_or_default(),
+				outcome: outcome_of(row.status),
 				created_at: row.created_at
 			}
 		})
