@@ -1,4 +1,8 @@
-use std::{collections::HashMap, slice, sync::Arc};
+use std::{
+	collections::{HashMap, HashSet},
+	slice,
+	sync::Arc
+};
 
 use aide::{
 	axum::{
@@ -50,14 +54,19 @@ use sea_orm::{
 	Condition,
 	ConnectionTrait,
 	DatabaseTransaction,
+	DbBackend,
+	DbErr,
 	EntityTrait,
+	FromQueryResult,
 	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	QueryTrait,
 	Set,
+	Statement,
 	TransactionTrait,
+	Value as SqlValue,
 	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
@@ -256,6 +265,83 @@ impl PlayerIssueState {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum IssueProgress {
+	Filed,
+	InProgress,
+	FixComing,
+	Fixed,
+	NotPlanned
+}
+
+impl IssueProgress {
+	fn of(issue: &support_issues::Model, pr_active: bool, fix_out: bool) -> Self {
+		match issue.state {
+			SupportIssueState::ClosedNotPlanned => Self::NotPlanned,
+			SupportIssueState::Open | SupportIssueState::Draft if pr_active => Self::InProgress,
+			SupportIssueState::Open | SupportIssueState::Draft => Self::Filed,
+			_ if fix_out => Self::Fixed,
+			_ if issue.fixed_in_version.is_some() => Self::FixComing,
+			_ if pr_active => Self::InProgress,
+			_ => Self::Filed
+		}
+	}
+
+	fn has_fix(self) -> bool { matches!(self, Self::FixComing | Self::Fixed) }
+}
+
+const ACTIVE_PR_SQL: &str = "SELECT i.id FROM support_issues i WHERE i.id = ANY($1) AND \
+                             CASE WHEN EXISTS (SELECT 1 FROM github_issues t WHERE \
+                             t.support_issue_id = i.id AND t.gone_at IS NULL) THEN \
+                             EXISTS (SELECT 1 FROM github_issues g JOIN github_issue_prs \
+                             p ON p.issue_id = g.id WHERE g.support_issue_id = i.id AND \
+                             g.gone_at IS NULL AND p.state IN ('open', 'draft', \
+                             'merged')) ELSE coalesce(i.pr_state IN ('open', 'draft', \
+                             'merged'), false) END";
+const FIX_OUT_SQL: &str = "SELECT w.issue_id AS id FROM support_release_watches w JOIN \
+                           support_issues i ON i.id = w.issue_id WHERE w.ticket_id = $1 \
+                           AND w.issue_id = ANY($2) AND w.source = 'issue' AND \
+                           w.fired_at >= i.closed_at AND (w.version = i.fixed_in_version \
+                           OR w.version = '') AND EXISTS (SELECT 1 FROM support_events \
+                           f WHERE f.ticket_id = w.ticket_id AND f.kind = \
+                           'release_watch' AND f.data->>'action' = 'fired' AND \
+                           f.data->>'watch_id' = w.id::text AND (f.data->>'delivered' = \
+                           'true' OR f.data->>'skipped' = 'duplicate')) UNION SELECT \
+                           i.id FROM support_issues i \
+                           JOIN support_incidents n ON rtrim(lower(trim(\
+                           n.github_issue_url)), '/') = rtrim(lower(i.url), '/') JOIN \
+                           support_events e ON e.data->>'incident_id' = n.id::text \
+                           WHERE i.id = ANY($2) AND e.ticket_id = $1 AND e.kind = \
+                           'incident' AND e.data->>'action' = 'fix_sent' AND \
+                           e.created_at >= i.closed_at AND (i.fixed_in_version IS \
+                           NULL OR n.fixed_in_version IS NULL OR n.fixed_in_version = \
+                           i.fixed_in_version)";
+
+#[derive(Debug, FromQueryResult)]
+struct IssueIdRow {
+	id: Uuid
+}
+
+async fn issue_ids(
+	db: &impl ConnectionTrait,
+	sql: &str,
+	values: Vec<SqlValue>
+) -> Result<HashSet<Uuid>, DbErr> {
+	Ok(
+		IssueIdRow::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			sql,
+			values
+		))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|row| row.id)
+		.collect()
+	)
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct PlayerIssue {
 	id: Uuid,
@@ -264,15 +350,23 @@ pub(super) struct PlayerIssue {
 	url: Option<String>,
 	title: String,
 	state: PlayerIssueState,
+	progress: IssueProgress,
+	fix_version: Option<String>,
 	fixed_in_version: Option<String>,
 	fixed_mod_id: Option<String>,
 	message_id: Option<i64>
 }
 
 impl PlayerIssue {
-	fn of(issue: support_issues::Model, message_id: Option<i64>) -> Option<Self> {
+	fn of(
+		issue: support_issues::Model,
+		message_id: Option<i64>,
+		progress: IssueProgress
+	) -> Option<Self> {
 		Some(Self {
 			state: PlayerIssueState::of(issue.state)?,
+			progress,
+			fix_version: issue.fixed_in_version.clone().filter(|_| progress.has_fix()),
 			id: issue.id,
 			repo: issue.repo,
 			number: issue.number,
@@ -298,6 +392,15 @@ async fn player_issues(
 		.order_by_asc(support_issues::Column::CreatedAt)
 		.all(db)
 		.await?;
+	let ids: Vec<Uuid> = issues.iter().map(|issue| issue.id).collect();
+	let (pr_active, fix_out) = if ids.is_empty() {
+		(HashSet::new(), HashSet::new())
+	} else {
+		(
+			issue_ids(db, ACTIVE_PR_SQL, vec![ids.clone().into()]).await?,
+			issue_ids(db, FIX_OUT_SQL, vec![ticket_id.into(), ids.into()]).await?
+		)
+	};
 	let mut unshared: Vec<&str> = issues
 		.iter()
 		.filter_map(|issue| issue.url.as_deref())
@@ -334,7 +437,12 @@ async fn player_issues(
 		.into_iter()
 		.filter_map(|issue| {
 			let message_id = issue.url.as_ref().and_then(|url| shared.get(url).copied());
-			PlayerIssue::of(issue, message_id)
+			let progress = IssueProgress::of(
+				&issue,
+				pr_active.contains(&issue.id),
+				fix_out.contains(&issue.id)
+			);
+			PlayerIssue::of(issue, message_id, progress)
 		})
 		.collect())
 }
