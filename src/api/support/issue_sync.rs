@@ -65,6 +65,7 @@ use crate::api::{
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
 		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		tracker::{attach_later, force_later},
 		webhooks
 	}
 };
@@ -414,13 +415,7 @@ pub(super) fn repo_not_allowed() -> SupportError {
 	)
 }
 
-pub(super) fn tracker_attach(repo: &str, number: Option<i32>) {
-	tracing::trace!(
-		repo,
-		number,
-		"issue tracker attach skipped until the tracker ships"
-	);
-}
+pub(super) fn tracker_attach(repo: &str, number: Option<i32>) { attach_later(repo, number); }
 
 fn attach_row(row: &support_issues::Model) { tracker_attach(&row.repo, row.number); }
 
@@ -595,7 +590,8 @@ pub(super) struct After {
 	notes: Vec<(support_tickets::Model, support_messages::Model)>,
 	fire: Vec<Uuid>,
 	rows: Vec<support_issues::Model>,
-	candidates: Vec<support_alerts::Model>
+	candidates: Vec<support_alerts::Model>,
+	moved: Vec<support_issues::Model>
 }
 
 impl After {
@@ -617,6 +613,9 @@ impl After {
 		}
 		for row in &self.rows {
 			attach_row(row);
+		}
+		for row in &self.moved {
+			force_later(&row.repo, row.number);
 		}
 		let issue_ids: Vec<Uuid> = self
 			.rows
@@ -1134,6 +1133,8 @@ pub(super) async fn move_tickets(
 	}
 	after.rows.push(target.clone());
 	after.rows.push(from.clone());
+	after.moved.push(target.clone());
+	after.moved.push(from.clone());
 	Ok(from)
 }
 

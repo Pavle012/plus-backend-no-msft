@@ -45,6 +45,7 @@ use crate::api::{
 		SupportResult,
 		agent::regression,
 		issue_edits::{self, Edit},
+		issue_sync,
 		queue,
 		staff::{
 			access::{APPEAL, StaffGate, maintainers_of},
@@ -429,6 +430,10 @@ pub(in crate::api) async fn run(
 			.await?;
 	}
 
+	let unlinked: Vec<(String, Option<i32>)> = issues
+		.iter()
+		.map(|issue| (issue.repo.clone(), issue.number))
+		.collect();
 	for issue in issues {
 		let ticket_list = linked.get(&issue.id).map(Vec::as_slice).unwrap_or_default();
 		let step = plan(
@@ -529,6 +534,9 @@ pub(in crate::api) async fn run(
 	queue_purges(&txn, &keys).await?;
 	txn.commit().await?;
 	report.files_pending = purge(state, &keys).await?;
+	for (repo, number) in &unlinked {
+		issue_sync::tracker_attach(repo, *number);
+	}
 
 	let staff_events = state.support_runtime.staff_events();
 	for ticket in &tickets {

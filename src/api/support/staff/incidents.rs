@@ -47,7 +47,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			copy,
-			incidents::{self, DiscordNote, issue_ref},
+			incidents::{self, DiscordNote, normalize_issue_url},
 			releases::{self, SOURCE_SELF, lock_ticket},
 			rules::{self, RuleMatch},
 			staff::{
@@ -55,7 +55,8 @@ use crate::{
 				macros::IdPath,
 				views::{staff_unread, user_names}
 			},
-			tickets::Release
+			tickets::Release,
+			tracker::guess_incident_issue
 		}
 	}
 };
@@ -329,15 +330,15 @@ fn optional_url(field: &str, value: Option<String>) -> SupportResult<Option<Stri
 }
 
 fn issue_url(value: Option<String>) -> SupportResult<Option<String>> {
-	let value = optional_url("github_issue_url", value)?;
-	if let Some(url) = &value
-		&& issue_ref(url).is_none()
-	{
-		return Err(SupportError::invalid(
-			"github_issue_url must look like https://github.com/owner/repo/issues/1"
-		));
-	}
-	Ok(value)
+	optional_url("github_issue_url", value)?
+		.map(|url| {
+			normalize_issue_url(&url).ok_or_else(|| {
+				SupportError::invalid(
+					"github_issue_url must look like https://github.com/owner/repo/issues/1"
+				)
+			})
+		})
+		.transpose()
 }
 
 async fn check_rule(rule: RuleMatch) -> SupportResult<Value> {
@@ -441,6 +442,7 @@ pub(super) async fn create(
 	let joined = join_tickets(&txn, release, &staff, &incident, &body.ticket_ids).await?;
 	txn.commit().await?;
 	after_joins(&state, &joined).await;
+	incidents::touch_incident(&state, incident.id).await;
 	Ok((
 		StatusCode::CREATED,
 		Json(view(&state.database, staff.user.id, incident).await?)
@@ -562,6 +564,11 @@ pub(super) async fn put(
 		incidents::settle_fix_ask(&txn, updated.id).await?;
 	}
 	txn.commit().await?;
+	incidents::touch_incident(&state, updated.id).await;
+	if updated.github_issue_url != incident.github_issue_url {
+		incidents::touch_tracker(incident.github_issue_url.as_deref());
+		guess_incident_issue(&state, updated.id).await;
+	}
 	notify_agent(&state, updated.id, "update").await;
 	Ok(Json(view(&state.database, staff.user.id, updated).await?))
 }
@@ -797,6 +804,7 @@ pub(super) async fn fix(
 	let fixed = active.update(&txn).await?;
 	incidents::settle_fix_ask(&txn, fixed.id).await?;
 	txn.commit().await?;
+	incidents::touch_incident(&state, fixed.id).await;
 	notify_agent(&state, fixed.id, "fixed").await;
 	match &target {
 		None => incidents::spawn_fix_all(&state, fixed.clone()),
