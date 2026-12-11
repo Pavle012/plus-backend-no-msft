@@ -77,6 +77,19 @@ pub(crate) struct SupportGroupsArgs {
 	pub(crate) out: PathBuf,
 	#[bpaf(long("delete"), switch)]
 	pub(crate) delete: bool,
+	#[bpaf(
+		long("message-encryption-keys"),
+		argument::<String>("KEYS"),
+		map(Secret),
+		fallback_with(secret_or_empty("MESSAGE_ENCRYPTION_KEYS"))
+	)]
+	pub(crate) message_encryption_keys: Secret,
+	#[bpaf(
+		long("message-encryption-key-id"),
+		env("MESSAGE_ENCRYPTION_KEY_ID"),
+		fallback(String::new())
+	)]
+	pub(crate) message_encryption_key_id: String,
 }
 
 #[derive(Clone, Debug, Bpaf)]

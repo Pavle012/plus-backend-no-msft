@@ -31,7 +31,10 @@ use sea_orm::{
 use serde_json::{Value, json};
 use tracing::{error, info};
 
-use crate::commands::SupportGroupsArgs;
+use crate::{
+	commands::SupportGroupsArgs,
+	utils::encryption::{CipherError, MessageCipher, PREFIX}
+};
 
 pub(crate) async fn run(args: SupportGroupsArgs) {
 	if !support_groups(args).await {
@@ -52,7 +55,47 @@ struct Deleted {
 	messages: u64
 }
 
+#[derive(thiserror::Error, Debug)]
+enum CollectError {
+	#[error(transparent)]
+	Database(#[from] DbErr),
+	#[error(
+		"Message {0} is encrypted. Set MESSAGE_ENCRYPTION_KEYS and MESSAGE_ENCRYPTION_KEY_ID \
+		 to export it."
+	)]
+	Sealed(i64),
+	#[error("Unable to decrypt message {0}: {1}")]
+	Decrypt(i64, CipherError)
+}
+
+fn cipher_of(args: &SupportGroupsArgs) -> Result<Option<MessageCipher>, ()> {
+	if args.message_encryption_keys.is_empty() {
+		return Ok(None);
+	}
+	MessageCipher::from_config(
+		args.message_encryption_keys.expose(),
+		&args.message_encryption_key_id
+	)
+	.map_err(|problem| error!(%problem, "The encryption keys are invalid"))
+}
+
+fn readable(
+	cipher: Option<&MessageCipher>,
+	message: &group_messages::Model
+) -> Result<String, CollectError> {
+	if !message.content.starts_with(PREFIX) {
+		return Ok(message.content.clone());
+	}
+	cipher
+		.ok_or(CollectError::Sealed(message.id))?
+		.decrypt(&message.content)
+		.map_err(|problem| CollectError::Decrypt(message.id, problem))
+}
+
 async fn support_groups(args: SupportGroupsArgs) -> bool {
+	let Ok(cipher) = cipher_of(&args) else {
+		return false;
+	};
 	let database = match Database::connect(&args.database_url).await {
 		Ok(database) => database,
 		Err(problem) => {
@@ -60,7 +103,7 @@ async fn support_groups(args: SupportGroupsArgs) -> bool {
 			return false;
 		}
 	};
-	let export = match collect(&database, false).await {
+	let export = match collect(&database, false, cipher.as_ref()).await {
 		Ok(export) => export,
 		Err(problem) => {
 			error!(%problem, "Unable to read the support groups");
@@ -89,7 +132,7 @@ async fn support_groups(args: SupportGroupsArgs) -> bool {
 		info!("There are no support groups, so there is nothing to delete");
 		return true;
 	}
-	match delete(&database, &export).await {
+	match delete(&database, &export, cipher.as_ref()).await {
 		Ok(Some(deleted)) => {
 			info!(
 				groups = deleted.groups,
@@ -113,7 +156,11 @@ async fn support_groups(args: SupportGroupsArgs) -> bool {
 	}
 }
 
-async fn collect<C: ConnectionTrait>(db: &C, lock: bool) -> Result<Export, DbErr> {
+async fn collect<C: ConnectionTrait>(
+	db: &C,
+	lock: bool,
+	cipher: Option<&MessageCipher>
+) -> Result<Export, CollectError> {
 	let mut found = Groups::find()
 		.filter(groups::Column::Kind.eq(GroupKind::Support))
 		.order_by_asc(groups::Column::Id);
@@ -156,6 +203,10 @@ async fn collect<C: ConnectionTrait>(db: &C, lock: bool) -> Result<Export, DbErr
 			.map(|user| (user.id, user))
 			.collect()
 	};
+	let contents = messages
+		.iter()
+		.map(|message| Ok((message.id, readable(cipher, message)?)))
+		.collect::<Result<HashMap<i64, String>, CollectError>>()?;
 	let uuid_of = |id: i32| users.get(&id).map(|user| user.minecraft_uuid);
 	let name_of = |id: i32| users.get(&id).and_then(|user| user.username.clone());
 
@@ -189,7 +240,7 @@ async fn collect<C: ConnectionTrait>(db: &C, lock: bool) -> Result<Export, DbErr
 						"sender_username": name_of(message.sender_id),
 						"sent_by_id": message.sent_by_id,
 						"sent_by_uuid": message.sent_by_id.and_then(uuid_of),
-						"content": message.content,
+						"content": contents.get(&message.id),
 						"sent_at": message.sent_at,
 						"edited_at": message.edited_at,
 						"deleted_at": message.deleted_at,
@@ -227,10 +278,11 @@ fn write(path: &Path, document: &Value) -> io::Result<()> {
 
 async fn delete(
 	db: &DatabaseConnection,
-	export: &Export
-) -> Result<Option<Deleted>, DbErr> {
+	export: &Export,
+	cipher: Option<&MessageCipher>
+) -> Result<Option<Deleted>, CollectError> {
 	let txn = db.begin().await?;
-	let current = collect(&txn, true).await?;
+	let current = collect(&txn, true, cipher).await?;
 	if current.group_ids != export.group_ids
 		|| current.document["groups"] != export.document["groups"]
 	{
