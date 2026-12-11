@@ -2,6 +2,7 @@
 //! JSON file and cached in memory. Edits to the file apply on restart.
 
 use std::{
+	collections::BTreeMap,
 	fs,
 	io::{self, ErrorKind},
 	path::Path,
@@ -35,6 +36,8 @@ pub(crate) struct Settings {
 	pub(crate) outfits: Outfits,
 	pub(crate) referrals: Referrals,
 	pub(crate) perf: Perf,
+	pub(crate) social: Social,
+	pub(crate) text_filter: TextFilter,
 	pub(crate) support: SupportSettings,
 	pub(crate) support_agent: SupportAgentSettings,
 	pub(crate) support_kb: SupportKbSettings,
@@ -120,6 +123,8 @@ pub(crate) struct Chat {
 	pub(crate) max_message_length: usize,
 	/// Between one player's messages to a Special Chat target.
 	pub(crate) special_chat_cooldown_secs: u64,
+	pub(crate) edit_window_secs: u64,
+	pub(crate) deleted_content_retention_secs: u64,
 }
 
 impl Default for Chat {
@@ -127,6 +132,64 @@ impl Default for Chat {
 		Self {
 			max_message_length: 4000,
 			special_chat_cooldown_secs: 3 * DAY_SECS,
+			edit_window_secs: 15 * 60,
+			deleted_content_retention_secs: 30 * DAY_SECS,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Social {
+	pub(crate) max_friends: u64,
+	pub(crate) online_debounce_secs: u64,
+	pub(crate) boot_grace_secs: u64,
+	pub(crate) encounters_enabled: bool,
+	pub(crate) encounter_threshold_secs: u64,
+	pub(crate) encounters_kept: u64,
+	pub(crate) encounter_retention_secs: u64,
+	pub(crate) activity_networks: BTreeMap<String, String>,
+}
+
+impl Default for Social {
+	fn default() -> Self {
+		Self {
+			max_friends: 1000,
+			online_debounce_secs: 90,
+			boot_grace_secs: 3 * 60,
+			encounters_enabled: true,
+			encounter_threshold_secs: 3 * 60,
+			encounters_kept: 100,
+			encounter_retention_secs: 30 * DAY_SECS,
+			activity_networks: [
+				("hypixel.net", "Hypixel"),
+				("cubecraft.net", "CubeCraft"),
+				("wynncraft.com", "Wynncraft"),
+				("minehut.com", "Minehut"),
+				("manacube.com", "ManaCube"),
+				("minemen.club", "Minemen"),
+				("pvp.land", "PvP Land"),
+				("2b2t.org", "2b2t"),
+			]
+			.into_iter()
+			.map(|(host, name)| (host.to_owned(), name.to_owned()))
+			.collect(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct TextFilter {
+	pub(crate) blocked_words: Vec<String>,
+	pub(crate) block_links: bool,
+}
+
+impl Default for TextFilter {
+	fn default() -> Self {
+		Self {
+			blocked_words: Vec::new(),
+			block_links: true,
 		}
 	}
 }
@@ -185,7 +248,13 @@ impl Settings {
 			sharing.write_window_secs,
 			sharing.tombstone_retention_secs,
 			self.chat.special_chat_cooldown_secs,
+			self.chat.edit_window_secs,
+			self.chat.deleted_content_retention_secs,
 			self.referrals.redeem_window_secs,
+			self.social.online_debounce_secs,
+			self.social.boot_grace_secs,
+			self.social.encounter_threshold_secs,
+			self.social.encounter_retention_secs,
 		];
 		let rules = [
 			(
@@ -214,6 +283,26 @@ impl Settings {
 					&& self.admin.alerts.bulk_revoke_players > 0
 					&& self.admin.alerts.bulk_revoke_grants > 0,
 				"admin.alerts thresholds must be positive",
+			),
+			(
+				self.social.encounter_threshold_secs > 0,
+				"social.encounter_threshold_secs must be positive",
+			),
+			(
+				self.social.activity_networks.iter().all(|(host, name)| {
+					!host.is_empty()
+						&& !host.starts_with('.')
+						&& *host == host.to_ascii_lowercase()
+						&& !name.trim().is_empty()
+				}),
+				"social.activity_networks needs lowercase hosts without a leading dot and a name for each",
+			),
+			(
+				self.text_filter
+					.blocked_words
+					.iter()
+					.all(|word| !word.trim().is_empty()),
+				"text_filter.blocked_words must not hold empty entries",
 			),
 			(
 				durations.iter().all(|&secs| secs <= MAX_DURATION_SECS),

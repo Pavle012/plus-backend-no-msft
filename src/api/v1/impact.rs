@@ -118,6 +118,7 @@ const PERMISSION_NAMES: &[(u64, &str)] = &[
 	(perm::ASSIGN_SUPPORT, "Assign support"),
 	(perm::SUPPORT_DEV, "Support developer"),
 	(perm::SUPPORT_AGENT, "Support agent"),
+	(perm::MODERATE_CHAT, "Moderate chat"),
 	(perm::VIEW_REPORTS, "View reports"),
 	(perm::VIEW_ISSUES, "View issues"),
 	(perm::MANAGE_ISSUES, "Manage issues")
