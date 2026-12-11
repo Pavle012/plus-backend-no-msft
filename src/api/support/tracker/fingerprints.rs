@@ -1,10 +1,11 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
-	extract::{Path, State}
+	extract::{Path, Query, State}
 };
+use chrono::{DateTime, FixedOffset};
 use schemars::JsonSchema;
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, FromQueryResult, Statement, Value as SqlValue};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use super::{
 	access::{Viewer, WRITE_ANY},
 	list::Sql,
 	rescore::rescore,
-	routes::{IssueDetail, detail_of, visible_row},
+	routes::{IssueDetail, IssuePath, detail_of, visible_row},
 	store::write_event
 };
 use crate::api::{
@@ -24,7 +25,11 @@ use crate::api::{
 		SupportError,
 		SupportResult,
 		crashes::{CrashFingerprint, crash_fingerprint},
-		staff::access::StaffGate
+		staff::{
+			access::StaffGate,
+			crashes::{CrashPage, crash_picks},
+			views::user_names
+		}
 	}
 };
 
@@ -69,13 +74,14 @@ const REMOVE_SQL: &str = concat!(
 	"WHERE issue_id = $1 AND fingerprint = $2 AND removed_at IS NULL"
 );
 const LISTED_SQL: &str = concat!(
-	"SELECT f.fingerprint, f.source, COALESCE(c.exception, f.exception) AS exception, ",
+	"SELECT f.fingerprint, f.source, f.added_by, f.removed_at, f.removed_by, ",
+	"COALESCE(c.exception, f.exception) AS exception, ",
 	"COALESCE(c.frames, f.frames, '{}') AS frames, ",
 	"(SELECT count(*) FROM support_tickets t WHERE t.log_summary ->> 'fingerprint' = \
 	 f.fingerprint) AS tickets ",
 	"FROM issue_fingerprints f LEFT JOIN support_crash_fingerprints c ON c.fingerprint = \
 	 f.fingerprint ",
-	"WHERE f.issue_id = $1 AND f.removed_at IS NULL ORDER BY tickets DESC, f.created_at"
+	"WHERE f.issue_id = $1 ORDER BY f.removed_at IS NOT NULL, tickets DESC, f.created_at"
 );
 const MATCH_SQL: &str = concat!(
 	"SELECT g.id, r.full_name AS repo, g.number, g.title, g.support_issue_id ",
@@ -261,6 +267,9 @@ pub(in crate::api) async fn restore_linked(
 struct ListedRow {
 	fingerprint: String,
 	source: String,
+	added_by: Option<i32>,
+	removed_at: Option<DateTime<FixedOffset>>,
+	removed_by: Option<i32>,
 	exception: Option<String>,
 	frames: Vec<String>,
 	tickets: i64
@@ -273,9 +282,19 @@ struct ElsewhereRow {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct FingerprintUser {
+	id: i32,
+	username: Option<String>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct FingerprintView {
 	fingerprint: String,
 	source: String,
+	added_by: Option<FingerprintUser>,
+	removed: bool,
+	removed_at: Option<DateTime<FixedOffset>>,
+	removed_by: Option<FingerprintUser>,
 	exception: Option<String>,
 	frames: Vec<String>,
 	tickets: i64,
@@ -296,6 +315,18 @@ pub(super) async fn listed(
 	if rows.is_empty() {
 		return Ok(Vec::new());
 	}
+	let people: Vec<i32> = rows
+		.iter()
+		.flat_map(|row| [row.added_by, row.removed_by])
+		.flatten()
+		.collect();
+	let names = user_names(db, people).await?;
+	let user = |id: Option<i32>| {
+		id.map(|id| FingerprintUser {
+			id,
+			username: names.get(&id).cloned()
+		})
+	};
 	let wanted: Vec<String> = rows.iter().map(|row| row.fingerprint.clone()).collect();
 	let mut sql = Sql::default();
 	let prints = sql.bind(wanted);
@@ -327,6 +358,10 @@ pub(super) async fn listed(
 		views.push(FingerprintView {
 			fingerprint: row.fingerprint,
 			source: row.source,
+			added_by: user(row.added_by),
+			removed: row.removed_at.is_some(),
+			removed_at: row.removed_at,
+			removed_by: user(row.removed_by),
 			exception: row.exception,
 			frames: row.frames,
 			tickets: row.tickets,
@@ -342,6 +377,16 @@ pub(super) async fn listed(
 pub(super) struct FingerprintPath {
 	id: Uuid,
 	fingerprint: String
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct PicksQuery {
+	cursor: Option<String>
+}
+
+#[derive(Debug, FromQueryResult)]
+struct HiddenIssue {
+	id: Uuid
 }
 
 async fn change(
@@ -444,3 +489,53 @@ pub(super) async fn remove(
 	change(&state, &gate, path, false).await
 }
 
+pub(super) fn picks_doc(op: TransformOperation) -> TransformOperation {
+	op.id("listIssueCrashPicks")
+		.summary("Crashes to pick from when adding a fingerprint to an issue")
+		.description(
+			"The Crashes page list for the issue's project, shaped like \
+			 `listSupportCrashes`, for the drawer's Pick from Crashes. With no project it \
+			 lists every project's crashes. Ignored crashes are left out until they come \
+			 back, `newest_ticket_id` is always null, and `issue` is null when it points \
+			 at an issue the caller can't see. `cursor` is the `next_cursor` of the \
+			 previous page. Same rights as adding a fingerprint."
+		)
+		.tag("issues")
+}
+
+pub(super) async fn picks(
+	State(state): State<ApiState>,
+	gate: WriteGate,
+	Path(path): Path<IssuePath>,
+	Query(query): Query<PicksQuery>
+) -> SupportResult<Json<CrashPage>> {
+	let db = &state.database;
+	let viewer = Viewer::of(db, &gate.0).await?;
+	let row = visible_row(&state, &viewer, path.id).await?;
+	if !viewer.can_manage(row.project_id) {
+		return Err(SupportError::Forbidden(
+			"Only maintainers of this issue's project or MANAGE_ISSUES holders can \
+			 change its crash fingerprints"
+		));
+	}
+	let mut page = crash_picks(db, row.project_id, query.cursor.as_deref()).await?;
+	let ids = page.issue_ids();
+	if !ids.is_empty() {
+		let mut sql = Sql::default();
+		let ids = sql.bind(ids);
+		let visible = sql.visible(&viewer);
+		let text = format!(
+			"SELECT g.support_issue_id AS id FROM github_issues g JOIN github_repos r ON \
+			 r.id = g.repo_id WHERE g.support_issue_id = ANY({ids}) AND NOT \
+			 COALESCE({visible}, false)"
+		);
+		let hidden: HashSet<Uuid> = HiddenIssue::find_by_statement(sql.statement(&text))
+			.all(db)
+			.await?
+			.into_iter()
+			.map(|issue| issue.id)
+			.collect();
+		page.hide_issues(&hidden);
+	}
+	Ok(Json(page))
+}

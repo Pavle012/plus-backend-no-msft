@@ -27,12 +27,11 @@ const TICKETS_SQL: &str = concat!(
 	"JOIN support_incidents i ON ",
 	incident_url_matches!(),
 	" JOIN support_tickets k ON k.incident_id = i.id WHERE g.id = $1) ",
-	"SELECT k.id, k.created_at, k.client_info, k.log_summary FROM links x ",
-	"JOIN support_tickets k ON k.id = x.ticket_id ",
+	"SELECT k.id, k.created_at, k.client_info, k.log_summary, ",
+	"(c.blocked_until > now() OR COALESCE(u.blacklisted, false)) IS TRUE AS blocked ",
+	"FROM links x JOIN support_tickets k ON k.id = x.ticket_id ",
 	"LEFT JOIN support_contacts c ON c.id = k.contact_id ",
-	"LEFT JOIN \"user\" u ON u.id = c.user_id ",
-	"WHERE (c.blocked_until IS NULL OR c.blocked_until <= now()) ",
-	"AND NOT COALESCE(u.blacklisted, false) ORDER BY k.created_at, k.id"
+	"LEFT JOIN \"user\" u ON u.id = c.user_id ORDER BY k.created_at, k.id"
 );
 
 const FIELDS: [&str; 8] = [
@@ -50,7 +49,8 @@ const FIELDS: [&str; 8] = [
 struct TicketRow {
 	created_at: DateTime<FixedOffset>,
 	client_info: Option<Value>,
-	log_summary: Option<Value>
+	log_summary: Option<Value>,
+	blocked: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -69,6 +69,7 @@ pub(super) struct EnvironmentField {
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct Environments {
 	tickets: usize,
+	blocked_left_out: usize,
 	fields: Vec<EnvironmentField>,
 	first_version: Option<String>,
 	last_version: Option<String>
@@ -123,6 +124,8 @@ pub(super) async fn environments(
 	))
 	.all(db)
 	.await?;
+	let (blocked, tickets): (Vec<TicketRow>, Vec<TicketRow>) =
+		tickets.into_iter().partition(|ticket| ticket.blocked);
 	if tickets.is_empty() {
 		return Ok(None);
 	}
@@ -161,6 +164,7 @@ pub(super) async fn environments(
 	versions.sort_by_key(|(at, _)| *at);
 	Ok(Some(Environments {
 		tickets: tickets.len(),
+		blocked_left_out: blocked.len(),
 		fields: FIELDS
 			.iter()
 			.zip(counts)

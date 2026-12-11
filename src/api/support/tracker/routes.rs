@@ -852,11 +852,14 @@ fn get_doc(op: TransformOperation) -> TransformOperation {
 			 and regression, the score breakdown, linked PRs and the support block. \
 			 `environments` counts what linked tickets ran (top 5 values per field \
 			 plus `other`, first and last mod version seen; tickets from blocked \
-			 contacts left out), null without linked tickets. `fingerprints` lists \
-			 the issue's crash fingerprints with exception, top frames, source, \
-			 ticket count, `also_on` (other open issues with it) and \
+			 contacts left out and counted in `blocked_left_out`), null without \
+			 linked tickets. `fingerprints` lists the issue's crash fingerprints \
+			 with exception, top frames, source, `added_by` for ones a maintainer \
+			 added, ticket count, `also_on` (other open issues with it) and \
 			 `matches_here` (new tickets with it match this issue; `matched_issue` \
 			 names the issue they match, the open one with most linked tickets). \
+			 Fingerprints marked \"not this bug\" come last with `removed`, \
+			 `removed_at` and `removed_by`. \
 			 Ticket numbers show for `VIEW_SUPPORT` (`link: full`) and for maintainers \
 			 of the issue's project (`redacted` or `none`); everyone else gets counts \
 			 only (`tickets: null`). `guess` is Haiku's stored answer with its `status` \
@@ -1096,6 +1099,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/issues/{id}/fingerprints/{fingerprint}",
 			put_with(fingerprints::add, fingerprints::add_doc)
 				.delete_with(fingerprints::remove, fingerprints::remove_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/crash-picks",
+			get_with(fingerprints::picks, fingerprints::picks_doc)
 		)
 }
 
