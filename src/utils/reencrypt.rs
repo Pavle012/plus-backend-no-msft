@@ -33,10 +33,6 @@ pub(crate) enum ColumnKind {
 	JsonString,
 	JsonField(&'static [&'static str]),
 	JsonEach(&'static [&'static str]),
-	#[cfg_attr(
-		not(test),
-		expect(dead_code, reason = "no JSON object array column is registered yet")
-	)]
 	JsonEachFields(&'static [&'static str]),
 	#[cfg_attr(
 		not(test),
@@ -142,11 +138,57 @@ impl EncryptedColumn {
 		}
 	}
 
-	fn raw_value(&self) -> String {
+	fn text_plain(value: &str) -> String {
+		format!("({value} <> '' AND NOT starts_with({value}, '{PREFIX}'))")
+	}
+
+	fn json_plain(value: &str) -> String {
+		format!(
+			"(jsonb_typeof({value}) IN ('object', 'array', 'number', 'boolean') OR \
+			 (jsonb_typeof({value}) = 'string' AND {}))",
+			Self::text_plain(&format!("({value} #>> '{{}}')"))
+		)
+	}
+
+	fn plain_sql(&self) -> String {
+		let column = self.column_ref();
+		match self.kind {
+			ColumnKind::Text => Self::text_plain(&column),
+			ColumnKind::JsonString => Self::json_plain(&column),
+			ColumnKind::JsonField(path) =>
+				Self::json_plain(&format!("({column} #> {})", Self::path_literal(path))),
+			ColumnKind::JsonEach(path) => {
+				let path = Self::path_literal(path);
+				format!(
+					"EXISTS (SELECT 1 FROM {} WHERE jsonb_typeof(item #> {path}) = \
+					 'string' AND {})",
+					Self::array_items(&column),
+					Self::text_plain(&format!("(item #>> {path})"))
+				)
+			}
+			ColumnKind::JsonEachFields(fields) => format!(
+				"EXISTS (SELECT 1 FROM {} CROSS JOIN unnest(CAST({} AS text[])) AS \
+				 fields(field) WHERE jsonb_typeof(item -> field) = 'string' AND {})",
+				Self::array_items(&column),
+				Self::path_literal(fields),
+				Self::text_plain("(item ->> field)")
+			),
+			ColumnKind::TextArray => format!(
+				"EXISTS (SELECT 1 FROM unnest({column}) AS e(v) WHERE {})",
+				Self::text_plain("e.v")
+			)
+		}
+	}
+
+	fn raw_value(&self, seal_plaintext: bool) -> String {
 		let column = self.column_ref();
 		match self.kind {
 			ColumnKind::Text => column,
+			ColumnKind::JsonString if seal_plaintext => format!("CAST({column} AS text)"),
 			ColumnKind::JsonString => format!("{column} #>> '{{}}'"),
+			ColumnKind::JsonField(path) if seal_plaintext => {
+				format!("CAST({column} #> {} AS text)", Self::path_literal(path))
+			}
 			ColumnKind::JsonField(path) => {
 				format!("{column} #>> {}", Self::path_literal(path))
 			}
@@ -182,26 +224,44 @@ impl EncryptedColumn {
 		}
 	}
 
-	pub(crate) fn select_sql(&self) -> String {
+	pub(crate) fn select_sql(&self, seal_plaintext: bool) -> String {
+		let stale = format!(
+			"EXISTS (SELECT 1 FROM {} AS e(v) WHERE {})",
+			self.elements(),
+			self.stale_sql()
+		);
+		let wanted = if seal_plaintext {
+			format!("({stale} OR {})", self.plain_sql())
+		} else {
+			stale
+		};
 		format!(
 			"SELECT CAST(r.\"{id}\" AS text) AS id, {value} AS value FROM \"{table}\" \
-			 AS r WHERE EXISTS (SELECT 1 FROM {elements} AS e(v) WHERE {stale}){filter} \
-			 AND (CAST($2 AS text) IS NULL OR r.\"{id}\" > CAST($2 AS {id_type})) ORDER \
-			 BY r.\"{id}\" LIMIT $3",
+			 AS r WHERE {wanted}{filter} AND (CAST($2 AS text) IS NULL OR r.\"{id}\" > \
+			 CAST($2 AS {id_type})) ORDER BY r.\"{id}\" LIMIT $3",
 			id = self.id,
-			value = self.raw_value(),
+			value = self.raw_value(seal_plaintext),
 			table = self.table,
-			elements = self.elements(),
-			stale = self.stale_sql(),
 			filter = self.filter_sql(),
 			id_type = self.id_type.sql(),
 		)
 	}
 
-	pub(crate) fn update_sql(&self) -> String {
+	pub(crate) fn update_sql(&self, seal_plaintext: bool) -> String {
 		let column = format!("\"{}\"", self.column);
 		let (set, check) = match self.kind {
 			ColumnKind::Text => ("$1".to_owned(), format!("{column} = $3")),
+			ColumnKind::JsonString if seal_plaintext => (
+				"to_jsonb(CAST($1 AS text))".to_owned(),
+				format!("CAST({column} AS text) = $3")
+			),
+			ColumnKind::JsonField(path) if seal_plaintext => {
+				let path = Self::path_literal(path);
+				(
+					format!("jsonb_set({column}, {path}, to_jsonb(CAST($1 AS text)))"),
+					format!("CAST({column} #> {path} AS text) = $3")
+				)
+			}
 			ColumnKind::JsonString => (
 				"to_jsonb(CAST($1 AS text))".to_owned(),
 				format!("{column} = to_jsonb(CAST($3 AS text))")
@@ -243,6 +303,57 @@ impl EncryptedColumn {
 			stale = self.stale_sql(),
 			filter = self.filter_sql(),
 		)
+	}
+
+	pub(crate) fn plain_count_sql(&self) -> String {
+		format!(
+			"SELECT COUNT(*) AS rows FROM \"{table}\" AS r WHERE {plain}{filter}",
+			table = self.table,
+			plain = self.plain_sql(),
+			filter = self.filter_sql(),
+		)
+	}
+
+	pub(crate) fn seal(
+		&self,
+		cipher: &MessageCipher,
+		value: &str
+	) -> Result<Option<String>, ResealError> {
+		match self.kind {
+			ColumnKind::Text => Ok(fix(cipher, value, true)?),
+			ColumnKind::JsonString | ColumnKind::JsonField(_) =>
+				match serde_json::from_str(value).map_err(|_| ResealError::Shape)? {
+					Value::Null => Ok(None),
+					Value::String(text) => Ok(fix(cipher, &text, true)?),
+					other => Ok(Some(cipher.encrypt(&other.to_string())))
+				},
+			ColumnKind::TextArray => {
+				let mut items: Vec<Option<String>> =
+					serde_json::from_str(value).map_err(|_| ResealError::Shape)?;
+				let mut changed = false;
+				for item in items.iter_mut().flatten() {
+					if let Some(sealed) = fix(cipher, item, true)? {
+						*item = sealed;
+						changed = true;
+					}
+				}
+				if !changed {
+					return Ok(None);
+				}
+				serde_json::to_string(&items)
+					.map(Some)
+					.map_err(|_| ResealError::Shape)
+			}
+			ColumnKind::JsonEach(path) =>
+				rewrite_each(cipher, value, &[format!("/{}", path.join("/"))], true)
+					.map(|(json, changed)| changed.then_some(json)),
+			ColumnKind::JsonEachFields(fields) => {
+				let pointers: Vec<String> =
+					fields.iter().map(|field| format!("/{field}")).collect();
+				rewrite_each(cipher, value, &pointers, true)
+					.map(|(json, changed)| changed.then_some(json))
+			}
+		}
 	}
 
 	pub(crate) fn reseal(
@@ -294,28 +405,54 @@ impl EncryptedColumn {
 	}
 }
 
+fn fix(
+	cipher: &MessageCipher,
+	value: &str,
+	seal_plaintext: bool
+) -> Result<Option<String>, CipherError> {
+	if cipher.is_stale(value) {
+		return cipher.reseal(value).map(Some);
+	}
+	if seal_plaintext && !value.is_empty() && !value.starts_with(PREFIX) {
+		return Ok(Some(cipher.encrypt(value)));
+	}
+	Ok(None)
+}
+
 fn reseal_each(
 	cipher: &MessageCipher,
 	value: &str,
 	pointers: &[String]
 ) -> Result<String, ResealError> {
+	rewrite_each(cipher, value, pointers, false).map(|(json, _)| json)
+}
+
+fn rewrite_each(
+	cipher: &MessageCipher,
+	value: &str,
+	pointers: &[String],
+	seal_plaintext: bool
+) -> Result<(String, bool), ResealError> {
 	let mut items: Value = serde_json::from_str(value).map_err(|_| ResealError::Shape)?;
+	let mut changed = false;
 	match &mut items {
 		Value::Null => {}
 		Value::Array(items) =>
 			for item in items {
 				for pointer in pointers {
 					if let Some(slot) = item.pointer_mut(pointer)
-						&& let Some(sealed) = slot.as_str()
-						&& cipher.is_stale(sealed)
+						&& let Some(text) = slot.as_str()
+						&& let Some(sealed) = fix(cipher, text, seal_plaintext)?
 					{
-						*slot = Value::String(cipher.reseal(sealed)?);
+						*slot = Value::String(sealed);
+						changed = true;
 					}
 				}
 			},
 		_ => return Err(ResealError::Shape)
 	}
-	serde_json::to_string(&items).map_err(|_| ResealError::Shape)
+	let json = serde_json::to_string(&items).map_err(|_| ResealError::Shape)?;
+	Ok((json, changed))
 }
 
 fn statement(sql: String, values: Vec<SqlValue>) -> Statement {
@@ -326,12 +463,13 @@ pub(crate) async fn reencrypt_column(
 	db: &DatabaseConnection,
 	cipher: &MessageCipher,
 	column: &EncryptedColumn,
-	batch_size: u64
+	batch_size: u64,
+	seal_plaintext: bool
 ) -> Result<ColumnReport, DbErr> {
 	let mut report = ColumnReport::default();
 	let current = cipher.current_prefix();
-	let select = column.select_sql();
-	let update = column.update_sql();
+	let select = column.select_sql(seal_plaintext);
+	let update = column.update_sql(seal_plaintext);
 	let mut cursor: Option<String> = None;
 	loop {
 		let rows = db
@@ -349,8 +487,14 @@ pub(crate) async fn reencrypt_column(
 			let Some(old) = row.try_get::<Option<String>>("", "value")? else {
 				continue;
 			};
-			let new = match column.reseal(cipher, &old) {
-				Ok(new) => new,
+			let rewritten = if seal_plaintext {
+				column.seal(cipher, &old)
+			} else {
+				column.reseal(cipher, &old).map(Some)
+			};
+			let new = match rewritten {
+				Ok(Some(new)) => new,
+				Ok(None) => continue,
 				Err(error) => {
 					report.failed += 1;
 					warn!(column = column.name(), %id, %error, "couldn't reseal a value");
@@ -396,6 +540,19 @@ pub(crate) async fn stale_counts(
 		.collect()
 }
 
+pub(crate) async fn plain_count(
+	db: &impl ConnectionTrait,
+	column: &EncryptedColumn
+) -> Result<i64, DbErr> {
+	let row = db
+		.query_one(statement(column.plain_count_sql(), Vec::new()))
+		.await?;
+	match row {
+		Some(row) => row.try_get("", "rows"),
+		None => Ok(0)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -428,14 +585,14 @@ mod tests {
 	fn builds_text_statements() {
 		let column = column(ColumnKind::Text);
 		assert_eq!(
-			column.select_sql(),
+			column.select_sql(false),
 			"SELECT CAST(r.\"id\" AS text) AS id, r.\"body\" AS value FROM \"things\" \
 			 AS r WHERE EXISTS (SELECT 1 FROM (SELECT r.\"body\") AS e(v) WHERE \
 			 starts_with(e.v, 'enc:v1:') AND NOT starts_with(e.v, $1)) AND (CAST($2 AS \
 			 text) IS NULL OR r.\"id\" > CAST($2 AS bigint)) ORDER BY r.\"id\" LIMIT $3"
 		);
 		assert_eq!(
-			column.update_sql(),
+			column.update_sql(false),
 			"UPDATE \"things\" SET \"body\" = $1 WHERE \"id\" = CAST($2 AS bigint) AND \
 			 \"body\" = $3"
 		);
@@ -450,17 +607,21 @@ mod tests {
 		};
 		assert!(
 			column
-				.select_sql()
+				.select_sql(false)
 				.contains("(SELECT r.\"body\" #>> '{previous}') AS e(v)")
 		);
 		assert!(
 			column
-				.select_sql()
+				.select_sql(false)
 				.contains(") AND (kind = 'edit') AND (CAST($2 AS text)")
 		);
-		assert!(column.select_sql().contains("r.\"id\" > CAST($2 AS uuid)"));
+		assert!(
+			column
+				.select_sql(false)
+				.contains("r.\"id\" > CAST($2 AS uuid)")
+		);
 		assert_eq!(
-			column.update_sql(),
+			column.update_sql(false),
 			"UPDATE \"things\" SET \"body\" = jsonb_set(\"body\", '{previous}', \
 			 to_jsonb(CAST($1 AS text))) WHERE \"id\" = CAST($2 AS uuid) AND \"body\" \
 			 #>> '{previous}' = $3"
@@ -477,17 +638,17 @@ mod tests {
 	#[test]
 	fn builds_json_each_fields_statements() {
 		let column = column(ColumnKind::JsonEachFields(&["content", "note"]));
-		assert!(column.select_sql().contains(
+		assert!(column.select_sql(false).contains(
 			"(SELECT item ->> field FROM jsonb_array_elements(CASE WHEN \
 			 jsonb_typeof(r.\"body\") = 'array' THEN r.\"body\" ELSE '[]'::jsonb END) \
 			 AS items(item) CROSS JOIN unnest(CAST('{content,note}' AS text[])) AS \
 			 fields(field)) AS e(v)"
 		));
-		assert!(column.select_sql().starts_with(
+		assert!(column.select_sql(false).starts_with(
 			"SELECT CAST(r.\"id\" AS text) AS id, CAST(r.\"body\" AS text)"
 		));
 		assert_eq!(
-			column.update_sql(),
+			column.update_sql(false),
 			"UPDATE \"things\" SET \"body\" = CAST($1 AS jsonb) WHERE \"id\" = CAST($2 \
 			 AS bigint) AND \"body\" = CAST($3 AS jsonb)"
 		);
@@ -622,7 +783,7 @@ mod tests {
 		assert_eq!(new.decrypt(&sealed).expect("opens"), "a note");
 		assert!(
 			plain
-				.select_sql()
+				.select_sql(false)
 				.contains("WHERE NOT starts_with(e.v, $1))")
 		);
 		assert!(plain.count_sql().contains("ELSE 'plain' END AS key_id"));

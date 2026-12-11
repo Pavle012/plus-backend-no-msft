@@ -8,7 +8,7 @@ use crate::{
 	utils::{
 		encrypted_columns::encrypted_columns,
 		encryption::MessageCipher,
-		reencrypt::{reencrypt_column, stale_counts}
+		reencrypt::{plain_count, reencrypt_column, stale_counts}
 	}
 };
 
@@ -50,7 +50,15 @@ async fn reencrypt(args: ReencryptArgs) -> bool {
 		let batch_size = args.batch_size.max(1);
 		let mut failed = 0;
 		for column in &columns {
-			match reencrypt_column(&database, &cipher, column, batch_size).await {
+			match reencrypt_column(
+				&database,
+				&cipher,
+				column,
+				batch_size,
+				args.seal_plaintext
+			)
+			.await
+			{
 				Ok(report) => {
 					failed += report.failed;
 					info!(
@@ -76,7 +84,19 @@ async fn reencrypt(args: ReencryptArgs) -> bool {
 	}
 
 	let mut left = 0;
+	let mut plain = 0;
 	for column in &columns {
+		match plain_count(&database, column).await {
+			Ok(0) => {}
+			Ok(rows) => {
+				plain += rows;
+				warn!(column = column.name(), rows, "Rows are still plain text");
+			}
+			Err(problem) => {
+				error!(column = column.name(), %problem, "Unable to count plain text rows");
+				return false;
+			}
+		}
 		match stale_counts(&database, current, column).await {
 			Ok(counts) if counts.is_empty() => {
 				info!(
@@ -100,11 +120,19 @@ async fn reencrypt(args: ReencryptArgs) -> bool {
 			}
 		}
 	}
+	if plain > 0 {
+		warn!(
+			rows = plain,
+			"Some rows are still plain text; run with --seal-plaintext to encrypt them"
+		);
+	}
 	if left > 0 {
 		warn!(
 			rows = left,
 			current, "Old keys are still in use and can't be retired yet"
 		);
+	}
+	if left > 0 || plain > 0 {
 		return false;
 	}
 	info!(current, "Every registered column uses the current key");
