@@ -727,7 +727,14 @@ mod tests {
 		let (tx, rx) = mpsc::unbounded_channel();
 		let subscriptions = HashSet::new();
 		let kind = ClientKind::Game;
-		let connection = RealtimeConnection { owner, tx, subscriptions, kind, access };
+		let connection = RealtimeConnection {
+			owner,
+			tx,
+			subscriptions,
+			kind,
+			access,
+			features: HashSet::new(),
+		};
 		(connection, Session { player: owner, rx })
 	}
 

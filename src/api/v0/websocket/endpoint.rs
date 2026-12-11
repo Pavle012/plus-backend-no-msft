@@ -28,11 +28,12 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{
-	ApiState,
+	ApiState, client_features,
 	state::{
-		ActiveEmote, ConnectionId, EquipmentPersistence, ParticleColorPersistence,
-		PlayerRuntimeState, PlaytimeSession, RealtimeConnection, RealtimeState,
-		Supersession, effective_status, holds_game_connection, shows_badge,
+		ActiveEmote, ClientFeature, ConnectionId, EquipmentPersistence,
+		ParticleColorPersistence, PlayerRuntimeState, PlaytimeSession,
+		RealtimeConnection, RealtimeState, Supersession, effective_status,
+		holds_game_connection, shows_badge,
 	},
 	support::{OpenedConnection, on_connection_closed, on_connection_opened},
 	v0::{
@@ -40,7 +41,10 @@ use crate::api::{
 		bonuses::{self, Discovery, refresh_bonuses, rescan_bonuses},
 		cosmetics::{EmoteInfo, may_wear},
 		outfits::mirror_active_outfit_particle_color,
-		social,
+		social::{
+			self, activity, custom_status,
+			presence::{PresenceCause, presence_changed},
+		},
 		websocket::{
 			colors::{self, ColorChange, ParticleChange, SlotColors, StoredColors},
 			pet_preferences::{self, Friendships},
@@ -537,6 +541,21 @@ async fn load_runtime(
 		}
 	};
 
+	let custom_status = match custom_status::load(&state.database, player.id).await {
+		Ok(custom_status) => custom_status,
+		Err(error) => {
+			warn!("Unable to load custom status: {error}");
+			None
+		}
+	};
+	let show_activity = match activity::shows_activity(&state.database, player.id).await {
+		Ok(show_activity) => show_activity,
+		Err(error) => {
+			warn!("Unable to load the activity setting: {error}");
+			false
+		}
+	};
+
 	let pet_play = match pet_preferences::load_play(&state.database, player.id).await {
 		Ok(play) => play,
 		Err(error) => {
@@ -552,6 +571,12 @@ async fn load_runtime(
 		particle_color: user.particle_color,
 		colors: stored_colors.palettes,
 		status_override: user.status_override,
+		custom_status,
+		activity: None,
+		activity_connection: None,
+		activity_host: None,
+		hosted_until: None,
+		show_activity,
 		bonuses: Vec::new(),
 		pet_play,
 		aura_defaults: stored_colors.aura_defaults,
@@ -610,6 +635,7 @@ async fn register_connection(
 	kind: ClientKind,
 	access: TokenAccess,
 	declared_launcher: bool,
+	features: HashSet<ClientFeature>,
 	tx: mpsc::UnboundedSender<ClientBoundPacket>,
 ) -> Result<ConnectionId, WebsocketError> {
 	let player_id = player.id;
@@ -629,6 +655,7 @@ async fn register_connection(
 			subscriptions: HashSet::new(),
 			kind,
 			access,
+			features,
 		},
 		load_runtime(state, player),
 	)
@@ -682,6 +709,7 @@ async fn register_connection(
 
 	if is_first_connection {
 		crate::api::v1::party::on_player_online(state, owner).await;
+		presence_changed(state, owner, PresenceCause::Connected).await;
 	}
 
 	on_connection_opened(state, OpenedConnection {
@@ -706,6 +734,8 @@ fn seed_runtime(
 	match player_runtime.entry(owner) {
 		Entry::Occupied(mut entry) if entry.get().live => {
 			entry.get_mut().status_override = loaded.status_override;
+			entry.get_mut().custom_status = loaded.custom_status;
+			entry.get_mut().show_activity = loaded.show_activity;
 			None
 		}
 		Entry::Occupied(mut entry) => {
@@ -869,7 +899,18 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 	.await;
 	on_connection_closed(state, connection_id, connection.owner, game_ended).await;
 
+	if owner_still_connected {
+		crate::api::v1::party::voice_connection_closed(
+			state,
+			connection.owner,
+			connection_id,
+		)
+		.await;
+		activity::connection_closed(state, connection.owner, connection_id).await;
+	}
+
 	if !owner_still_connected {
+		activity::owner_disconnected(state, connection.owner).await;
 		let status_override = state
 			.realtime
 			.player_runtime
@@ -886,6 +927,7 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		if effective_status(true, status_override) != PlayerStatus::Offline {
 			announce_presence(state, connection.owner, false, status_override).await;
 		}
+		presence_changed(state, connection.owner, PresenceCause::Disconnected).await;
 	} else if game_ended && !state.realtime.in_game(&connection.owner).await {
 		let status_override = state
 			.realtime
@@ -1237,6 +1279,12 @@ async fn snapshot_of(
 					particle_color,
 					colors: stored.palettes,
 					status_override,
+					custom_status: None,
+					activity: None,
+					activity_connection: None,
+					activity_host: None,
+					hosted_until: None,
+					show_activity: false,
 					bonuses,
 					pet_play,
 					aura_defaults: stored.aura_defaults,
@@ -1333,6 +1381,21 @@ pub(crate) async fn send_to_owner(
 	send_to_realtime_owner(&state.realtime, owner, make_packet).await;
 }
 
+pub(crate) async fn send_to_owner_with(
+	state: &ApiState,
+	owner: Uuid,
+	feature: ClientFeature,
+	make_packet: impl FnMut() -> ClientBoundPacket,
+) -> bool {
+	send_to_connections_of(
+		&state.realtime,
+		owner,
+		|connection| connection.supports(feature),
+		make_packet,
+	)
+	.await
+}
+
 pub(crate) async fn send_to_realtime_owner(
 	realtime: &RealtimeState,
 	owner: Uuid,
@@ -1354,6 +1417,37 @@ pub(crate) async fn send_to_owner_connections(
 ) {
 	send_to_connections_of(realtime, owner, RealtimeConnection::acts_as_owner, make_packet)
 		.await;
+}
+
+pub(crate) async fn send_to_other_connections(
+	state: &ApiState,
+	owner: Uuid,
+	except: ConnectionId,
+	mut make_packet: impl FnMut() -> ClientBoundPacket,
+) {
+	let connection_ids = state
+		.realtime
+		.connections_by_owner
+		.read()
+		.await
+		.get(&owner)
+		.map(|connections| {
+			connections
+				.iter()
+				.copied()
+				.filter(|connection_id| *connection_id != except)
+				.collect::<Vec<_>>()
+		})
+		.unwrap_or_default();
+
+	let connections = state.realtime.connections.read().await;
+	for connection_id in connection_ids {
+		if let Some(connection) = connections.get(&connection_id)
+			&& connection.acts_as_owner()
+		{
+			let _ = connection.tx.send(make_packet());
+		}
+	}
 }
 
 async fn send_to_connections_of(
@@ -2495,18 +2589,48 @@ async fn handle_packet(
 				.await;
 		}
 		ServerBoundPacket::SetPartyState {
-			state: member_state,
+			state: mut member_state,
 		} => {
 			member_state
 				.validate()
 				.map_err(WebsocketError::InvalidPartyState)?;
+			let declares_providers = state
+				.realtime
+				.connections
+				.read()
+				.await
+				.get(&connection_id)
+				.is_some_and(|connection| {
+					connection.supports(ClientFeature::VoiceProvider)
+				});
+			member_state.normalize_voice(declares_providers);
 
 			let limited = state.party_state_limit.check(connection_id).await.is_some();
 			crate::api::v1::party::apply_member_state(
 				state,
 				player.minecraft_uuid,
 				player.id,
+				connection_id,
 				member_state,
+				limited,
+			)
+			.await;
+		}
+		ServerBoundPacket::SetActivity {
+			kind,
+			server,
+			detail,
+		} => {
+			let limited = state.activity_limit.check(connection_id).await.is_some();
+			activity::set_activity(
+				state,
+				player,
+				connection_id,
+				activity::ActivityUpdate {
+					kind,
+					server: server.as_deref(),
+					detail: detail.as_deref(),
+				},
 				limited,
 			)
 			.await;
@@ -2619,6 +2743,7 @@ struct EndpointQuery {
 	/// can't set `x-polyplus-act-as` on a websocket, so it goes here instead.
 	act_as: Option<Uuid>,
 	client: Option<String>,
+	features: Option<String>,
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -2642,15 +2767,28 @@ async fn endpoint(
 	let listen_only = access == TokenAccess::SpecialChat;
 	// Browsers send their token as the `bearer` subprotocol, and drop the
 	// connection unless the server picks it back.
-	limit_socket(ws).protocols(["bearer"]).on_upgrade(async move |mut socket| {
-		let (tx, mut rx) = mpsc::unbounded_channel();
-		let connection_id = match register_connection(&state, &player, kind, access, declared_launcher, tx).await {
-			Ok(connection_id) => connection_id,
-			Err(error) => {
-				let _ = send_packet(&mut socket, error_packet(error, None)).await;
-				return;
+	limit_socket(ws)
+		.protocols(["bearer"])
+		.on_upgrade(async move |mut socket| {
+			let (tx, mut rx) = mpsc::unbounded_channel();
+			let features = query
+				.features
+				.as_deref()
+				.map(ClientFeature::parse_list)
+				.unwrap_or_default();
+			if !listen_only {
+				client_features::record(&state, kind, &features);
 			}
-		};
+			let connection_id =
+				match register_connection(&state, &player, kind, access, declared_launcher, features, tx)
+					.await
+				{
+					Ok(connection_id) => connection_id,
+					Err(error) => {
+						let _ = send_packet(&mut socket, error_packet(error, None)).await;
+						return;
+					}
+				};
 
 		let retired = state.realtime.socket_retirements.watch(connection_id);
 		loop {
@@ -2782,7 +2920,17 @@ mod tests {
 	fn connection_with(owner: Uuid, kind: ClientKind, access: TokenAccess) -> (RealtimeConnection, Rx) {
 		let (tx, rx) = mpsc::unbounded_channel();
 		let subscriptions = HashSet::new();
-		(RealtimeConnection { owner, tx, subscriptions, kind, access }, rx)
+		(
+			RealtimeConnection {
+				owner,
+				tx,
+				subscriptions,
+				kind,
+				access,
+				features: HashSet::new(),
+			},
+			rx,
+		)
 	}
 
 	fn connection_of(owner: Uuid, kind: ClientKind) -> RealtimeConnection {
