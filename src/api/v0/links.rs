@@ -172,8 +172,8 @@ fn create_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Creates a tracked short link redirecting `/go/{slug}` to an arbitrary \
 			 absolute http(s) url. With `referral`, the redirect carries \
-			 `ref=CODE` and the code's stats count the link's clicks. Admin \
-			 password required.",
+			 `ref=CODE` and the code's stats count the link's clicks. Requires \
+			 `MANAGE_LINKS`.",
 		)
 		.tag("links")
 }

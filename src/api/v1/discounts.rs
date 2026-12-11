@@ -346,8 +346,8 @@ fn remove_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Delete a sale or coupon")
 		.description(
 			"Deletes a discount and its targets. The redemption trail goes with \
-			 it, so prefer disabling one that has already been used. Admin \
-			 password required.",
+			 it, so prefer disabling one that has already been used. Requires \
+			 `MANAGE_DISCOUNTS`.",
 		)
 		.tag("discounts")
 }

@@ -165,8 +165,8 @@ fn remove_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Delete a creator code")
 		.description(
 			"Deletes a creator code and unlinks its tracked links. Orders keep \
-			 the code they were placed with; prefer disabling one in use. Admin \
-			 password required.",
+			 the code they were placed with; prefer disabling one in use. Requires \
+			 `MANAGE_REFERRALS`.",
 		)
 		.tag("referrals")
 }
