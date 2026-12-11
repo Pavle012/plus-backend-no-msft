@@ -1506,6 +1506,31 @@ pub enum ReportReason {
 	serde :: Serialize,
 	Hash,
 )]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "report_place")]
+#[serde(rename_all = "snake_case")]
+pub enum ReportPlace {
+	#[sea_orm(string_value = "chat")]
+	Chat,
+	#[sea_orm(string_value = "dm")]
+	Dm,
+	#[sea_orm(string_value = "lfg")]
+	Lfg,
+	#[sea_orm(string_value = "profile")]
+	Profile,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "profile_visibility")]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileVisibility {

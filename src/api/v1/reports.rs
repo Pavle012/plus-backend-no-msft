@@ -14,10 +14,10 @@ use axum::{
 };
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entities::{
-	group_members, group_message_edits, group_messages, groups,
+	group_members, group_message_edits, group_messages,
 	prelude::*,
 	report_messages, reports,
-	sea_orm_active_enums::{GroupKind, ReportReason, StaffAccessScope},
+	sea_orm_active_enums::{GroupKind, ReportPlace, ReportReason, StaffAccessScope},
 	user,
 };
 use schemars::JsonSchema;
@@ -45,6 +45,7 @@ const MAX_MESSAGES: usize = 50;
 const MAX_NOTE_CHARS: usize = 1000;
 const CONTEXT_EACH_SIDE: u64 = 10;
 const MAX_CONTEXT: usize = 100;
+const WEEK_DAYS: i64 = 7;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReportRequest {
@@ -75,7 +76,10 @@ struct ReportSummary {
 	reporter: Option<Uuid>,
 	target: Option<Uuid>,
 	group_id: Option<i32>,
+	group: Option<ReportedGroup>,
 	lfg_card_id: Option<Uuid>,
+	#[serde(rename = "where")]
+	place: ReportPlace,
 	reason: ReportReason,
 	note: String,
 	message_count: u64,
@@ -83,8 +87,15 @@ struct ReportSummary {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+struct ReportPage {
+	#[serde(flatten)]
+	page: CursorPage<ReportSummary>,
+	this_week: u64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 struct ReportedGroup {
-	id: i32,
+	id: Option<i32>,
 	kind: GroupKind,
 	name: Option<String>,
 }
@@ -105,7 +116,6 @@ struct ReportedMessage {
 struct ReportDetail {
 	#[serde(flatten)]
 	summary: ReportSummary,
-	group: Option<ReportedGroup>,
 	messages: Vec<ReportedMessage>,
 }
 
@@ -116,6 +126,8 @@ struct ReportListQuery {
 	limit: Option<u64>,
 	reason: Option<ReportReason>,
 	target: Option<Uuid>,
+	#[serde(rename = "where")]
+	place: Option<ReportPlace>,
 }
 
 fn create_doc(op: TransformOperation) -> TransformOperation {
@@ -138,8 +150,12 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminListReports")
 		.summary("List player reports")
 		.description(
-			"Newest first, optionally filtered by `reason` or `target`. Requires \
-			 `VIEW_REPORTS`.",
+			"Newest first, optionally filtered by `reason`, `target` or `where` \
+			 (`chat` for group and party chats, `dm`, `lfg` or `profile`). Each report \
+			 names its chat in `group`, as it was when reported, and where it came from \
+			 in `where`; `group.id` is null once the chat is gone. `this_week` \
+			 counts the reports from the last 7 days that match the same filters. \
+			 Requires `VIEW_REPORTS`.",
 		)
 		.tag("reports")
 }
@@ -362,6 +378,21 @@ async fn create(
 
 	let (group_id, snapshots) =
 		capture_messages(&state, player.id, body.group_id, &message_ids).await?;
+	let group = match group_id {
+		Some(id) => Some(
+			Groups::find_by_id(id)
+				.one(&state.database)
+				.await?
+				.ok_or(SocialApiError::NotFound)?,
+		),
+		None => None,
+	};
+	let place = match (&body.lfg_card_id, &group) {
+		(Some(_), _) => ReportPlace::Lfg,
+		(None, Some(group)) if group.kind == GroupKind::Dm => ReportPlace::Dm,
+		(None, Some(_)) => ReportPlace::Chat,
+		(None, None) => ReportPlace::Profile,
+	};
 	let target_id = target_id.or_else(|| {
 		let senders = snapshots
 			.iter()
@@ -393,6 +424,9 @@ async fn create(
 		reason: Set(body.reason),
 		note: Set(note.to_owned()),
 		created_at: NotSet,
+		place: Set(place),
+		group_kind: Set(group.as_ref().map(|group| group.kind.clone())),
+		group_name: Set(group.and_then(|group| group.name)),
 	})
 	.exec_with_returning(&txn)
 	.await?;
@@ -458,6 +492,12 @@ async fn summarize(
 			reporter: row.reporter_id.and_then(|id| users.get(&id).copied()),
 			target: row.target_id.and_then(|id| users.get(&id).copied()),
 			group_id: row.group_id,
+			place: row.place,
+			group: row.group_kind.map(|kind| ReportedGroup {
+				id: row.group_id,
+				kind,
+				name: row.group_name,
+			}),
 			lfg_card_id: row.lfg_card_id,
 			reason: row.reason,
 			note: row.note,
@@ -473,7 +513,7 @@ async fn list(
 	State(state): State<ApiState>,
 	_auth: Require<{ perm::VIEW_REPORTS }>,
 	Query(query): Query<ReportListQuery>,
-) -> Result<Json<CursorPage<ReportSummary>>, SocialApiError> {
+) -> Result<Json<ReportPage>, SocialApiError> {
 	let page = Page::new(query.cursor, query.limit);
 	let mut select = Reports::find();
 	if let Some(reason) = query.reason {
@@ -485,21 +525,35 @@ async fn list(
 			.one(&state.database)
 			.await?;
 		let Some(target) = target else {
-			return Ok(Json(CursorPage {
-				items: Vec::new(),
-				cursor: None,
+			return Ok(Json(ReportPage {
+				page: CursorPage {
+					items: Vec::new(),
+					cursor: None,
+				},
+				this_week: 0,
 			}));
 		};
 		select = select.filter(reports::Column::TargetId.eq(target.id));
 	}
+	if let Some(place) = query.place {
+		select = select.filter(reports::Column::Place.eq(place));
+	}
 
+	let this_week = select
+		.clone()
+		.filter(reports::Column::CreatedAt.gte(Utc::now() - Duration::days(WEEK_DAYS)))
+		.count(&state.database)
+		.await?;
 	let rows = keyset_by_id(select, reports::Column::Id, page)
 		.all(&state.database)
 		.await?;
 	let (rows, cursor) = split_page(rows, page, |row| Cursor::id(row.id));
-	Ok(Json(CursorPage {
-		items: summarize(&state, rows).await?,
-		cursor,
+	Ok(Json(ReportPage {
+		page: CursorPage {
+			items: summarize(&state, rows).await?,
+			cursor,
+		},
+		this_week,
 	}))
 }
 
@@ -524,17 +578,6 @@ async fn view(
 		},
 	)
 	.await?;
-	let group = match report.group_id {
-		Some(group_id) => Groups::find_by_id(group_id)
-			.one(&state.database)
-			.await?
-			.map(|group: groups::Model| ReportedGroup {
-				id: group.id,
-				kind: group.kind,
-				name: group.name,
-			}),
-		None => None,
-	};
 
 	let rows = ReportMessages::find()
 		.filter(report_messages::Column::ReportId.eq(report.id))
@@ -567,9 +610,5 @@ async fn view(
 		.await?
 		.pop()
 		.ok_or(SocialApiError::NotFound)?;
-	Ok(Json(ReportDetail {
-		summary,
-		group,
-		messages,
-	}))
+	Ok(Json(ReportDetail { summary, messages }))
 }

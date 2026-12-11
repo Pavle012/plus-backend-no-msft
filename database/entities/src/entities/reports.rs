@@ -1,4 +1,4 @@
-use super::sea_orm_active_enums::ReportReason;
+use super::sea_orm_active_enums::{GroupKind, ReportPlace, ReportReason};
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
@@ -13,6 +13,9 @@ pub struct Model {
 	pub reason: ReportReason,
 	pub note: String,
 	pub created_at: DateTimeWithTimeZone,
+	pub place: ReportPlace,
+	pub group_kind: Option<GroupKind>,
+	pub group_name: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
