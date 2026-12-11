@@ -142,15 +142,15 @@ impl Edit {
 
 	fn kind(&self) -> &'static str {
 		match self {
-			Self::Severity { .. } => "severity_set",
+			Self::Severity { .. } => "severity_override",
 			Self::ClearSeverity => "severity_cleared",
 			Self::Pin { .. } => "pinned",
 			Self::Unpin => "unpinned",
 			Self::Priority { .. } => "priority_set",
 			Self::ClearPriority => "priority_cleared",
-			Self::Repro(_) => "repro_set",
+			Self::Repro(_) => "repro_override",
 			Self::ClearRepro => "repro_cleared",
-			Self::Regression(_) => "regression_set",
+			Self::Regression(_) => "regression_override",
 			Self::ClearRegression => "regression_cleared"
 		}
 	}
