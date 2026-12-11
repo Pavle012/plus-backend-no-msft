@@ -24,6 +24,7 @@ pub(crate) const POWERFUL: u64 =
 
 const IMPERSONATE_ROUTE: &str = "/v1/admin/players/{uuid}/impersonate";
 const SETTINGS_ROUTE: &str = "/v1/admin/settings";
+const READ_ONLY: &str = "read_only";
 
 #[derive(Debug, Clone)]
 pub(crate) struct AlertContext {
@@ -51,7 +52,9 @@ pub(crate) fn by_route(entry: &AuditEntry) -> Option<HighRisk> {
 				object: format!("impersonation:{}", player.as_str().unwrap_or_default()),
 				details: json!({
 					"player": player,
-					"mode": field("mode"),
+					"mode": field("mode")
+						.filter(|mode| !mode.is_null())
+						.unwrap_or_else(|| json!(READ_ONLY)),
 					"reason": field("reason"),
 				})
 			})
@@ -142,7 +145,7 @@ pub(crate) fn describe(data: &Value) -> String {
 		Some(IMPERSONATION) => {
 			let mode = match text("mode") {
 				Some("full") => " in full mode",
-				Some("read_only") => " in read-only mode",
+				Some(READ_ONLY) => " in read-only mode",
 				_ => ""
 			};
 			match text("reason") {
