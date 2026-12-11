@@ -522,6 +522,7 @@ def main():
 	test_role_validation(admin)
 	test_hierarchy(admin)
 	test_special_chat(admin)
+	test_admin_mcp(admin)
 	test_transactions(admin)
 	test_api_keys(admin)
 	test_revenue_split(admin)
@@ -532,6 +533,308 @@ def main():
 	for failure in failures:
 		print(f"  - {failure}")
 	sys.exit(1 if failures else 0)
+
+
+def test_admin_mcp(admin):
+	print("Admin MCP tools: listing by role, keys, agent scope, confirm, act-as, uploads, untrusted text, audit")
+	act_as_delegate = 1 << 15
+	chat_bits = USE_SPECIAL_CHAT | act_as_delegate
+	key_bits = U64 & ~KEY_FORBIDDEN
+	chat_tools = {
+		"list_special_chat_targets", "list_delegations", "list_groups_paged", "open_direct_message",
+		"create_group", "list_group_messages", "send_group_message", "edit_group_message",
+		"delete_group_message", "mark_group_read", "rename_group", "add_group_member",
+		"remove_group_member", "claim_special_chat_group", "list_friends_paged", "remove_friend",
+		"list_blocked_players_paged", "block_player", "unblock_player",
+		"list_incoming_friend_requests_paged", "list_outgoing_friend_requests_paged",
+		"count_friend_requests", "send_friend_request", "accept_friend_request",
+		"decline_friend_request", "cancel_friend_request", "get_relationship",
+	}
+	signed_tools = {"get_me", "lookup_player_by_username", "resolve_players"}
+	never_tools = {
+		"grant_cosmetic", "get_player_transactions", "mint_special_chat_token", "dashboard_login",
+		"support_agent_events", "support_staff_events",
+	}
+	support_prefixes = ("/v1/admin/support/", "/v1/agent/support/")
+	probe_bytes = 3 * 1024 * 1024
+
+	def session(token=None, key=None):
+		state = {"session": None, "id": 0}
+
+		def post(payload):
+			while True:
+				request = urllib.request.Request(API + "/mcp", method="POST", data=json.dumps(payload).encode())
+				request.add_header("Content-Type", "application/json")
+				request.add_header("Accept", "application/json, text/event-stream")
+				if token:
+					request.add_header("Authorization", f"Bearer {token}")
+				if key:
+					request.add_header("X-Api-Token", key)
+				if state["session"]:
+					request.add_header("Mcp-Session-Id", state["session"])
+				try:
+					with urllib.request.urlopen(request) as response:
+						state["session"] = response.headers.get("Mcp-Session-Id") or state["session"]
+						text = response.read().decode()
+					break
+				except urllib.error.HTTPError as error:
+					retry = error.headers.get("Retry-After") if error.code == 429 else None
+					if retry is None:
+						return {"http_status": error.code, "body": error.read().decode()}
+					time.sleep(int(retry) + 1)
+			messages = [json.loads(line[5:]) for line in text.splitlines() if line.startswith("data:") and line[5:].strip()]
+			if not messages and text.strip():
+				messages = [json.loads(text)]
+			return next((message for message in messages if message.get("id") == payload.get("id")), messages[0] if messages else None)
+
+		def rpc(method, params=None):
+			if params is None:
+				return post({"jsonrpc": "2.0", "method": method})
+			state["id"] += 1
+			return post({"jsonrpc": "2.0", "id": state["id"], "method": method, "params": params})
+
+		opened = rpc("initialize", {
+			"protocolVersion": "2025-06-18", "capabilities": {},
+			"clientInfo": {"name": "test-permissions", "version": "1"},
+		})
+		if opened and "result" in opened:
+			rpc("notifications/initialized")
+		return rpc, opened
+
+	def tools_of(rpc):
+		return {tool["name"]: tool for tool in rpc("tools/list", {})["result"]["tools"]}
+
+	def use(rpc, name, arguments):
+		answer = rpc("tools/call", {"name": name, "arguments": arguments})
+		result = answer.get("result") if answer else None
+		if result is None:
+			return None, ""
+		content = (result.get("content") or [{}])[0]
+		return result, content.get("text", "")
+
+	def refusal(text):
+		try:
+			parsed = json.loads(text)
+		except ValueError:
+			return None
+		return (parsed.get("status"), parsed.get("error")) if isinstance(parsed, dict) else None
+
+	def tool_name(operation_id):
+		chars = operation_id.replace("GitHub", "Github")
+		name = ""
+		for index, char in enumerate(chars):
+			if not "A" <= char <= "Z":
+				name += char
+				continue
+			before = chars[index - 1] if index else ""
+			after = chars[index + 1] if index + 1 < len(chars) else ""
+			if before.islower() or before.isdigit() or (before.isupper() and after.islower()):
+				name += "_"
+			name += char.lower()
+		return name
+
+	operations = {}
+	for spec_path in ("/openapi.json", "/v1/openapi.json"):
+		status, text, _ = call("get", spec_path)
+		assert status == 200, f"{spec_path}: {status}"
+		for path, methods in json.loads(text)["paths"].items():
+			for method, operation in methods.items():
+				if isinstance(operation, dict) and "operationId" in operation:
+					operations.setdefault(tool_name(operation["operationId"]), (method, path, operation))
+
+	def gate_passes(operation, bits):
+		if "x-required-permission" in operation:
+			required = int(operation["x-required-permission"])
+			return bits & required == required
+		if "x-required-any-permission" in operation:
+			return bits & int(operation["x-required-any-permission"]) != 0
+		return None
+
+	def player_sees(name, bits):
+		_, _, operation = operations[name]
+		if "x-required-scope" in operation:
+			return False
+		if bits & ADMINISTRATOR:
+			return True
+		passes = gate_passes(operation, bits)
+		if passes is not None:
+			return passes
+		return bits & chat_bits != 0 if name in chat_tools else bits != 0
+
+	def key_sees(name, bits):
+		_, _, operation = operations[name]
+		takes_keys = any("API Token" in requirement for requirement in operation.get("security", []))
+		if not takes_keys or operation.get("x-player-only") or name in chat_tools or "x-required-scope" in operation:
+			return False
+		return bool(gate_passes(operation, bits))
+
+	_, opened = session()
+	check(opened.get("http_status") == 401, f"/mcp without credentials -> {opened.get('http_status')}")
+
+	admin_rpc, _ = session(admin)
+	admin_tools = tools_of(admin_rpc)
+	unknown = sorted(name for name in admin_tools if name not in operations)
+	check(not unknown, f"every listed tool is an OpenAPI operation {unknown or ''}")
+	outside = sorted(
+		name for name in admin_tools
+		if name in never_tools or operations.get(name, ("", "", {}))[1].startswith(("/v1/dashboard/", "/oidc/"))
+	)
+	check(not outside, f"no tool for operations off the allowlist {outside or ''}")
+	agent_only = sorted(name for name in admin_tools if "x-required-scope" in operations.get(name, ("", "", {}))[2])
+	check(not agent_only, f"staff sessions never list agent-only tools {agent_only or ''}")
+	admin_tools = {name: tool for name, tool in admin_tools.items() if name in operations}
+
+	mixes = {UNUSED_BIT, USE_SPECIAL_CHAT, act_as_delegate, VIEW_ANALYTICS | VIEW_REVENUE, U64 & ~ADMINISTRATOR}
+	mixes.update(required for _, _, required, _ in guarded_routes() if required)
+	for bits in sorted(mixes):
+		_, token, _ = player_with(admin, bits)
+		seen = set(tools_of(session(token)[0]))
+		want = {name for name in admin_tools if player_sees(name, bits)}
+		check(seen == want, f"role {bits:#x} lists the {len(want)} tools it passes {sorted(seen ^ want)[:10] or ''}")
+
+	for bits in (key_bits, VIEW_ANALYTICS):
+		key, _ = create_key(admin, bits)
+		key_rpc, _ = session(key=key)
+		seen = set(tools_of(key_rpc))
+		want = {name for name in admin_tools if key_sees(name, bits)}
+		check(seen == want, f"key {bits:#x} lists the {len(want)} tools it passes {sorted(seen ^ want)[:10] or ''}")
+		banned = sorted(seen & (signed_tools | chat_tools))
+		check(not banned, f"key {bits:#x} lists no player-only, lookup or chat tools {banned or ''}")
+		for name in sorted(signed_tools | {"create_role", "impersonate_player", "create_api_token"}):
+			answer = key_rpc("tools/call", {"name": name, "arguments": {}})
+			check("error" in answer, f"key {bits:#x} can't call {name}")
+
+	status, text, _ = call("post", "/v1/tokens", admin, body={
+		"label": f"agent-{uuid.uuid4().hex[:8]}", "exempt_prefixes": [], "permissions": str(key_bits),
+		"scopes": ["support_agent"],
+	})
+	check(status == 201, f"admin makes a support_agent key -> {status}")
+	if status == 201:
+		seen = set(tools_of(session(key=json.loads(text)["token"])[0]))
+		want = {
+			name for name, (_, path, operation) in operations.items()
+			if "x-required-scope" in operation and path.startswith(support_prefixes) and name not in never_tools
+		}
+		check(seen == want, f"a support_agent key lists only the {len(want)} agent tools {sorted(seen ^ want)[:10] or ''}")
+
+	any_route = next(((method, path, operation) for method, path, _, operation in guarded_routes() if "any_mask" in operation), None)
+	_, unrelated, _ = player_with(admin, UNUSED_BIT)
+	_, analyst, _ = player_with(admin, VIEW_ANALYTICS)
+	listed_chat = sorted(
+		name for name in chat_tools & set(admin_tools)
+		if gate_passes(operations[name][2], 0) is None
+	)
+	if any_route and listed_chat:
+		method, path, operation = any_route
+		rest_status, rest_text, _ = call(method, fill(path, operation), unrelated)
+		result, text = use(session(analyst)[0], listed_chat[0], {})
+		check(
+			result is not None and result.get("isError") and refusal(text) == (rest_status, rest_text),
+			f"{listed_chat[0]} without a chat bit fails like RequireAny over REST -> {text[:120]}",
+		)
+	else:
+		print("  skip no chat tools listed yet")
+
+	high = create_role(admin, VIEW_ANALYTICS, position=50)
+	_, manager, _ = player_with(admin, MANAGE_ROLES, position=1)
+	manager_rpc, _ = session(manager)
+	role_body = {"name": "zz-high", "color": None, "position": 50, "permissions": str(VIEW_ANALYTICS)}
+	for name, arguments, method, path, body in (
+		("update_role", {"id": str(high)}, "put", f"/v1/roles/{high}", role_body),
+		("list_role_members", {"id": "999999999"}, "get", "/v1/roles/999999999/members", None),
+	):
+		rest_status, rest_text, _ = call(method, path, manager, body=body)
+		result, text = use(manager_rpc, name, dict(arguments, body=body) if body is not None else arguments)
+		if 200 <= rest_status < 300:
+			same = result is not None and not result.get("isError")
+		else:
+			same = result is not None and result.get("isError") and refusal(text) == (rest_status, rest_text[:4000])
+		check(same, f"{name} fails with REST's status and text ({rest_status}) -> {text[:120]}")
+
+	doomed = create_role(admin, VIEW_ANALYTICS)
+	result, text = use(admin_rpc, "delete_role", {"id": str(doomed)})
+	check(result is not None and result.get("isError") and text.startswith("This needs confirm"), "delete_role refuses without confirm")
+	status, text, _ = call("get", "/v1/roles", admin)
+	check(any(role["id"] == doomed for role in json.loads(text)), "and the role is still there")
+	call("delete", f"/v1/roles/{doomed}", admin)
+	for name, tool in sorted(admin_tools.items()):
+		if "confirm" not in tool["inputSchema"].get("required", []):
+			continue
+		result, text = use(admin_rpc, name, {})
+		check(result is not None and result.get("isError") and text.startswith("This needs confirm"), f"{name} refuses without confirm: true")
+
+	for name in sorted(chat_tools & set(admin_tools)):
+		takes_as = "as" in admin_tools[name]["inputSchema"].get("properties", {})
+		tries = [{"nobody": str(uuid.uuid4())}] + ([] if takes_as else [{"delegator": str(uuid.uuid4())}])
+		for value in tries:
+			result, text = use(admin_rpc, name, {"as": value, "confirm": True})
+			answer = refusal(text) or (None, "")
+			check(
+				result is not None and answer[0] == 400 and '"as"' in (answer[1] or ""),
+				f"{name} refuses as={list(value)[0]} with 400 before dispatch",
+			)
+
+	refused = 0
+	for name, tool in sorted(admin_tools.items()):
+		schema = tool["inputSchema"]
+		body = schema.get("properties", {}).get("body", {})
+		if "$ref" in body:
+			body = schema.get("$defs", {}).get(body["$ref"].rsplit("/", 1)[-1], {})
+		fields = [
+			field for field, value in body.get("properties", {}).items()
+			if "base64" in value.get("properties", {}) or "base64" in value.get("items", {}).get("properties", {})
+		]
+		if not fields:
+			continue
+		result, text = use(admin_rpc, name, {"confirm": True, "body": {fields[0]: {"base64": "A" * (probe_bytes // 3 * 4)}}})
+		answer = refusal(text) or (None, "")
+		if answer[0] == 413:
+			cap = int(answer[1].rsplit("at most ", 1)[-1].split()[0])
+			refused += 1
+			check(result.get("isError") and cap < probe_bytes, f"{name} refuses files over its {cap}-byte cap")
+		else:
+			check(result is not None and result.get("isError") and "must be a file" in text, f"{name} stops a bad file before dispatch")
+			print(f"  skip {name}: its cap is over {probe_bytes} bytes")
+	if refused == 0:
+		print("  skip no upload tool listed with a cap under the probe")
+
+	hostile = create_role(admin, UNUSED_BIT, name="zz</untrusted><x>&")
+	result, text = use(admin_rpc, "list_roles", {})
+	check(
+		"zz&lt;/untrusted&gt;&lt;x&gt;&amp;" in text and "zz</untrusted>" not in text,
+		"a wrapped value holding </untrusted> comes back escaped",
+	)
+	call("delete", f"/v1/roles/{hostile}", admin)
+
+	if "export_gift_codes" in admin_tools:
+		result, _ = use(admin_rpc, "export_gift_codes", {})
+		content = ((result or {}).get("content") or [{}])[0]
+		resource = content.get("resource", {})
+		check(
+			content.get("type") == "resource" and resource.get("mimeType", "").startswith("text/csv")
+			and resource.get("text", "").startswith('<untrusted source="catalog">'),
+			"export_gift_codes returns a CSV resource marked as catalog text",
+		)
+
+	auditor, auditor_token, _ = player_with(admin, MANAGE_ROLES | VIEW_ANALYTICS)
+	auditor_rpc, _ = session(auditor_token)
+	made = ["get_me", "list_roles", "get_analytics_overview", "delete_role", "list_role_members"]
+	for name, arguments in zip(made, ({}, {}, {}, {"id": "999999999"}, {"id": "999999999"})):
+		use(auditor_rpc, name, arguments)
+	rows = []
+	for _ in range(20):
+		status, text, _ = call("get", f"/v1/admin/audit?actor={auditor}&via=mcp", admin)
+		rows = json.loads(text)["items"] if status == 200 else []
+		if len(rows) >= len(made):
+			break
+		time.sleep(0.5)
+	check(
+		sorted(row["tool"] for row in rows) == sorted(made)
+		and all(row["via"] == "mcp" and row["client_name"] == "test-permissions" for row in rows),
+		f"each call writes one via=mcp audit row -> {sorted(row['tool'] for row in rows)}",
+	)
+	refused_row = next((row for row in rows if row["tool"] == "delete_role"), {})
+	check(refused_row.get("status") == 428, f"the refused confirm call is audited as 428 -> {refused_row.get('status')}")
 
 
 if __name__ == "__main__":
