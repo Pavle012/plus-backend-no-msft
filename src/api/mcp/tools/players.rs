@@ -256,7 +256,7 @@ mod tests {
 			gate: Gate::All(perm::ADMINISTRATOR),
 			player_only: true,
 			params: &["uuid"],
-			body: false,
+			body: true,
 			confirm: false
 		}
 	];
