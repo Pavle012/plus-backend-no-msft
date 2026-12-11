@@ -1,4 +1,5 @@
 mod permissions;
+mod admin_audit;
 mod api_tokens;
 mod buyer;
 mod docs;
@@ -221,7 +222,11 @@ pub(crate) async fn start(args: ServeArgs) {
 		);
 	}
 
-	let mcp = mcp::router(state.clone(), v1.clone(), &openapi_v1);
+	let mcp = mcp::router(
+		state.clone(),
+		v0.clone().merge(v1.clone()),
+		&[&openapi_v0, &openapi_v1]
+	);
 
 	// Final router object
 	let mut app = v0.merge(v1).merge(mcp);
@@ -236,6 +241,10 @@ pub(crate) async fn start(args: ServeArgs) {
 	}
 
 	let app = app
+		.layer(axum::middleware::from_fn_with_state(
+			state.database.clone(),
+			admin_audit::layer,
+		))
 		.layer(axum::middleware::from_fn_with_state(
 			RateLimitState {
 				limits: state.request_limits.clone(),

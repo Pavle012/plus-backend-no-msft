@@ -24,7 +24,13 @@ use pasetors::{
 use reqwest::header::AUTHORIZATION;
 use uuid::Uuid;
 
-use crate::{api::ApiState, database::DatabaseUserExt};
+use crate::{
+	api::{
+		ApiState,
+		admin_audit::{self, Actor, Via},
+	},
+	database::DatabaseUserExt,
+};
 use entities::{prelude::*, user};
 
 pub const OPENAPI_SECURITY_NAME: &str = "Bearer Token";
@@ -284,16 +290,15 @@ fn token_claims(
 	.ok_or(MISSING_AUTHORIZATION_ERR)
 }
 
-impl FromRequestParts<ApiState> for AuthenticationExtractor {
-	type Rejection = Response;
-
-	async fn from_request_parts(
-		parts: &mut Parts,
+impl AuthenticationExtractor {
+	fn subject(
+		parts: &Parts,
 		state: &ApiState,
-	) -> Result<Self, Self::Rejection> {
+	) -> Result<(Uuid, TokenAccess), Response> {
 		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		let access = TokenAccess::from_claims(&claims);
 
-		if TokenAccess::from_claims(&claims) == TokenAccess::SpecialChat {
+		if access == TokenAccess::SpecialChat {
 			// Nested routers strip their prefix from `uri`; check the full path.
 			let path = parts
 				.extensions
@@ -311,8 +316,19 @@ impl FromRequestParts<ApiState> for AuthenticationExtractor {
 			.ok_or(MISSING_AUTHORIZATION_ERR.into_response())?;
 
 		Uuid::parse_str(sub)
-			.map(Self)
+			.map(|uuid| (uuid, access))
 			.map_err(|_| MISSING_AUTHORIZATION_ERR.into_response())
+	}
+}
+
+impl FromRequestParts<ApiState> for AuthenticationExtractor {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		Self::subject(parts, state).map(|(uuid, _)| Self(uuid))
 	}
 }
 
@@ -398,9 +414,7 @@ impl FromRequestParts<ApiState> for AuthenticatedPlayer {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		let uuid = AuthenticationExtractor::from_request_parts(parts, state)
-			.await?
-			.0;
+		let (uuid, access) = AuthenticationExtractor::subject(parts, state)?;
 		let player = User::get_or_create(&state.database, uuid)
 			.await
 			.map_err(|e| {
@@ -413,6 +427,9 @@ impl FromRequestParts<ApiState> for AuthenticatedPlayer {
 
 		if player.blacklisted {
 			return Err(BLACKLISTED_ERR.into_response());
+		}
+		if access == TokenAccess::Dashboard {
+			admin_audit::note_actor(Actor::Player(player.id), Via::Panel);
 		}
 
 		Ok(Self(player))

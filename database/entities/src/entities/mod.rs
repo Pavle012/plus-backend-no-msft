@@ -2,6 +2,7 @@
 
 pub mod prelude;
 
+pub mod admin_audit_events;
 pub mod analytics_client_daily;
 pub mod analytics_cohort_retention;
 pub mod analytics_cosmetic_daily;
