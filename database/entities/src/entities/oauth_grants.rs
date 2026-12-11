@@ -11,7 +11,9 @@ pub struct Model {
 	pub scope: String,
 	pub created_at: DateTimeWithTimeZone,
 	pub last_used_at: DateTimeWithTimeZone,
-	pub revoked_at: Option<DateTimeWithTimeZone>
+	pub revoked_at: Option<DateTimeWithTimeZone>,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub limits: Option<Json>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

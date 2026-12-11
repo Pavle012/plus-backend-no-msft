@@ -139,7 +139,6 @@ mod tests {
 		params: &'static [&'static str],
 		body: bool,
 		confirm: bool,
-		required_confirm: bool,
 		form: &'static [&'static str]
 	}
 
@@ -152,7 +151,6 @@ mod tests {
 			params,
 			body: false,
 			confirm: false,
-			required_confirm: false,
 			form: &[]
 		}
 	}
@@ -169,7 +167,6 @@ mod tests {
 			params,
 			body,
 			confirm,
-			required_confirm: confirm,
 			form: &[]
 		}
 	}
@@ -185,7 +182,6 @@ mod tests {
 			params,
 			body: true,
 			confirm: false,
-			required_confirm: false,
 			form
 		}
 	}
@@ -210,7 +206,6 @@ mod tests {
 			params: &[],
 			body: true,
 			confirm: true,
-			required_confirm: false,
 			form: &[]
 		},
 		manage("updateCosmeticVariant", &[], true, false),
@@ -327,11 +322,7 @@ mod tests {
 				expected.confirm,
 				"{op}"
 			);
-			assert_eq!(
-				required.contains(&CONFIRM_FIELD),
-				expected.required_confirm,
-				"{op}"
-			);
+			assert!(!required.contains(&CONFIRM_FIELD), "{op}");
 
 			let Some(upload) = spec.upload.as_ref() else {
 				assert!(expected.form.is_empty(), "{op} has no upload");

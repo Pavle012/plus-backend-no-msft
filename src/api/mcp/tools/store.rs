@@ -258,11 +258,7 @@ mod tests {
 				confirm.is_some(),
 				"{op}"
 			);
-			assert_eq!(
-				listed(&schema, "required", "confirm"),
-				confirm.is_some_and(|confirm| confirm.when.is_none()),
-				"{op}"
-			);
+			assert!(!listed(&schema, "required", "confirm"), "{op}");
 			if confirm.is_some() {
 				assert_eq!(
 					entry

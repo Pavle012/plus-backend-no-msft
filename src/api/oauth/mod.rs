@@ -347,6 +347,7 @@ pub(in crate::api) fn staff_router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/oauth/grants/{id}",
 			delete_with(tokens::revoke_grant, tokens::revoke_grant_doc)
+				.patch_with(tokens::update_limits, tokens::update_limits_doc)
 		)
 }
 

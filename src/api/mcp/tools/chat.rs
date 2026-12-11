@@ -266,7 +266,7 @@ mod tests {
 				expected.body,
 				"{op}"
 			);
-			assert_eq!(required.contains(&CONFIRM_FIELD), expected.confirm, "{op}");
+			assert!(!required.contains(&CONFIRM_FIELD), "{op}");
 
 			let accounts: BTreeSet<&str> = schema["properties"][FIELD]["oneOf"]
 				.as_array()

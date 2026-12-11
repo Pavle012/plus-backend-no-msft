@@ -11,7 +11,7 @@ mod store;
 
 use rmcp::model::JsonObject;
 
-use super::untrusted::Source;
+use super::{limits::Area, untrusted::Source};
 
 #[derive(Debug)]
 pub(super) struct ToolSpec {
@@ -55,21 +55,42 @@ const OUTPUTS: &[Output] = &[Output {
 	limit: Some(EXPORT_LIMIT)
 }];
 
-pub(super) const AREAS: &[&[ToolSpec]] = &[
-	identity::TOOLS,
-	players::TOOLS,
-	catalog::TOOLS,
-	store::TOOLS,
-	events::TOOLS,
-	links::TOOLS,
-	analytics::TOOLS,
-	chat::TOOLS,
-	access::TOOLS,
-	settings::TOOLS
+const IMPACT: &[ToolSpec] = &[ToolSpec {
+	op: "getImpact",
+	confirm: None,
+	untrusted: &[("plan", Source::Catalog)],
+	upload: None,
+	chat: None
+}];
+
+const AUDIT_OPS: &[&str] = &["listAuditEvents", "listMyAuditEvents"];
+
+pub(super) const AREAS: &[(Option<Area>, &[ToolSpec])] = &[
+	(None, identity::TOOLS),
+	(Some(Area::Players), players::TOOLS),
+	(Some(Area::Catalog), catalog::TOOLS),
+	(Some(Area::Store), store::TOOLS),
+	(Some(Area::Events), events::TOOLS),
+	(Some(Area::Links), links::TOOLS),
+	(Some(Area::Analytics), analytics::TOOLS),
+	(Some(Area::Chat), chat::TOOLS),
+	(Some(Area::Access), access::TOOLS),
+	(Some(Area::Settings), settings::TOOLS),
+	(None, IMPACT)
 ];
 
 pub(super) fn all() -> impl Iterator<Item = &'static ToolSpec> {
-	AREAS.iter().flat_map(|area| area.iter())
+	AREAS.iter().flat_map(|(_, tools)| tools.iter())
+}
+
+pub(super) fn area(op: &str) -> Option<Area> {
+	if AUDIT_OPS.contains(&op) {
+		return Some(Area::Audit);
+	}
+	AREAS
+		.iter()
+		.find(|(_, tools)| tools.iter().any(|spec| spec.op == op))
+		.and_then(|(area, _)| *area)
 }
 
 pub(super) fn find(op: &str) -> Option<&'static ToolSpec> {

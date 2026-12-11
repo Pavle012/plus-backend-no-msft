@@ -36,6 +36,8 @@ use crate::api::{
 
 const BODY_LIMIT: usize = 64 * 1024;
 
+const READ_ROUTES: &[&str] = &["/v1/admin/impact"];
+
 const SECRET_KEYS: &[&str] = &[
 	"token",
 	"secret",
@@ -127,7 +129,8 @@ pub(crate) struct AuditEntry {
 	pub route: String,
 	pub target: Value,
 	pub input: Value,
-	pub status: u16
+	pub status: u16,
+	pub confirmed_by: Option<&'static str>
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +238,7 @@ pub(crate) async fn record(state: &ApiState, mut entry: AuditEntry, alert: Optio
 		target: Set(target),
 		input: Set(input),
 		status: Set(i16::try_from(entry.status).unwrap_or(i16::MAX)),
+		confirmed_by: Set(entry.confirmed_by.map(str::to_owned)),
 		..Default::default()
 	};
 	match AdminAuditEvents::insert(row).exec(&state.database).await {
@@ -502,7 +506,7 @@ pub(crate) async fn layer(
 		.extensions()
 		.get::<MatchedPath>()
 		.map(|path| path.as_str().to_owned())
-		.filter(|route| route != mcp::PATH)
+		.filter(|route| route != mcp::PATH && !READ_ROUTES.contains(&route.as_str()))
 	else {
 		return next.run(request).await;
 	};
@@ -541,7 +545,8 @@ pub(crate) async fn layer(
 			route,
 			target,
 			input: input_of(&uri, captured),
-			status: response.status().as_u16()
+			status: response.status().as_u16(),
+			confirmed_by: None
 		};
 		tokio::spawn(async move { record(&state, entry, alert).await });
 	}

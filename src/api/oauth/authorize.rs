@@ -30,6 +30,7 @@ use super::{
 use crate::api::{
 	ApiState,
 	error_response,
+	mcp::limits::{ClientLimits, LimitsError},
 	permissions::{RequirePlayer, roles_of, union}
 };
 
@@ -197,7 +198,8 @@ pub(in crate::api) async fn authorize_page(
 		user_id: Set(None),
 		code_hash: Set(None),
 		created_at: Set(Utc::now().fixed_offset()),
-		expires_at: Set(after(REQUEST_TTL))
+		expires_at: Set(after(REQUEST_TTL)),
+		limits: Set(None)
 	}
 	.insert(&state.database)
 	.await;
@@ -243,7 +245,15 @@ pub(super) struct RequestView {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct Decision {
-	redirect_to: String
+	redirect_to: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	limits: Option<Option<ClientLimits>>
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(super) struct Approval {
+	#[serde(default)]
+	limits: Option<ClientLimits>
 }
 
 #[derive(Debug, Error, OperationIo)]
@@ -257,6 +267,8 @@ pub(super) enum RequestError {
 	NoPermissions,
 	#[error("The app's redirect address is invalid")]
 	BadRedirect,
+	#[error(transparent)]
+	Limits(#[from] LimitsError),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] DbErr)
 }
@@ -267,7 +279,7 @@ impl IntoResponse for RequestError {
 			match self {
 				Self::Gone => StatusCode::GONE,
 				Self::NoPermissions => StatusCode::FORBIDDEN,
-				Self::BadRedirect => StatusCode::BAD_REQUEST,
+				Self::BadRedirect | Self::Limits(_) => StatusCode::BAD_REQUEST,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR
 			},
 			self
@@ -337,10 +349,15 @@ pub(super) fn approve_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Allow an MCP client to act as you")
 		.description(
 			"Issues a one-time code for the request and returns `redirect_to`, where \
-			 the panel sends the browser so the app can finish signing in. The app then \
-			 gets everything your permissions allow, as in the panel. Needs a dashboard \
-			 session and at least one permission. `410` once the request is answered or \
-			 expired."
+			 the panel sends the browser so the app can finish signing in. By default \
+			 the app gets everything your permissions allow, as in the panel. Send \
+			 `limits` to narrow it: `read_only` keeps only tools that read, and `areas` \
+			 keeps only tools in those areas (`support`, `issues`, `players`, \
+			 `catalog`, `store`, `events`, `links`, `analytics`, `chat`, `access`, \
+			 `settings`, `audit`). Both can be combined; `limits: null` or no body is \
+			 full access. The response echoes the limits saved. Needs a dashboard \
+			 session and at least one permission. `400` for an empty `areas` list, \
+			 `410` once the request is answered or expired."
 		)
 		.tag("oauth")
 }
@@ -348,8 +365,13 @@ pub(super) fn approve_doc(op: TransformOperation) -> TransformOperation {
 pub(super) async fn approve(
 	State(state): State<ApiState>,
 	RequirePlayer(user): RequirePlayer<0>,
-	Path(path): Path<RequestPath>
+	Path(path): Path<RequestPath>,
+	approval: Option<Json<Approval>>
 ) -> Result<Json<Decision>, RequestError> {
+	let limits = match approval.and_then(|Json(approval)| approval.limits) {
+		Some(limits) => limits.normalized()?,
+		None => None
+	};
 	if user.blacklisted || union(&roles_of(&state.database, user.id).await?) == 0 {
 		return Err(RequestError::NoPermissions);
 	}
@@ -366,8 +388,12 @@ pub(super) async fn approve(
 	approved.user_id = Set(Some(user.id));
 	approved.code_hash = Set(Some(hashed(&code)));
 	approved.expires_at = Set(after(CODE_TTL));
+	approved.limits = Set(ClientLimits::to_column(limits.as_ref()));
 	approved.update(&state.database).await?;
-	Ok(Json(Decision { redirect_to }))
+	Ok(Json(Decision {
+		redirect_to,
+		limits: Some(limits)
+	}))
 }
 
 pub(super) fn deny_doc(op: TransformOperation) -> TransformOperation {
@@ -400,5 +426,8 @@ pub(super) async fn deny(
 	}
 	let redirect_to =
 		redirect_with(&request.redirect_uri, &pairs).ok_or(RequestError::BadRedirect)?;
-	Ok(Json(Decision { redirect_to }))
+	Ok(Json(Decision {
+		redirect_to,
+		limits: None
+	}))
 }

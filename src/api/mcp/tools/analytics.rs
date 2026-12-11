@@ -189,7 +189,7 @@ mod tests {
 				spec.confirm.as_ref().map(|confirm| confirm.prompt),
 				"{name}"
 			);
-			assert_eq!(needs("confirm"), spec.confirm.is_some(), "{name}");
+			assert!(!needs("confirm"), "{name}");
 
 			if PERIODS.contains(&spec.op) {
 				for bound in ["start", "end"] {

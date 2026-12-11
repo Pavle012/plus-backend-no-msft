@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
 	act_as,
+	confirm::CODE_FIELD,
+	limits::{Area, ClientLimits},
 	tools::{self, ToolSpec},
 	upload
 };
@@ -19,6 +21,19 @@ use crate::api::{
 };
 
 const PREFIXES: &[&str] = &["/v1/admin/support/", "/v1/agent/support/"];
+
+const SUPPORT_PREFIX: &str = "/v1/admin/support/";
+
+const ISSUES_PREFIX: &str = "/v1/admin/issues";
+
+const IMPACT_OP: &str = "getImpact";
+
+const POST_READS: &[&str] = &[
+	"adminPreviewBonuses",
+	IMPACT_OP,
+	"resolvePlayers",
+	"testSupportRule"
+];
 
 const EXCLUDED: &[&str] = &["supportAgentEvents", "supportStaffEvents"];
 
@@ -86,10 +101,41 @@ impl Entry {
 		}
 	}
 
+	pub(super) fn reachable(&self, kind: Kind) -> bool {
+		match (kind, self.gate) {
+			(Kind::Agent, Gate::Agent) => true,
+			(Kind::Agent, _) | (_, Gate::Agent) => false,
+			(Kind::Token, _) => self.keys && !self.player_only,
+			_ => true
+		}
+	}
+
+	pub(super) fn allowed_by(&self, limits: Option<&ClientLimits>) -> bool {
+		limits.is_none_or(|limits| limits.allows(self.read_only(), self.area()))
+	}
+
+	pub(super) fn read_only(&self) -> bool {
+		self.tool
+			.annotations
+			.as_ref()
+			.and_then(|annotations| annotations.read_only_hint)
+			.unwrap_or(false)
+	}
+
+	pub(super) fn area(&self) -> Option<Area> {
+		match self.spec {
+			Some(spec) => tools::area(spec.op),
+			None if self.path.starts_with(SUPPORT_PREFIX) => Some(Area::Support),
+			None if self.path.starts_with(ISSUES_PREFIX) => Some(Area::Issues),
+			None => None
+		}
+	}
+
 	pub(super) fn reads(&self) -> bool { self.method == Method::GET }
 
 	pub(super) fn logs_reads(&self) -> bool { self.reads() && prefixed(&self.path) }
 
+	#[cfg(test)]
 	pub(super) fn chat(&self) -> bool { self.spec.is_some_and(|spec| spec.chat.is_some()) }
 
 	pub(super) fn name(&self) -> &str { &self.tool.name }
@@ -177,6 +223,36 @@ impl Registry {
 	}
 
 	pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> { self.entries.iter() }
+
+	pub(super) fn target_allowed(
+		&self,
+		entry: &Entry,
+		arguments: Option<&JsonObject>,
+		limits: Option<&ClientLimits>
+	) -> bool {
+		let Some(limits) = limits else {
+			return true;
+		};
+		if entry.spec.is_none_or(|spec| spec.op != IMPACT_OP) {
+			return true;
+		}
+		let Some(target) = arguments
+			.and_then(|arguments| arguments.get(BODY))
+			.and_then(|body| body.get("operation_id"))
+			.and_then(Value::as_str)
+		else {
+			return true;
+		};
+		let area = self
+			.get(target)
+			.or_else(|| {
+				self.entries
+					.iter()
+					.find(|candidate| candidate.spec.is_some_and(|spec| spec.op == target))
+			})
+			.map_or_else(|| tools::area(target), Entry::area);
+		limits.allows(true, area)
+	}
 }
 
 fn prefixed(path: &str) -> bool { PREFIXES.iter().any(|prefix| path.starts_with(prefix)) }
@@ -341,12 +417,16 @@ fn entry(
 			CONFIRM_FIELD.to_owned(),
 			json!({
 				"type": "boolean",
-				"description": format!("Ask the user first: \"{prompt}\" Send true only once they agree.")
+				"description": "Not needed. The user confirms this themselves."
 			})
 		);
-		if condition.is_none_or(|confirm| confirm.when.is_none()) {
-			required.push(json!(CONFIRM_FIELD));
-		}
+		properties.insert(
+			CODE_FIELD.to_owned(),
+			json!({
+				"type": "string",
+				"description": format!("Leave this out at first. If the server can't ask the user itself, it answers confirm_required with a question like \"{prompt}\" and a confirm_code. Ask the user that question. Only if they agree, call again with the same input and that code.")
+			})
+		);
 	}
 
 	let mut properties = Value::Object(properties);
@@ -374,6 +454,7 @@ fn entry(
 	.join("\n\n");
 	let annotations = match method {
 		Method::GET => ToolAnnotations::new().read_only(true),
+		_ if POST_READS.contains(&id) => ToolAnnotations::new().read_only(true),
 		_ if confirm.is_some() => ToolAnnotations::new().read_only(false).destructive(true),
 		Method::DELETE => ToolAnnotations::new().read_only(false).destructive(true),
 		_ => ToolAnnotations::new().read_only(false).destructive(false)
@@ -784,8 +865,11 @@ mod tests {
 		let schema = schema_of(&built);
 
 		assert_eq!(built.confirm, Some("Delete it?"));
-		assert_eq!(schema["required"], json!(["id", "confirm"]));
-		assert_eq!(schema["properties"]["confirm"]["type"], json!("boolean"));
+		assert_eq!(schema["required"], json!(["id"]));
+		assert_eq!(
+			schema["properties"]["confirm_code"]["type"],
+			json!("string")
+		);
 		assert_eq!(built.params.len(), 1);
 
 		let operation = json!({

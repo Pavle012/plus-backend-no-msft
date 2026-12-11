@@ -442,7 +442,9 @@ mod tests {
 			bits: 1,
 			user_id: Some(7),
 			api_token_id: None,
-			limit_key: "user:7".to_owned()
+			limit_key: "user:7".to_owned(),
+			grant: None,
+			limits: None
 		};
 		let call = McpCall {
 			tool: "create_cosmetic".to_owned(),

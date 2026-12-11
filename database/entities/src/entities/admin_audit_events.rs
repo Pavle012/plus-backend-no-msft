@@ -26,6 +26,8 @@ pub struct Model {
 	pub input: Json,
 	pub status: i16,
 	pub created_at: DateTimeWithTimeZone,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub confirmed_by: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
