@@ -24,7 +24,8 @@ pub(crate) struct IssueTrackerSettings {
 	pub(crate) reach: BTreeMap<String, ReachSource>,
 	pub(crate) ai: AiSettings,
 	pub(crate) sync: SyncSettings,
-	pub(crate) alerts: AlertSettings
+	pub(crate) alerts: AlertSettings,
+	pub(crate) send_to_tickets: SendToTicketsSettings
 }
 
 impl Default for IssueTrackerSettings {
@@ -47,7 +48,8 @@ impl Default for IssueTrackerSettings {
 			]),
 			ai: AiSettings::default(),
 			sync: SyncSettings::default(),
-			alerts: AlertSettings::default()
+			alerts: AlertSettings::default(),
+			send_to_tickets: SendToTicketsSettings::default()
 		}
 	}
 }
@@ -364,6 +366,16 @@ impl Default for AlertSettings {
 	}
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct SendToTicketsSettings {
+	pub(crate) max_tickets: u32
+}
+
+impl Default for SendToTicketsSettings {
+	fn default() -> Self { Self { max_tickets: 50 } }
+}
+
 impl IssueTrackerSettings {
 	pub(crate) fn validate(&self) -> Result<(), &'static str> {
 		let weights = self.weights.numbers();
@@ -426,6 +438,10 @@ impl IssueTrackerSettings {
 					&& (1..=24 * 30).contains(&self.alerts.stale_p0_hours)
 					&& (1..=24 * 30).contains(&self.alerts.repeat_hours),
 				"issue_tracker.alerts has a value out of range"
+			),
+			(
+				(1..=500).contains(&self.send_to_tickets.max_tickets),
+				"issue_tracker.send_to_tickets.max_tickets must be from 1 to 500"
 			)
 		];
 		match rules.into_iter().find(|(valid, _)| !valid) {

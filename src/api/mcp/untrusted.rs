@@ -163,6 +163,8 @@ fn rule(key: &str, context: &Context) -> Option<Source> {
 		"value" if context.environment => Source::Client,
 		"first_version" | "last_version" => Source::Client,
 		"frames" | "exception" if context.fingerprint => Source::Client,
+		"workaround" | "approved_text" | "draft_text" | "written_by_name"
+		| "approved_by_name" | "sent_by_name" => Source::Staff,
 		_ => return None
 	})
 }

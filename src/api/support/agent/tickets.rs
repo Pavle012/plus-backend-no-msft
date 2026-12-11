@@ -76,7 +76,7 @@ use crate::{
 			settings::AgentMode,
 			staff::views::{open_json, user_names},
 			tickets,
-			tracker::fingerprints
+			tracker::{approved_workaround, fingerprints}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -312,7 +312,8 @@ pub(super) struct AgentMatchingIssue {
 	title: String,
 	state: SupportIssueState,
 	signatures: Vec<String>,
-	fingerprint: Option<String>
+	fingerprint: Option<String>,
+	workaround: Option<String>
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -385,11 +386,13 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 fingerprint in an open issue's fingerprint set, or linked to an open filed \
 			 issue and not marked \"not this bug\" there, matches too, with \
 			 `fingerprint` set. `issue_id` is null for a GitHub issue support hasn't \
-			 filed or linked yet; link it by `repo` and `number`. `projects` names the \
-			 ticket's projects, `linked` says whether the player linked a Minecraft \
-			 account, and `release_watches` lists the watches that haven't fired yet, \
-			 with the ids `remove_release_watch` takes. `409 not_agent_owned` when the \
-			 agent can't act on the ticket, `403` when its mode is `off`."
+			 filed or linked yet; link it by `repo` and `number`. Its `workaround` is \
+			 the issue's staff-approved workaround for the bug-filed reply, or null. \
+			 `projects` names the ticket's projects, `linked` says whether the player \
+			 linked a Minecraft account, and `release_watches` lists the watches that \
+			 haven't fired yet, with the ids `remove_release_watch` takes. `409 \
+			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
+			 mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -408,6 +411,7 @@ pub(super) async fn matching_issue(
 		&& let Some(found) = fingerprints::matching_issue(db, fingerprint, repos).await?
 	{
 		return Ok(Some(AgentMatchingIssue {
+			workaround: None,
 			issue_id: found.support_issue_id,
 			repo: found.repo,
 			number: Some(found.number),
@@ -423,6 +427,7 @@ pub(super) async fn matching_issue(
 		&& !fingerprints::removed_from(db, issue.id, fingerprint).await?
 	{
 		return Ok(Some(AgentMatchingIssue {
+			workaround: approved_workaround(db, issue.id).await?,
 			issue_id: Some(issue.id),
 			repo: issue.repo,
 			number: issue.number,
@@ -464,18 +469,19 @@ pub(super) async fn matching_issue(
 	else {
 		return Ok(None);
 	};
-	Ok(SupportIssues::find_by_id(row.id)
-		.one(db)
-		.await?
-		.map(|issue| AgentMatchingIssue {
-			issue_id: Some(issue.id),
-			repo: issue.repo,
-			number: issue.number,
-			title: issue.title,
-			state: issue.state,
-			signatures,
-			fingerprint: None
-		}))
+	let Some(issue) = SupportIssues::find_by_id(row.id).one(db).await? else {
+		return Ok(None);
+	};
+	Ok(Some(AgentMatchingIssue {
+		workaround: approved_workaround(db, issue.id).await?,
+		issue_id: Some(issue.id),
+		repo: issue.repo,
+		number: issue.number,
+		title: issue.title,
+		state: issue.state,
+		signatures,
+		fingerprint: None
+	}))
 }
 
 fn open_text(

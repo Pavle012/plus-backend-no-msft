@@ -59,7 +59,9 @@ use super::{
 		to_row
 	},
 	score::band_name,
-	views
+	send,
+	views,
+	workaround::{self, KnownWorkaround, known_workaround}
 };
 use crate::api::{
 	ApiState,
@@ -549,7 +551,8 @@ pub(super) struct IssueDetail {
 	support: Option<SupportBlock>,
 	environments: Option<Environments>,
 	fingerprints: Vec<FingerprintView>,
-	prs: Vec<PrDetail>
+	prs: Vec<PrDetail>,
+	known_workaround: Option<KnownWorkaround>
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -840,6 +843,7 @@ pub(super) async fn detail_of(
 				author: pr.author
 			})
 			.collect(),
+		known_workaround: known_workaround(db, id).await?,
 		row
 	})
 }
@@ -1103,6 +1107,27 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/issues/{id}/crash-picks",
 			get_with(fingerprints::picks, fingerprints::picks_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/send-to-tickets/preview",
+			post_with(send::preview, send::preview_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/send-to-tickets",
+			post_with(send::send, send::send_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/workaround",
+			put_with(workaround::set, workaround::set_doc)
+				.delete_with(workaround::clear, workaround::clear_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/workaround/approve",
+			post_with(workaround::approve, workaround::approve_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/workaround/send",
+			post_with(workaround::send, workaround::send_doc)
 		)
 }
 

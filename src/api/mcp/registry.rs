@@ -48,8 +48,19 @@ const CONFIRM: &[(&str, &str)] = &[
 	(
 		"unlink_my_github",
 		"Unlink your GitHub account? You'll stop seeing private repos outside your own projects."
+	),
+	(
+		"send_to_linked_tickets",
+		"Send this to every open linked ticket?"
+	),
+	("clear_issue_workaround", "Remove the workaround?"),
+	(
+		"send_issue_workaround",
+		"Send the workaround to every open linked ticket?"
 	)
 ];
+
+const READ_ONLY: &[&str] = &["preview_send_to_linked_tickets"];
 
 pub(super) const CONFIRM_FIELD: &str = "confirm";
 
@@ -467,6 +478,7 @@ fn entry(
 	let annotations = match method {
 		Method::GET => ToolAnnotations::new().read_only(true),
 		_ if POST_READS.contains(&id) => ToolAnnotations::new().read_only(true),
+		_ if READ_ONLY.contains(&name.as_str()) => ToolAnnotations::new().read_only(true),
 		_ if confirm.is_some() => ToolAnnotations::new().read_only(false).destructive(true),
 		Method::DELETE => ToolAnnotations::new().read_only(false).destructive(true),
 		_ => ToolAnnotations::new().read_only(false).destructive(false)

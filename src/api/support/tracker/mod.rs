@@ -35,11 +35,13 @@ mod reach;
 mod rescore;
 mod routes;
 mod score;
+mod send;
 pub(crate) mod settings;
 mod store;
 mod sync;
 mod views;
 pub(in crate::api) mod webhook;
+mod workaround;
 
 use std::{
 	collections::HashSet,
@@ -57,6 +59,7 @@ use tokio::sync::{
 };
 use uuid::Uuid;
 
+pub(in crate::api) use self::workaround::approved_for as approved_workaround;
 use self::{
 	github::{ReadError, TrackerGitHub},
 	haiku::Haiku
