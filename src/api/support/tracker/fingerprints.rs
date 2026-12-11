@@ -20,11 +20,18 @@ use super::{
 };
 use crate::api::{
 	ApiState,
-	support::{SupportError, SupportResult, staff::access::StaffGate}
+	support::{
+		SupportError,
+		SupportResult,
+		crashes::{CrashFingerprint, crash_fingerprint},
+		staff::access::StaffGate
+	}
 };
 
 const MAINTAINER: &str = "maintainer";
 const HASH_CHARS: usize = 64;
+const CODE_FENCE: &str = "```";
+const CRASH_REPORT: &str = "---- Minecraft Crash Report ----";
 
 const SYNC_ADD_SQL: &str = concat!(
 	"INSERT INTO issue_fingerprints (issue_id, fingerprint, source) ",
@@ -36,6 +43,12 @@ const SYNC_DROP_SQL: &str = concat!(
 	"DELETE FROM issue_fingerprints WHERE issue_id = $1 ",
 	"AND source IN ('tickets', 'github_body') AND removed_at IS NULL ",
 	"AND NOT (fingerprint = ANY($2::text[]) OR fingerprint = ANY($3::text[]))"
+);
+const SYNC_CRASH_SQL: &str = concat!(
+	"UPDATE issue_fingerprints f SET exception = b.exception, frames = b.frames ",
+	"FROM jsonb_to_recordset($2::jsonb) AS b(fingerprint text, exception text, frames text[]) ",
+	"WHERE f.issue_id = $1 AND f.fingerprint = b.fingerprint ",
+	"AND (f.exception IS DISTINCT FROM b.exception OR f.frames IS DISTINCT FROM b.frames)"
 );
 const SYNC_SOURCE_SQL: &str = concat!(
 	"UPDATE issue_fingerprints SET source = CASE WHEN fingerprint = ANY($2::text[]) THEN ",
@@ -56,7 +69,8 @@ const REMOVE_SQL: &str = concat!(
 	"WHERE issue_id = $1 AND fingerprint = $2 AND removed_at IS NULL"
 );
 const LISTED_SQL: &str = concat!(
-	"SELECT f.fingerprint, f.source, c.exception, COALESCE(c.frames, '{}') AS frames, ",
+	"SELECT f.fingerprint, f.source, COALESCE(c.exception, f.exception) AS exception, ",
+	"COALESCE(c.frames, f.frames, '{}') AS frames, ",
 	"(SELECT count(*) FROM support_tickets t WHERE t.log_summary ->> 'fingerprint' = \
 	 f.fingerprint) AS tickets ",
 	"FROM issue_fingerprints f LEFT JOIN support_crash_fingerprints c ON c.fingerprint = \
@@ -93,7 +107,22 @@ pub(super) fn of_tickets<'a>(summaries: impl IntoIterator<Item = Option<&'a Valu
 		.collect()
 }
 
-pub(super) fn of_body(_body: &str) -> Vec<String> { Vec::new() }
+fn reports(part: &str) -> Vec<&str> {
+	let mut cuts: Vec<usize> = part.match_indices(CRASH_REPORT).map(|(at, _)| at).collect();
+	cuts.insert(0, 0);
+	cuts.push(part.len());
+	cuts.dedup();
+	cuts.windows(2).map(|range| &part[range[0]..range[1]]).collect()
+}
+
+pub(super) fn of_body(body: &str, packages: &[String]) -> Vec<CrashFingerprint> {
+	let mut seen = BTreeSet::new();
+	body.split(CODE_FENCE)
+		.flat_map(reports)
+		.filter_map(|chunk| crash_fingerprint(chunk, packages))
+		.filter(|crash| seen.insert(crash.fingerprint.clone()))
+		.collect()
+}
 
 fn statement(sql: &str, values: Vec<SqlValue>) -> Statement {
 	Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
@@ -103,16 +132,34 @@ pub(super) async fn sync(
 	db: &impl ConnectionTrait,
 	issue_id: Uuid,
 	tickets: &[String],
-	body: &[String]
+	crashes: &[CrashFingerprint]
 ) -> Result<(), DbErr> {
+	let body: Vec<String> = crashes.iter().map(|crash| crash.fingerprint.clone()).collect();
 	let values = || -> Vec<SqlValue> {
-		vec![issue_id.into(), tickets.to_vec().into(), body.to_vec().into()]
+		vec![issue_id.into(), tickets.to_vec().into(), body.clone().into()]
 	};
 	if !tickets.is_empty() || !body.is_empty() {
 		db.execute(statement(SYNC_ADD_SQL, values())).await?;
 	}
 	db.execute(statement(SYNC_DROP_SQL, values())).await?;
 	db.execute(statement(SYNC_SOURCE_SQL, values())).await?;
+	if !crashes.is_empty() {
+		let facts: Vec<Value> = crashes
+			.iter()
+			.map(|crash| {
+				json!({
+					"fingerprint": crash.fingerprint,
+					"exception": crash.exception,
+					"frames": crash.frames
+				})
+			})
+			.collect();
+		db.execute(statement(SYNC_CRASH_SQL, vec![
+			issue_id.into(),
+			Value::Array(facts).into(),
+		]))
+		.await?;
+	}
 	Ok(())
 }
 

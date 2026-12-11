@@ -588,10 +588,11 @@ async fn store(
 async fn store_fingerprints(
 	db: &impl ConnectionTrait,
 	row: &IssueRow,
-	tickets: &[TicketRow]
+	tickets: &[TicketRow],
+	packages: &[String]
 ) -> Result<(), DbErr> {
 	let linked = fingerprints::of_tickets(tickets.iter().map(|ticket| ticket.log_summary.as_ref()));
-	let pasted = fingerprints::of_body(&row.body);
+	let pasted = fingerprints::of_body(&row.body, packages);
 	fingerprints::sync(db, row.id, &linked, &pasted).await
 }
 
@@ -631,6 +632,7 @@ pub(super) async fn rescore(state: &ApiState, ids: &[Uuid]) -> Result<usize, DbE
 
 async fn run(state: &ApiState, ids: &[Uuid], outcome: &mut Outcome) -> Result<(), DbErr> {
 	let settings = state.settings.get().issue_tracker.clone();
+	let packages = state.settings.get().support.crash_packages.clone();
 	let db = &state.database;
 	let runtime = state.support_runtime.tracker();
 	let forced = runtime.forced();
@@ -654,7 +656,7 @@ async fn run(state: &ApiState, ids: &[Uuid], outcome: &mut Outcome) -> Result<()
 			let scored = compute(&inputs, &settings);
 			let tickets = batch.tickets.get(&row.id).map_or(&[][..], Vec::as_slice);
 			store_facts(db, row, inputs.kind, last_activity(row, tickets)).await?;
-			store_fingerprints(db, row, tickets).await?;
+			store_fingerprints(db, row, tickets, &packages).await?;
 			let manual = batch
 				.overrides
 				.get(&row.id)
