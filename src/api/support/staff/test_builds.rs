@@ -44,7 +44,8 @@ use sea_orm::{
 	QueryTrait,
 	Set,
 	Statement,
-	TransactionTrait
+	TransactionTrait,
+	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -68,6 +69,7 @@ use crate::{
 				macros::IdPath,
 				views::{open_json, user_names}
 			},
+			tracker::{BatchIssue, batch_issues},
 			test_builds::{
 				EVENT,
 				MAX_BUILD_BYTES,
@@ -178,11 +180,14 @@ pub(super) struct LastWord {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct TestBuildView {
+pub(in crate::api::support) struct TestBuildView {
 	id: Uuid,
 	ticket_id: Uuid,
 	ticket_number: Option<i64>,
 	ticket_numbers: Vec<i64>,
+	batch_id: Option<Uuid>,
+	batch_tickets: Option<i64>,
+	batch_issue: Option<BatchIssue>,
 	contact_name: Option<String>,
 	contact_uuid: Option<Uuid>,
 	report: Option<BuildReport>,
@@ -273,7 +278,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 Discord will ask, null once asked or when it won't. `asked_at` is when \
 			 Discord asked or the answer came in. For `launcher` and `game` it's when \
 			 the card started asking, at the first install report or page download, \
-			 and null before that."
+			 and null before that. `batch_id` is set when one upload went to every \
+			 linked ticket of an issue; `batch_tickets` counts the tickets in that \
+			 batch and `batch_issue` is the issue it was sent from, when the caller \
+			 can see it."
 		)
 		.tag("support")
 }
@@ -320,13 +328,7 @@ pub(super) async fn list(
 	}
 	let builds = select.all(db).await?;
 	let ticket_ids: Vec<Uuid> = builds.iter().map(|build| build.ticket_id).collect();
-	let items = views(
-		db,
-		state.support_runtime.cipher()?,
-		builds,
-		!staff.full_view()
-	)
-	.await?;
+	let items = list_views(&state, &staff, builds).await?;
 	read_log::panel_read(
 		db,
 		&staff,
@@ -336,6 +338,26 @@ pub(super) async fn list(
 	)
 	.await;
 	Ok(Json(items))
+}
+
+pub(in crate::api::support) async fn list_views(
+	state: &ApiState,
+	staff: &SupportStaff,
+	builds: Vec<support_test_builds::Model>
+) -> SupportResult<Vec<TestBuildView>> {
+	let mut items = views(
+		&state.database,
+		state.support_runtime.cipher()?,
+		builds,
+		!staff.full_view()
+	)
+	.await?;
+	let batch_ids: Vec<Uuid> = items.iter().filter_map(|item| item.batch_id).collect();
+	let issues = batch_issues(state, staff, batch_ids).await?;
+	for item in &mut items {
+		item.batch_issue = item.batch_id.and_then(|id| issues.get(&id).cloned());
+	}
+	Ok(items)
 }
 
 pub(super) async fn of_ticket(
@@ -428,6 +450,22 @@ async fn views(
 		.collect();
 	let uploaders =
 		user_names(db, builds.iter().filter_map(|build| build.uploaded_by)).await?;
+	let batch_ids: Vec<Uuid> = builds.iter().filter_map(|build| build.batch_id).collect();
+	let batch_sizes: HashMap<Uuid, i64> = if batch_ids.is_empty() {
+		HashMap::new()
+	} else {
+		SupportTestBuilds::find()
+			.select_only()
+			.column(support_test_builds::Column::BatchId)
+			.column_as(Expr::cust("count(*)"), "tickets")
+			.filter(support_test_builds::Column::BatchId.is_in(batch_ids))
+			.group_by(support_test_builds::Column::BatchId)
+			.into_tuple::<(Uuid, i64)>()
+			.all(db)
+			.await?
+			.into_iter()
+			.collect()
+	};
 	let answer_rows = outcomes::rows_of(db, &build_ids).await?;
 	let asks = outcomes::asks_of(db, &build_ids).await?;
 	let rows = SupportTestBuildInstalls::find()
@@ -551,6 +589,9 @@ async fn views(
 			TestBuildView {
 				ticket_number: ticket.map(|ticket| ticket.number),
 				ticket_numbers: ticket.map(|ticket| ticket.number).into_iter().collect(),
+				batch_id: build.batch_id,
+				batch_tickets: build.batch_id.and_then(|id| batch_sizes.get(&id).copied()),
+				batch_issue: None,
 				contact_name: player.map(|contact| contact.display_name.clone()),
 				contact_uuid: player
 					.and_then(|contact| contact.user_id)

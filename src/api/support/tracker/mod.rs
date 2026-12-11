@@ -60,8 +60,10 @@ use tokio::sync::{
 use uuid::Uuid;
 
 pub(in crate::api) use self::send::{
+	BatchIssue,
 	batch_delivered,
 	batch_failed,
+	batch_issues,
 	batch_skipped,
 	delivery_skip
 };

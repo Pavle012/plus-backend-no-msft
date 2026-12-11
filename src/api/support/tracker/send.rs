@@ -3,7 +3,7 @@ use std::{collections::HashMap, slice};
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
-	extract::{Path, State}
+	extract::{Path, Query, State}
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use entities::{
@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use super::{
 	access::Viewer,
+	list::Sql,
 	routes::{IssuePath, visible_row},
 	store::write_event
 };
@@ -49,11 +50,19 @@ use crate::api::{
 		copy,
 		escalation,
 		push::{Audience, PushKind},
+		read_log::{self, Reach},
 		releases,
 		staff::{
 			access::{StaffGate, SupportStaff, owner_of},
 			replies::{Reply, after_reply, send_reply, staff_header},
-			test_builds::{BuildUpload, check_upload, presign_upload, project_on_ticket}
+			test_builds::{
+				BuildUpload,
+				TestBuildView,
+				check_upload,
+				list_views,
+				presign_upload,
+				project_on_ticket
+			}
 		},
 		test_builds::{self, Delivery, link_expiry}
 	}
@@ -114,6 +123,12 @@ const BLOCKED_SQL: &str = "SELECT 1 AS blocked FROM support_contacts c LEFT JOIN
                            u ON u.id = c.user_id WHERE c.id = $1 AND \
                            (COALESCE(c.blocked_until > now(), false) OR \
                            COALESCE(u.blacklisted, false))";
+const BATCH_ISSUES_SQL: &str = concat!(
+	"SELECT DISTINCT ON (s.test_build_batch_id) s.test_build_batch_id AS batch_id, ",
+	"g.id, r.full_name AS repo, g.number FROM issue_ticket_sends s ",
+	"JOIN github_issues g ON g.id = s.issue_id JOIN github_repos r ON r.id = g.repo_id ",
+	"WHERE s.test_build_batch_id = ANY("
+);
 
 const LINKED_OPEN_SQL: &str = concat!(
 	"SELECT k.id, (COALESCE(c.blocked_until > now(), false) OR COALESCE(u.blacklisted, \
@@ -195,6 +210,24 @@ impl TicketResult {
 			reason
 		}
 	}
+}
+
+#[derive(Debug, FromQueryResult)]
+struct TicketIdRow {
+	id: Uuid
+}
+
+async fn linked_ticket_ids(db: &impl ConnectionTrait, issue_id: Uuid) -> Result<Vec<Uuid>, DbErr> {
+	Ok(TicketIdRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		LINKED_TICKETS_SQL,
+		[issue_id.into()]
+	))
+	.all(db)
+	.await?
+	.into_iter()
+	.map(|row| row.id)
+	.collect())
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -535,6 +568,93 @@ async fn source_build(
 		));
 	}
 	Ok(build)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SourceQuery {
+	cursor: Option<Uuid>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct SourceBuilds {
+	items: Vec<TestBuildView>,
+	next_cursor: Option<Uuid>
+}
+
+#[derive(Debug, FromQueryResult)]
+struct SourceRow {
+	id: Uuid
+}
+
+pub(super) fn sources_doc(op: TransformOperation) -> TransformOperation {
+	op.id("listIssueSourceBuilds")
+		.summary("Test builds that can go out again from an issue")
+		.description(
+			"Builds already sent on the issue's linked tickets, or on tickets of \
+			 incidents filed against it, that aren't bad, released or expired. One \
+			 row per file (the newest), newest first, 50 at a time; pass \
+			 `next_cursor` back as `cursor` for more. Items have the shape of \
+			 `listSupportTestBuilds` rows. Builds on `appeal` tickets are left out \
+			 unless the caller has `VIEW_REPORTS`. Needs `SUPPORT_DEV` as a \
+			 maintainer of the issue's project, like sending a test build."
+		)
+		.tag("issues")
+}
+
+pub(super) async fn sources(
+	State(state): State<ApiState>,
+	StaffGate(staff): SendGate,
+	Path(path): Path<IssuePath>,
+	Query(query): Query<SourceQuery>
+) -> SupportResult<Json<SourceBuilds>> {
+	let db = &state.database;
+	let viewer = Viewer::of(db, &staff).await?;
+	let row = visible_row(&state, &viewer, path.id).await?;
+	let project = project_of(db, row.project_id).await?;
+	may_send(&staff, &viewer, project.as_ref(), SendKind::TestBuild)?;
+	let project_id = project.map(|project| project.id).ok_or(SupportError::NotFound)?;
+	let tickets = linked_ticket_ids(db, path.id).await?;
+	if tickets.is_empty() {
+		return Ok(Json(SourceBuilds {
+			items: Vec::new(),
+			next_cursor: None
+		}));
+	}
+	let mut ids: Vec<Uuid> = SourceRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		SOURCE_BUILDS_SQL,
+		[
+			tickets.into(),
+			project_id.into(),
+			staff.sees_appeals().into(),
+			query.cursor.into(),
+			(SOURCE_PAGE + 1).into()
+		]
+	))
+	.all(db)
+	.await?
+	.into_iter()
+	.map(|row| row.id)
+	.collect();
+	let more = ids.len() > SOURCE_PAGE as usize;
+	ids.truncate(SOURCE_PAGE as usize);
+	let next_cursor = more.then(|| ids.last().copied()).flatten();
+	let mut builds = SupportTestBuilds::find()
+		.filter(support_test_builds::Column::Id.is_in(ids))
+		.all(db)
+		.await?;
+	builds.sort_by(|a, b| b.id.cmp(&a.id));
+	let ticket_ids: Vec<Uuid> = builds.iter().map(|build| build.ticket_id).collect();
+	let items = list_views(&state, &staff, builds).await?;
+	read_log::panel_read(
+		db,
+		&staff,
+		"GET /admin/issues/{id}/source-builds",
+		Reach::Many,
+		ticket_ids
+	)
+	.await;
+	Ok(Json(SourceBuilds { items, next_cursor }))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1405,4 +1525,50 @@ pub(super) async fn retry(
 	.await?;
 	tracing::info!(by = staff.user.id, issue_id = %path.id, send_id = %path.send_id, ticket_id = %ticket.id, "Retried a send to a linked ticket");
 	Ok(Json(result))
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub(in crate::api) struct BatchIssue {
+	id: Uuid,
+	repo: String,
+	number: i32
+}
+
+#[derive(Debug, FromQueryResult)]
+struct BatchIssueRow {
+	batch_id: Uuid,
+	id: Uuid,
+	repo: String,
+	number: i32
+}
+
+pub(in crate::api) async fn batch_issues(
+	state: &ApiState,
+	staff: &SupportStaff,
+	batch_ids: Vec<Uuid>
+) -> SupportResult<HashMap<Uuid, BatchIssue>> {
+	if batch_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let db = &state.database;
+	let viewer = Viewer::of(db, staff).await?;
+	let mut sql = Sql::default();
+	let batches = sql.bind(batch_ids);
+	let visible = sql.visible(&viewer);
+	let text = format!(
+		"{BATCH_ISSUES_SQL}{batches}) AND {visible} ORDER BY s.test_build_batch_id, \
+		 s.created_at"
+	);
+	Ok(BatchIssueRow::find_by_statement(sql.statement(&text))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|row| {
+			(row.batch_id, BatchIssue {
+				id: row.id,
+				repo: row.repo,
+				number: row.number
+			})
+		})
+		.collect())
 }

@@ -1109,6 +1109,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			get_with(fingerprints::picks, fingerprints::picks_doc)
 		)
 		.api_route(
+			"/admin/issues/{id}/source-builds",
+			get_with(send::sources, send::sources_doc)
+		)
+		.api_route(
 			"/admin/issues/{id}/send-to-tickets/preview",
 			post_with(send::preview, send::preview_doc)
 		)
