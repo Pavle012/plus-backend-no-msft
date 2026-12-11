@@ -17,6 +17,7 @@ pub(crate) const ROLE_POWERED: &str = "role_powered";
 pub(crate) const API_TOKEN: &str = "api_token";
 pub(crate) const SETTINGS: &str = "settings";
 pub(crate) const BULK_REVOKE: &str = "bulk_revoke";
+pub(crate) const FULL_ACCESS: &str = "full_access";
 
 pub(crate) const POWERFUL: u64 =
 	perm::ADMINISTRATOR | perm::MANAGE_ROLES | perm::MANAGE_API_TOKENS;
@@ -167,6 +168,10 @@ pub(crate) fn describe(data: &Value) -> String {
 			count("grants"),
 			count("players")
 		),
+		Some(FULL_ACCESS) => match text("client") {
+			Some(client) => format!("{who} gave {client} full access again."),
+			None => format!("{who} gave an MCP client full access again.")
+		},
 		_ => format!("{who} made a change that needs a look.")
 	};
 	match (text("via"), text("client_name")) {

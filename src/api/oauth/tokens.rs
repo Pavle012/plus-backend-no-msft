@@ -30,6 +30,7 @@ use sea_orm::{
 	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -50,6 +51,8 @@ use super::{
 };
 use crate::api::{
 	ApiState,
+	admin_alerts,
+	admin_audit::{self, HighRisk},
 	error_response,
 	mcp::limits::{ClientLimits, LimitsError},
 	permissions::{RequirePlayer, roles_of, union}
@@ -575,6 +578,16 @@ pub(super) async fn update_limits(
 			full = limits.is_none(),
 			"an MCP client's limits were widened"
 		);
+		if limits.is_none() {
+			admin_audit::note_alert(HighRisk {
+				action: admin_alerts::FULL_ACCESS,
+				object: format!("oauth_grant:{}", grant.id),
+				details: json!({
+					"grant_id": grant.id,
+					"client": client.name,
+				})
+			});
+		}
 	}
 	Ok(Json(GrantView::new(grant, client)))
 }
