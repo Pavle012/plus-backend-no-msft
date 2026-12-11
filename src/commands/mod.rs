@@ -387,6 +387,38 @@ pub(crate) struct ServeArgs {
 	)]
 	pub(crate) github_webhook_secret: Secret,
 	#[bpaf(
+		long("github-api-url"),
+		env("GITHUB_API_URL"),
+		fallback(String::from("https://api.github.com"))
+	)]
+	pub(crate) github_api_url: String,
+	#[bpaf(
+		long("github-web-url"),
+		env("GITHUB_WEB_URL"),
+		fallback(String::from("https://github.com"))
+	)]
+	pub(crate) github_web_url: String,
+	#[bpaf(
+		long("github-app-client-id"),
+		env("GITHUB_APP_CLIENT_ID"),
+		fallback(String::new())
+	)]
+	pub(crate) github_app_client_id: String,
+	#[bpaf(
+		long("github-app-client-secret"),
+		env("GITHUB_APP_CLIENT_SECRET"),
+		argument::<String>("SECRET"),
+		map(Secret),
+		fallback(Secret::default())
+	)]
+	pub(crate) github_app_client_secret: Secret,
+	#[bpaf(
+		long("issue-tracker-anthropic-url"),
+		env("ISSUE_TRACKER_ANTHROPIC_URL"),
+		fallback(String::from("https://api.anthropic.com"))
+	)]
+	pub(crate) issue_tracker_anthropic_url: String,
+	#[bpaf(
 		long("support-vapid-public-key"),
 		env("SUPPORT_VAPID_PUBLIC_KEY"),
 		fallback(String::new())
