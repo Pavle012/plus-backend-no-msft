@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		admin_alerts,
 		permissions::{Caller, Require, has, perm}
 	},
 	store::{pricing::normalise_code, subscriptions::will_renew}
@@ -174,6 +175,10 @@ fn impact_doc(op: TransformOperation) -> TransformOperation {
 			 touches, discoveries a set delete wipes, claims and redemptions on an \
 			 event or gift code, uses of a discount or creator code, members of a role \
 			 and the permissions they lose, and a subscription's plan and renewal date. \
+			 A bulk revoke also counts grants per cosmetic (`per_cosmetic`) and says \
+			 whether it will alert admins (`alerts_admins`); a role delete counts, per \
+			 permission, how many members lose it and how many keep it from another \
+			 role (`per_permission`). \
 			 `operation_id` is the action's operation ID (or its MCP tool name) and \
 			 `input` is the action's input as its MCP tool takes it: path parameters by \
 			 name and the request body under `body`. `prompt` is the confirm question \
@@ -203,7 +208,24 @@ async fn impact(
 			Caller::Key { .. } => ImpactError::TokenDenied
 		});
 	}
-	Ok(Json(assess(&state.database, op, &request.input).await?))
+	let mut impact = assess(&state.database, op, &request.input).await?;
+	if op == "revokeAdminGrantBulk" {
+		let count = |key: &str| {
+			impact
+				.counts
+				.get(key)
+				.and_then(Value::as_u64)
+				.and_then(|count| usize::try_from(count).ok())
+				.unwrap_or_default()
+		};
+		let alerts = admin_alerts::large_revoke(
+			&state.settings.get().admin.alerts,
+			count("players"),
+			count("items")
+		);
+		impact.counts.insert("alerts_admins".to_owned(), json!(alerts));
+	}
+	Ok(Json(impact))
 }
 
 fn check(given: &str) -> Option<(&'static str, Gate)> {
@@ -541,9 +563,27 @@ async fn revoke_bulk(
 			 JOIN \"user\" u ON u.id = o.player_id WHERE u.minecraft_uuid = ANY($1) AND \
 			 o.cosmetic_id IN ({EXPANDED})"
 		),
-		vec![listed.into(), cosmetic_ids.into()]
+		vec![listed.clone().into(), cosmetic_ids.clone().into()]
 	)
 	.await?;
+	let per_cosmetic: Vec<Value> = CosmeticGrants::find_by_statement(
+		Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"SELECT l.id, COALESCE(g.name, c.name) AS name, COUNT(o.player_id)::bigint AS \
+			 grants FROM (SELECT DISTINCT unnest($2::int4[]) AS id) l JOIN cosmetic c ON \
+			 c.id = l.id LEFT JOIN cosmetic_group g ON g.id = c.group_id LEFT JOIN cosmetic \
+			 e ON e.id = c.id OR (c.group_id IS NOT NULL AND e.group_id = c.group_id) LEFT \
+			 JOIN player_owned_cosmetic o ON o.cosmetic_id = e.id AND o.player_id IN \
+			 (SELECT id FROM \"user\" WHERE minecraft_uuid = ANY($1)) GROUP BY l.id, g.name, \
+			 c.name ORDER BY l.id",
+			[listed.into(), cosmetic_ids.into()]
+		)
+	)
+	.all(db)
+	.await?
+	.into_iter()
+	.map(|row| json!({ "id": row.id, "name": row.name, "grants": row.grants }))
+	.collect();
 	Ok(found(
 		format!(
 			"Remove {} from {}? That takes {} away in all.",
@@ -555,7 +595,8 @@ async fn revoke_bulk(
 			"cosmetics": cosmetics,
 			"players_listed": listed_count,
 			"players": owners,
-			"items": items
+			"items": items,
+			"per_cosmetic": per_cosmetic
 		})
 	))
 }
@@ -848,6 +889,13 @@ struct Member {
 	others: i64
 }
 
+#[derive(Debug, FromQueryResult)]
+struct CosmeticGrants {
+	id: i32,
+	name: Option<String>,
+	grants: i64
+}
+
 fn role_bits(raw: i64) -> u64 { u64::from_ne_bytes(raw.to_ne_bytes()) }
 
 async fn role_permissions(
@@ -871,6 +919,10 @@ async fn delete_role(
 	let Some(bits) = role_permissions(db, id).await? else {
 		return Ok(None);
 	};
+	let name = row(db, "SELECT name FROM role WHERE id = $1", vec![id.into()])
+		.await?
+		.map(|row| row.try_get_by_index::<String>(0))
+		.transpose()?;
 	let members = Member::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		"SELECT COALESCE(bit_or(r.permissions), 0)::bigint AS others FROM user_role m \
@@ -886,21 +938,69 @@ async fn delete_role(
 		.fold(0, |all, bits| all | bits);
 	let names = permission_names(lost);
 	let count = i64::try_from(members.len()).unwrap_or(i64::MAX);
-	let prompt = if names.is_empty() {
-		format!(
-			"Delete this role? {} hold it, and none of them lose a permission.",
-			plural(count, "member", "members")
-		)
-	} else {
-		format!(
-			"Delete this role? {} hold it and lose {}.",
-			plural(count, "member", "members"),
+	let losses: Vec<(&str, i64)> = PERMISSION_NAMES
+		.iter()
+		.filter(|(bit, _)| bits & bit != 0)
+		.map(|(bit, permission)| {
+			let lose = members
+				.iter()
+				.filter(|member| lost_bits(bits, role_bits(member.others)) & bit != 0)
+				.count();
+			(*permission, i64::try_from(lose).unwrap_or(i64::MAX))
+		})
+		.collect();
+	let per_permission: Vec<Value> = losses
+		.iter()
+		.map(|(permission, lose)| {
+			json!({ "permission": permission, "lose": lose, "keep": count - lose })
+		})
+		.collect();
+	let role = name
+		.as_deref()
+		.map_or_else(|| "this role".to_owned(), |name| format!("the {name} role"));
+	let holders = format!(
+		"{} {}",
+		plural(count, "member", "members"),
+		if count == 1 { "holds" } else { "hold" }
+	);
+	let mut groups: Vec<i64> = losses
+		.iter()
+		.map(|(_, lose)| *lose)
+		.filter(|lose| *lose > 0)
+		.collect();
+	groups.sort_unstable_by(|a, b| b.cmp(a));
+	groups.dedup();
+	let prompt = match groups.as_slice() {
+		[] => format!("Delete {role}? {holders} it. Nobody loses a permission."),
+		[lose] if *lose == count => format!(
+			"Delete {role}? {holders} it and {} {}.",
+			if count == 1 { "loses" } else { "lose" },
 			listed(&names)
-		)
+		),
+		_ => {
+			let sentences: Vec<String> = groups
+				.iter()
+				.map(|group| {
+					let lost: Vec<&str> = losses
+						.iter()
+						.filter(|(_, lose)| lose == group)
+						.map(|(permission, _)| *permission)
+						.collect();
+					let verb = if *group == 1 { "loses" } else { "lose" };
+					format!("{group} {verb} {}.", listed(&lost))
+				})
+				.collect();
+			format!("Delete {role}? {holders} it. {}", sentences.join(" "))
+		}
 	};
 	Ok(found(
 		prompt,
-		json!({ "members": count, "lost_permissions": names })
+		json!({
+			"role": name,
+			"members": count,
+			"lost_permissions": names,
+			"per_permission": per_permission
+		})
 	))
 }
 
