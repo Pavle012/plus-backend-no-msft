@@ -6,6 +6,7 @@ mod discounts;
 mod events;
 mod grants;
 mod hello;
+mod impact;
 mod impersonate;
 mod listings;
 mod oneclient;
@@ -26,6 +27,7 @@ pub(super) use events::{
 	GIFT_CODES_SKIPPED_HEADER, resume_gift_code_generation, spawn_gift_code_revoke_sweeper,
 };
 pub(super) use audit::index_actions;
+pub(super) use impact::{Impact, assess};
 pub(super) use paynow::spawn_expiry_sweeper;
 
 use aide::axum::ApiRouter;
@@ -61,5 +63,6 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(hello::router())
 		.merge(tokens::router())
 		.merge(audit::router())
+		.merge(impact::router())
 		.merge(analytics::setup_router().await)
 }
