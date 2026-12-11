@@ -21,7 +21,11 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	v0::groups::{GroupError, OwnPlayer, find_user_by_uuid, is_special, load_group, member_cap, member_ids, messages::notify_other_members, require_membership},
+	v0::groups::{
+		GroupError, OwnPlayer, check_group_name, find_user_by_uuid, is_special,
+		load_group, member_cap, member_ids, messages::notify_other_members,
+		require_membership,
+	},
 	v0::social::is_blocked_either_way,
 	v0::websocket::structs::ClientBoundPacket,
 };
@@ -84,6 +88,7 @@ async fn rename(
 	if name.is_empty() || name.chars().count() > MAX_GROUP_NAME_LENGTH {
 		return Err(GroupError::InvalidName);
 	}
+	check_group_name(&state, name)?;
 
 	require_membership(&state, id, player.id).await?;
 	let group = load_group(&state, id).await?;

@@ -11,8 +11,10 @@ use serde::Serialize;
 
 use crate::api::{
 	ApiState,
+	message_privacy::seal,
 	v0::groups::{
 		ChatPlayer, GroupError, find_user_by_uuid, special_chat_cooldown_target, special_chat_cooldown_until,
+		unread::push_for_group,
 	},
 	v0::social::is_blocked_either_way,
 	v0::websocket::{send_to_owner, structs::ClientBoundPacket},
@@ -225,7 +227,7 @@ async fn status(
 		let message = GroupMessages::insert(group_messages::ActiveModel {
 			group_id: Set(group.id),
 			sender_id: Set(sender.id),
-			content: Set(opening_message.to_string()),
+			content: Set(seal(&state, opening_message)),
 			sent_at: ActiveValue::NotSet,
 			edited_at: Set(None),
 			deleted_at: Set(None),
@@ -235,14 +237,18 @@ async fn status(
 		.exec_with_returning(&state.database)
 		.await
 		.map_err(GroupError::from)?;
+		push_for_group(&state, group.id);
 
-		send_to_owner(&state, player.minecraft_uuid, || ClientBoundPacket::GroupMessageReceived {
-			group_id: group.id,
-			message_id: message.id,
-			sender: sender.minecraft_uuid,
-			content: message.content.clone(),
-			session_invite_id: None,
-			session_invite_status: None,
+		send_to_owner(&state, player.minecraft_uuid, || {
+			ClientBoundPacket::GroupMessageReceived {
+				group_id: group.id,
+				message_id: message.id,
+				sender: sender.minecraft_uuid,
+				content: opening_message.to_owned(),
+				sent_at: message.sent_at,
+				session_invite_id: None,
+				session_invite_status: None,
+			}
 		})
 		.await;
 	}

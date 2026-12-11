@@ -1,6 +1,7 @@
 mod create;
 mod members;
 pub(crate) mod messages;
+pub(crate) mod unread;
 
 pub(crate) use create::get_or_create_dm_group;
 
@@ -19,6 +20,7 @@ use uuid::Uuid;
 use crate::api::{
 	ApiState,
 	permissions::{self, perm},
+	text_filter,
 	v0::account::{AuthenticatedPlayer, TokenAccess},
 };
 
@@ -172,10 +174,14 @@ pub enum GroupError {
 	PlayerMissing,
 	#[error("You cannot perform this action on yourself")]
 	SelfTarget,
-	#[error("That player is blocked, or has blocked you")]
+	#[error("Couldn't do that with this player.")]
 	Blocked,
 	#[error("You must be friends with a player to start a direct message")]
 	NotFriends,
+	#[error("You're not friends with this player anymore.")]
+	NoLongerFriends,
+	#[error("You can't message this player anymore.")]
+	AccountUnavailable,
 	#[error("No such group")]
 	GroupMissing,
 	#[error("You are not a member of that group")]
@@ -198,6 +204,8 @@ pub enum GroupError {
 	MessageMissing,
 	#[error("Group names must be between 1 and 64 characters")]
 	InvalidName,
+	#[error("That group name isn't allowed. Try another one.")]
+	NameNotAllowed,
 	#[error("Message content must be between 1 and {0} characters")]
 	InvalidContent(usize),
 	#[error("You may only edit or delete your own messages")]
@@ -213,12 +221,32 @@ pub enum GroupError {
 	NotSpecialChatGroup,
 	#[error("Only Special Chat accounts may convert this group")]
 	NotSpecialChatAccount,
+	#[error("You can only edit a message for {0} min after sending it.")]
+	EditWindowClosed(u64),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 }
 
 impl IntoResponse for GroupError {
 	fn into_response(self) -> axum::response::Response {
+		if let Self::EditWindowClosed(minutes) = self {
+			let body = serde_json::json!({
+				"error": "edit_window_closed",
+				"message": self.to_string(),
+				"window_minutes": minutes,
+			});
+			return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+		}
+		let code = match self {
+			Self::Blocked => Some("unavailable"),
+			Self::NoLongerFriends => Some("not_friends"),
+			Self::AccountUnavailable => Some("account_unavailable"),
+			_ => None,
+		};
+		if let Some(code) = code {
+			let body = serde_json::json!({ "error": code, "message": self.to_string() });
+			return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+		}
 		crate::api::error_response(
 			match self {
 				Self::PlayerMissing | Self::GroupMissing | Self::MessageMissing => {
@@ -227,14 +255,19 @@ impl IntoResponse for GroupError {
 				Self::SelfTarget
 				| Self::Blocked
 				| Self::NotFriends
+				| Self::NoLongerFriends
+				| Self::AccountUnavailable
 				| Self::DmImmutable
 				| Self::SpecialChatImmutable
 				| Self::PartyManaged
 				| Self::GroupFull
 				| Self::AlreadyMember
 				| Self::NotSpecialChatGroup
-				| Self::NotSpecialChatAccount => StatusCode::CONFLICT,
-				Self::InvalidContent(_) | Self::InvalidName => StatusCode::BAD_REQUEST,
+				| Self::NotSpecialChatAccount
+				| Self::EditWindowClosed(_) => StatusCode::CONFLICT,
+				Self::InvalidContent(_) | Self::InvalidName | Self::NameNotAllowed => {
+					StatusCode::BAD_REQUEST
+				}
 				Self::NotAMember | Self::NotOwner | Self::MessageForbidden => {
 					StatusCode::FORBIDDEN
 				}
@@ -246,6 +279,11 @@ impl IntoResponse for GroupError {
 			self,
 		)
 	}
+}
+
+pub(super) fn check_group_name(state: &ApiState, name: &str) -> Result<(), GroupError> {
+	text_filter::check(&state.settings.get().text_filter, name)
+		.map_err(|_| GroupError::NameNotAllowed)
 }
 
 pub(crate) async fn find_user_by_uuid(
@@ -437,6 +475,8 @@ pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.merge(create::v1_router())
 		.merge(members::v1_router())
+		.merge(messages::v1_router())
+		.merge(unread::v1_router())
 }
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {
