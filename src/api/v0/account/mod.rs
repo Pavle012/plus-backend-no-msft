@@ -113,6 +113,8 @@ const ACCESS_CLAIM: &str = "access";
 /// Unix seconds of the Mojang login a token descends from. Only `/login`
 /// stamps it, so only its tokens (and their refreshes) can be refreshed.
 const AUTH_TIME_CLAIM: &str = "auth_time";
+const STAFF_CLAIM: &str = "staff";
+const STAFF_TOKEN_CLAIM: &str = "staff_token";
 
 /// What a token was minted for. Permission-gated endpoints only take
 /// `Dashboard` tokens, so a token the game or a launcher holds (or that a mod
@@ -255,6 +257,35 @@ pub(crate) fn mint_token(
 	access: TokenAccess,
 	authenticated_at: Option<DateTime<Utc>>,
 ) -> Result<String, pasetors::errors::Error> {
+	mint_with_staff(state, uuid, is_game_client, ttl, access, authenticated_at, None)
+}
+
+pub(crate) fn mint_special_chat_token(
+	state: &ApiState,
+	uuid: Uuid,
+	ttl: std::time::Duration,
+	staff: Actor,
+) -> Result<String, pasetors::errors::Error> {
+	mint_with_staff(
+		state,
+		uuid,
+		false,
+		ttl,
+		TokenAccess::SpecialChat,
+		None,
+		Some(staff),
+	)
+}
+
+fn mint_with_staff(
+	state: &ApiState,
+	uuid: Uuid,
+	is_game_client: bool,
+	ttl: std::time::Duration,
+	access: TokenAccess,
+	authenticated_at: Option<DateTime<Utc>>,
+	staff: Option<Actor>,
+) -> Result<String, pasetors::errors::Error> {
 	let mut claims = Claims::new()?;
 	claims.set_expires_in(&ttl)?;
 	claims.subject(&uuid.as_hyphenated().to_string())?;
@@ -264,6 +295,11 @@ pub(crate) fn mint_token(
 	}
 	if let Some(authenticated_at) = authenticated_at {
 		claims.add_additional(AUTH_TIME_CLAIM, authenticated_at.timestamp())?;
+	}
+	match staff {
+		Some(Actor::Player(id)) => claims.add_additional(STAFF_CLAIM, id)?,
+		Some(Actor::Token(id)) => claims.add_additional(STAFF_TOKEN_CLAIM, id)?,
+		None => {}
 	}
 
 	local::encrypt(&state.paseto_key, &claims, None, PASETO_IMPLICIT_ASSERT)
@@ -356,6 +392,36 @@ impl FromRequestParts<ApiState> for TokenAccess {
 	) -> Result<Self, Self::Rejection> {
 		Ok(Self::from_claims(
 			&token_claims(parts, state).map_err(IntoResponse::into_response)?,
+		))
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenStaff(pub Option<Actor>);
+
+impl OperationInput for TokenStaff {}
+
+impl FromRequestParts<ApiState> for TokenStaff {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		if TokenAccess::from_claims(&claims) != TokenAccess::SpecialChat {
+			return Ok(Self(None));
+		}
+		let id = |claim: &str| {
+			claims
+				.get_claim(claim)
+				.and_then(serde_json::Value::as_i64)
+				.and_then(|id| i32::try_from(id).ok())
+		};
+		Ok(Self(
+			id(STAFF_CLAIM)
+				.map(Actor::Player)
+				.or_else(|| id(STAFF_TOKEN_CLAIM).map(Actor::Token)),
 		))
 	}
 }
