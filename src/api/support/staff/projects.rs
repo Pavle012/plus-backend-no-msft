@@ -60,6 +60,15 @@ pub(super) type ProjectReadGate = StaffGate<
 			| perm::MANAGE_SUPPORT_RULES
 	}
 >;
+type ProjectListGate = StaffGate<
+	{
+		perm::VIEW_SUPPORT
+			| perm::MANAGE_SUPPORT
+			| perm::SUPPORT_DEV
+			| perm::MANAGE_SUPPORT_RULES
+			| perm::MANAGE_ISSUES
+	}
+>;
 pub(super) type ProjectWriteGate = StaffGate<{ perm::MANAGE_SUPPORT_RULES }>;
 
 const MAX_SLUG: usize = 64;
@@ -599,14 +608,14 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 `github` says whether GitHub works: `ok` is false while the app isn't \
 			 configured or calls have failed for 10 minutes, and `last_success_at` is \
 			 the last call that worked. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, \
-			 `SUPPORT_DEV` or `MANAGE_SUPPORT_RULES`."
+			 `SUPPORT_DEV`, `MANAGE_SUPPORT_RULES` or `MANAGE_ISSUES`."
 		)
 		.tag("support")
 }
 
 pub(super) async fn list(
 	State(state): State<ApiState>,
-	_staff: ProjectReadGate
+	_staff: ProjectListGate
 ) -> SupportResult<Json<ProjectPage>> {
 	let projects = SupportProjects::find()
 		.order_by_asc(support_projects::Column::Name)
