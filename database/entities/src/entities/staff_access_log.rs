@@ -1,4 +1,4 @@
-use super::sea_orm_active_enums::StaffAccessScope;
+use super::sea_orm_active_enums::{ImpersonationMode, StaffAccessScope};
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
@@ -15,6 +15,10 @@ pub struct Model {
 	pub message_id: Option<i64>,
 	pub report_id: Option<i32>,
 	pub created_at: DateTimeWithTimeZone,
+	pub impersonation_id: Option<Uuid>,
+	pub mode: Option<ImpersonationMode>,
+	pub full_reason: Option<String>,
+	pub ended_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

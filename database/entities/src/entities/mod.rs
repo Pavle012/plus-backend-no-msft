@@ -122,6 +122,7 @@ pub mod session_invites;
 pub mod social_settings;
 pub mod special_chat_cooldowns;
 pub mod staff_access_log;
+pub mod staff_impersonations;
 pub mod staff_github_links;
 pub mod subscription;
 pub mod support_agent_keys;

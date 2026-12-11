@@ -8,9 +8,12 @@ use axum::{
 	Json,
 	extract::{Query, State},
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
-	api_token, prelude::*, sea_orm_active_enums::StaffAccessScope, staff_access_log, user,
+	api_token,
+	prelude::*,
+	sea_orm_active_enums::{ImpersonationMode, StaffAccessScope},
+	staff_access_log, staff_impersonations, user,
 };
 use schemars::JsonSchema;
 use sea_orm::{
@@ -46,6 +49,9 @@ pub(crate) struct Access {
 	pub(crate) group_id: Option<i32>,
 	pub(crate) message_id: Option<i64>,
 	pub(crate) report_id: Option<i32>,
+	pub(crate) impersonation_id: Option<Uuid>,
+	pub(crate) mode: Option<ImpersonationMode>,
+	pub(crate) full_reason: Option<String>,
 }
 
 impl Access {
@@ -79,6 +85,10 @@ pub(crate) async fn record(
 		message_id: Set(access.message_id),
 		report_id: Set(access.report_id),
 		created_at: NotSet,
+		impersonation_id: Set(access.impersonation_id),
+		mode: Set(access.mode),
+		full_reason: Set(access.full_reason),
+		ended_at: NotSet,
 	})
 	.exec_without_returning(db)
 	.await?;
@@ -106,6 +116,10 @@ struct AccessEntry {
 	group_id: Option<i32>,
 	message_id: Option<i64>,
 	report_id: Option<i32>,
+	impersonation_id: Option<Uuid>,
+	mode: Option<ImpersonationMode>,
+	full_reason: Option<String>,
+	ended_at: Option<DateTime<FixedOffset>>,
 	at: DateTime<FixedOffset>,
 }
 
@@ -116,8 +130,9 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 			"Newest first. Each row is one impersonation, one message history view or \
 			 one report view, with who did it (a dashboard player or an API token), the \
 			 player it concerned and the reason given. Report views carry the report \
-			 instead of a reason. Filter by `staff`, `target` or `scope`. Requires \
-			 `ADMINISTRATOR`.",
+			 instead of a reason. Impersonations also carry their mode, the separate \
+			 reason for full mode and when they ended. Filter by `staff`, `target` or \
+			 `scope`. Requires `ADMINISTRATOR`.",
 		)
 		.tag("moderation")
 }
@@ -199,6 +214,25 @@ async fn list(
 			.map(|token| (token.id, token.label))
 			.collect()
 	};
+	let sign_in_ids: HashSet<Uuid> =
+		rows.iter().filter_map(|row| row.impersonation_id).collect();
+	let now = Utc::now();
+	let sign_ins_ended: HashMap<Uuid, DateTime<FixedOffset>> = if sign_in_ids.is_empty() {
+		HashMap::new()
+	} else {
+		StaffImpersonations::find()
+			.filter(staff_impersonations::Column::Id.is_in(sign_in_ids))
+			.all(&state.database)
+			.await?
+			.into_iter()
+			.filter_map(|sign_in| {
+				let ended_at = sign_in
+					.ended_at
+					.or((sign_in.expires_at <= now).then_some(sign_in.expires_at))?;
+				Some((sign_in.id, ended_at))
+			})
+			.collect()
+	};
 
 	let items = rows
 		.into_iter()
@@ -212,6 +246,12 @@ async fn list(
 			group_id: row.group_id,
 			message_id: row.message_id,
 			report_id: row.report_id,
+			impersonation_id: row.impersonation_id,
+			mode: row.mode,
+			full_reason: row.full_reason,
+			ended_at: row.ended_at.or_else(|| {
+				row.impersonation_id.and_then(|id| sign_ins_ended.get(&id).copied())
+			}),
 			at: row.created_at,
 		})
 		.collect();

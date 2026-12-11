@@ -40,6 +40,9 @@ pub struct RealtimeState {
 	pub delegate_listeners: Arc<
 		RwLock<HashMap<Uuid, HashMap<ConnectionId, mpsc::UnboundedSender<ClientBoundPacket>>>>,
 	>,
+	pub impersonation_listeners: Arc<
+		RwLock<HashMap<Uuid, HashMap<ConnectionId, mpsc::UnboundedSender<ClientBoundPacket>>>>,
+	>,
 	pub playtime: PlaytimeSessions,
 	pub shared_emotes: Arc<RwLock<SharedEmoteRequests>>,
 	pub emote_transitions: Arc<Mutex<()>>,

@@ -135,6 +135,7 @@ pub struct GroupMessage {
 	session_invite: Option<SessionInviteInfo>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	sent_by: Option<SentBy>,
+	sent_by_staff: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -274,7 +275,9 @@ pub(crate) async fn notify_members(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn list(
 	State(state): State<ApiState>,
-	ChatPlayer { player, actual_id }: ChatPlayer,
+	ChatPlayer {
+		player, actual_id, ..
+	}: ChatPlayer,
 	access: TokenAccess,
 	Path(id): Path<i32>,
 	Query(query): Query<HistoryQuery>,
@@ -286,7 +289,9 @@ async fn list(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn history(
 	State(state): State<ApiState>,
-	ChatPlayer { player, actual_id }: ChatPlayer,
+	ChatPlayer {
+		player, actual_id, ..
+	}: ChatPlayer,
 	access: TokenAccess,
 	Path(id): Path<i32>,
 	Query(query): Query<HistoryQuery>,
@@ -409,6 +414,7 @@ async fn load_history(
 				deleted_by: row.deleted_by,
 				session_invite,
 				sent_by,
+				sent_by_staff: row.impersonation_id.is_some(),
 			})
 		})
 		.collect())
@@ -416,13 +422,15 @@ async fn load_history(
 
 /// Persists a message and pushes it to every member and delegate except
 /// `sent_by_id` (or `sender` when sent directly).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver(
 	state: &ApiState,
 	group: &entities::groups::Model,
 	sender: &entities::user::Model,
 	sent_by_id: Option<i32>,
 	sent_by_token_id: Option<i32>,
-	exclude: i32,
+	exclude: Option<i32>,
+	impersonation_id: Option<Uuid>,
 	content: &str,
 	idempotency_key: Option<Uuid>,
 ) -> Result<entities::group_messages::Model, sea_orm::DbErr> {
@@ -440,6 +448,7 @@ pub(crate) async fn deliver(
 		edited_at: Set(None),
 		deleted_at: Set(None),
 		idempotency_key: Set(idempotency_key),
+		impersonation_id: Set(impersonation_id),
 		..Default::default()
 	})
 	.exec_with_returning(&txn)
@@ -448,7 +457,7 @@ pub(crate) async fn deliver(
 	message.content = content.to_owned();
 	push_for_group(state, group_id);
 
-	notify_other_members(state, group_id, exclude, || {
+	notify_members(state, group_id, exclude, || {
 		ClientBoundPacket::GroupMessageReceived {
 			group_id,
 			message_id: message.id,
@@ -457,6 +466,7 @@ pub(crate) async fn deliver(
 			sent_at: message.sent_at,
 			session_invite_id: None,
 			session_invite_status: None,
+			sent_by_staff: impersonation_id.is_some(),
 		}
 	})
 	.await?;
@@ -467,7 +477,11 @@ pub(crate) async fn deliver(
 #[tracing::instrument(level = "debug", skip(state, body))]
 async fn send(
 	State(state): State<ApiState>,
-	ChatPlayer { player, actual_id }: ChatPlayer,
+	ChatPlayer {
+		player,
+		actual_id,
+		impersonation,
+	}: ChatPlayer,
 	TokenStaff(staff): TokenStaff,
 	Path(id): Path<i32>,
 	Json(body): Json<SendMessageRequest>,
@@ -521,6 +535,7 @@ async fn send(
 				deleted_by: existing.deleted_by,
 				session_invite: None,
 				sent_by: None,
+				sent_by_staff: existing.impersonation_id.is_some(),
 			}),
 		));
 	}
@@ -537,7 +552,8 @@ async fn send(
 		&player,
 		staff_user.or((actual_id != player.id).then_some(actual_id)),
 		staff_token,
-		actual_id,
+		(impersonation.is_none() && actual_id != player.id).then_some(actual_id),
+		impersonation,
 		content,
 		body.idempotency_key,
 	)
@@ -555,6 +571,7 @@ async fn send(
 			deleted_by: None,
 			session_invite: None,
 			sent_by: None,
+			sent_by_staff: impersonation.is_some(),
 		}),
 	))
 }
@@ -591,7 +608,11 @@ async fn load_own_message(
 #[tracing::instrument(level = "debug", skip(state, body))]
 async fn edit(
 	State(state): State<ApiState>,
-	ChatPlayer { player, actual_id }: ChatPlayer,
+	ChatPlayer {
+		player,
+		actual_id,
+		impersonation,
+	}: ChatPlayer,
 	Path((id, message_id)): Path<(i32, i64)>,
 	Json(body): Json<EditMessageRequest>,
 ) -> Result<Json<GroupMessage>, GroupError> {
@@ -644,7 +665,8 @@ async fn edit(
 	txn.commit().await?;
 	message.content = content.to_owned();
 
-	notify_other_members(&state, id, actual_id, || ClientBoundPacket::GroupMessageEdited {
+	let exclude = (impersonation.is_none() && actual_id != player.id).then_some(actual_id);
+	notify_members(&state, id, exclude, || ClientBoundPacket::GroupMessageEdited {
 		group_id: id,
 		message_id: message.id,
 		content: message.content.clone(),
@@ -662,6 +684,7 @@ async fn edit(
 		deleted_by: None,
 		session_invite: load_invite_info(&state, session_invite_id).await?,
 		sent_by: None,
+		sent_by_staff: message.impersonation_id.is_some(),
 	}))
 }
 
@@ -783,10 +806,17 @@ async fn blank_deleted_content(state: &ApiState) -> Result<(), DbErr> {
 #[tracing::instrument(level = "debug", skip(state))]
 async fn mark_read(
 	State(state): State<ApiState>,
-	ChatPlayer { player, .. }: ChatPlayer,
+	ChatPlayer {
+		player,
+		impersonation,
+		..
+	}: ChatPlayer,
 	Path((id, message_id)): Path<(i32, i64)>,
 ) -> Result<StatusCode, GroupError> {
 	require_membership(&state, id, player.id).await?;
+	if impersonation.is_some() {
+		return Ok(StatusCode::NO_CONTENT);
+	}
 
 	// Clients may send an id that doesn't correspond to a real row (e.g. a client-local optimistic/
 	// pending message id used before the server has acked a send). last_read_message_id has a FK to

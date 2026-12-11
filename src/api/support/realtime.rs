@@ -45,7 +45,7 @@ use crate::api::{
 	support::{player::SupportClient, tickets},
 	v0::{
 		account::{ClientKind, TokenAccess},
-		websocket::structs::ClientBoundPacket
+		websocket::{send_to_impersonations, structs::ClientBoundPacket}
 	}
 };
 
@@ -250,6 +250,10 @@ async fn send(
 		if wanted && connection.access == TokenAccess::Player {
 			delivered |= connection.tx.send(make()).is_ok();
 		}
+	}
+	drop(connections);
+	if target == Target::Any {
+		send_to_impersonations(&state.realtime, owner, make).await;
 	}
 	delivered
 }

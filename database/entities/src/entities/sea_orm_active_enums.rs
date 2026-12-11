@@ -1585,3 +1585,45 @@ pub enum GroupAddsFrom {
 	#[sea_orm(string_value = "nobody")]
 	Nobody,
 }
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "impersonation_mode")]
+#[serde(rename_all = "snake_case")]
+pub enum ImpersonationMode {
+	#[sea_orm(string_value = "read_only")]
+	ReadOnly,
+	#[sea_orm(string_value = "full")]
+	Full,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "impersonation_via")]
+#[serde(rename_all = "snake_case")]
+pub enum ImpersonationVia {
+	#[sea_orm(string_value = "panel")]
+	Panel,
+	#[sea_orm(string_value = "mcp")]
+	Mcp,
+}

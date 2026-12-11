@@ -25,6 +25,7 @@ pub struct Model {
 	#[sea_orm(column_type = "JsonBinary")]
 	pub input: Json,
 	pub status: i16,
+	pub impersonation_id: Option<Uuid>,
 	pub created_at: DateTimeWithTimeZone,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub confirmed_by: Option<String>,

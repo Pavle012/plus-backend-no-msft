@@ -18,17 +18,21 @@ use axum::{
 	routing::get,
 };
 use chrono::{DateTime, Utc};
-use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
+use entities::sea_orm_active_enums::{BodySlot, ImpersonationMode, PlayerStatus};
 use http::{Response, StatusCode};
 use sea_orm::{
 	ColumnTrait as _, DatabaseTransaction, EntityTrait as _, Iterable as _, QueryFilter,
 };
+use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{
-	ApiState, client_features,
+	ApiState,
+	admin_audit::{self, Actor, AuditEntry},
+	client_features,
+	impersonation::{self, Impersonation},
 	state::{
 		ActiveEmote, ClientFeature, ConnectionId, EquipmentPersistence,
 		ParticleColorPersistence, PlayerRuntimeState, PlaytimeSession,
@@ -37,7 +41,7 @@ use crate::api::{
 	},
 	support::{OpenedConnection, on_connection_closed, on_connection_opened},
 	v0::{
-		account::{AuthenticatedPlayer, ClientKind, TokenAccess},
+		account::{AuthenticatedPlayer, ClientKind, Impersonated, TokenAccess},
 		bonuses::{self, Discovery, refresh_bonuses, rescan_bonuses},
 		cosmetics::{EmoteInfo, may_wear},
 		outfits::mirror_active_outfit_particle_color,
@@ -1408,15 +1412,34 @@ pub(crate) async fn send_to_realtime_owner(
 			let _ = tx.send(make_packet());
 		}
 	}
+	send_to_impersonations(realtime, owner, make_packet).await;
+}
+
+pub(crate) async fn send_to_impersonations(
+	realtime: &RealtimeState,
+	owner: Uuid,
+	mut make_packet: impl FnMut() -> ClientBoundPacket,
+) {
+	if let Some(listeners) = realtime.impersonation_listeners.read().await.get(&owner) {
+		for tx in listeners.values() {
+			let _ = tx.send(make_packet());
+		}
+	}
 }
 
 pub(crate) async fn send_to_owner_connections(
 	realtime: &RealtimeState,
 	owner: Uuid,
-	make_packet: impl FnMut() -> ClientBoundPacket,
+	mut make_packet: impl FnMut() -> ClientBoundPacket,
 ) {
-	send_to_connections_of(realtime, owner, RealtimeConnection::acts_as_owner, make_packet)
-		.await;
+	send_to_connections_of(
+		realtime,
+		owner,
+		RealtimeConnection::acts_as_owner,
+		&mut make_packet,
+	)
+	.await;
+	send_to_impersonations(realtime, owner, make_packet).await;
 }
 
 pub(crate) async fn send_to_other_connections(
@@ -2657,7 +2680,7 @@ async fn handle_packet(
 		}
 		ServerBoundPacket::HostedJoinResponse { request_id, allow } => {
 			crate::api::v1::party::respond_to_hosted_join(
-				state, player, request_id, allow,
+				state, player, request_id, allow, None,
 			)
 			.await?;
 		}
@@ -2752,9 +2775,13 @@ async fn endpoint(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	kind: ClientKind,
 	access: TokenAccess,
+	Impersonated(impersonated): Impersonated,
 	Query(query): Query<EndpointQuery>,
 	ws: WebSocketUpgrade,
 ) -> Response<Body> {
+	if let Some(impersonation) = impersonated {
+		return listen_as_impersonation(state, player, impersonation, ws);
+	}
 	if let Some(uuid) = query.act_as {
 		return match crate::api::v0::groups::delegated_owner(&state, access, player.id, uuid).await {
 			Ok(owner) => listen_as_delegate(state, owner.minecraft_uuid, ws),
@@ -2837,6 +2864,184 @@ async fn endpoint(
 		state.realtime.socket_retirements.forget(connection_id);
 		unregister_connection(&state, connection_id).await;
 	})
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImpersonatedPacket {
+	Read,
+	Write,
+	Hidden,
+	Ignored,
+}
+
+fn impersonated_packet(packet: &ServerBoundPacket) -> ImpersonatedPacket {
+	match packet {
+		ServerBoundPacket::GetActiveCosmetics { .. } => ImpersonatedPacket::Read,
+		ServerBoundPacket::SubscribePlayers { .. }
+		| ServerBoundPacket::UnsubscribePlayers { .. } => ImpersonatedPacket::Ignored,
+		ServerBoundPacket::SetPartyState { .. }
+		| ServerBoundPacket::SetActivity { .. } => ImpersonatedPacket::Hidden,
+		_ => ImpersonatedPacket::Write,
+	}
+}
+
+async fn handle_impersonated_msg(
+	socket: &mut WebSocket,
+	state: &ApiState,
+	player: &entities::user::Model,
+	impersonation: Impersonation,
+	connection_id: ConnectionId,
+	msg: Message,
+) -> Result<bool, RequestError> {
+	let received_at = Utc::now().timestamp_millis();
+	if !matches!(msg, Message::Text(_) | Message::Binary(_)) {
+		return Ok(true);
+	}
+	let body = serde_json::from_slice::<Value>(&msg.into_data())
+		.map_err(WebsocketError::Deserialization)?;
+	let parsed = serde_json::from_value::<ServerBoundPacket>(body.clone())
+		.map_err(WebsocketError::Deserialization)?;
+	let request_id = parsed.request_id();
+	let fail = |error: WebsocketError| RequestError { error, request_id };
+
+	if state.packet_limit.check(player.id).await.is_some() {
+		return Err(fail(WebsocketError::RateLimited));
+	}
+	let refused = match (impersonated_packet(&parsed), impersonation.mode) {
+		(ImpersonatedPacket::Ignored, _)
+		| (ImpersonatedPacket::Hidden, ImpersonationMode::Full) => {
+			return Ok(true);
+		}
+		(ImpersonatedPacket::Read, _) => {
+			handle_packet(socket, state, player, connection_id, parsed, received_at)
+				.await
+				.map_err(fail)?;
+			return Ok(true);
+		}
+		(ImpersonatedPacket::Hidden, ImpersonationMode::ReadOnly) => {
+			return Err(fail(WebsocketError::ImpersonationReadOnly));
+		}
+		(ImpersonatedPacket::Write, ImpersonationMode::ReadOnly) => true,
+		(ImpersonatedPacket::Write, ImpersonationMode::Full) => false,
+	};
+
+	let Some(via) = state
+		.impersonations
+		.via_if_live(&state.database, impersonation.id)
+		.await
+		.map_err(|error| fail(error.into()))?
+	else {
+		return Ok(false);
+	};
+	let result = if refused {
+		Err(WebsocketError::ImpersonationReadOnly)
+	} else {
+		handle_packet(socket, state, player, connection_id, parsed, received_at).await
+	};
+	let status = match &result {
+		Ok(()) => StatusCode::OK,
+		Err(WebsocketError::ImpersonationReadOnly) => StatusCode::FORBIDDEN,
+		Err(error) if error.is_internal() => StatusCode::INTERNAL_SERVER_ERROR,
+		Err(_) => StatusCode::BAD_REQUEST,
+	};
+	let entry = AuditEntry {
+		actor: Some(Actor::Player(impersonation.staff_id)),
+		via: impersonation::audit_via(via),
+		client_name: None,
+		client_version: None,
+		tool: None,
+		method: "WS".to_owned(),
+		route: "/websocket".to_owned(),
+		target: Value::Object(Map::new()),
+		input: json!({ "body": body }),
+		status: status.as_u16(),
+		confirmed_by: None,
+		impersonation_id: Some(impersonation.id),
+	};
+	let audit_state = state.clone();
+	tokio::spawn(async move { admin_audit::record(&audit_state, entry, None).await });
+	result.map(|()| true).map_err(fail)
+}
+
+fn listen_as_impersonation(
+	state: ApiState,
+	player: entities::user::Model,
+	impersonation: Impersonation,
+	ws: WebSocketUpgrade,
+) -> Response<Body> {
+	let owner = player.minecraft_uuid;
+	let impersonation_id = impersonation.id;
+	limit_socket(ws)
+		.protocols(["bearer"])
+		.on_upgrade(async move |mut socket| {
+			let mut ended = state.impersonations.ended_signal(impersonation_id);
+			let until = state
+				.impersonations
+				.live_until(&state.database, impersonation_id)
+				.await
+				.ok()
+				.flatten();
+			if let Some(until) = until {
+				let (tx, mut rx) = mpsc::unbounded_channel();
+				let id = Uuid::new_v4();
+				let listeners = &state.realtime.impersonation_listeners;
+				listeners.write().await.entry(owner).or_default().insert(id, tx);
+				let expiry =
+					tokio::time::sleep((until - Utc::now()).to_std().unwrap_or_default());
+				tokio::pin!(expiry);
+
+				loop {
+					tokio::select! {
+						msg = socket.recv() => {
+							let Some(Ok(msg)) = msg else { break };
+							match handle_impersonated_msg(
+								&mut socket,
+								&state,
+								&player,
+								impersonation,
+								id,
+								msg,
+							)
+							.await
+							{
+								Ok(true) => {}
+								Ok(false)
+								| Err(RequestError {
+									error: WebsocketError::Fatal(_),
+									..
+								}) => break,
+								Err(RequestError { error, request_id }) => {
+									let packet = error_packet(error, request_id);
+									if send_packet(&mut socket, packet).await.is_err() {
+										break;
+									}
+								}
+							}
+						}
+						packet = rx.recv() => {
+							let Some(packet) = packet else { break };
+							if send_packet(&mut socket, packet).await.is_err() {
+								break;
+							}
+						}
+						changed = ended.changed() => if changed.is_err() || *ended.borrow() { break },
+						() = &mut expiry => break,
+					}
+				}
+
+				let mut listeners = listeners.write().await;
+				if let Some(set) = listeners.get_mut(&owner) {
+					set.remove(&id);
+					if set.is_empty() {
+						listeners.remove(&owner);
+					}
+				}
+			}
+			drop(ended);
+			state.impersonations.forget_signal(impersonation_id);
+			let _ = socket.send(Message::Close(None)).await;
+		})
+		.into_response()
 }
 
 /// Forwards `owner`'s packets and ignores anything sent; the delegate acts over HTTP.

@@ -6,6 +6,7 @@ mod buyer;
 mod client_features;
 mod docs;
 mod eos;
+mod impersonation;
 mod lockouts;
 mod mcp;
 mod message_privacy;

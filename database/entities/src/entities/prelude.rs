@@ -119,6 +119,7 @@ pub use super::session_invites::Entity as SessionInvites;
 pub use super::social_settings::Entity as SocialSettings;
 pub use super::special_chat_cooldowns::Entity as SpecialChatCooldowns;
 pub use super::staff_access_log::Entity as StaffAccessLog;
+pub use super::staff_impersonations::Entity as StaffImpersonations;
 pub use super::staff_github_links::Entity as StaffGithubLinks;
 pub use super::subscription::Entity as Subscription;
 pub use super::support_agent_keys::Entity as SupportAgentKeys;

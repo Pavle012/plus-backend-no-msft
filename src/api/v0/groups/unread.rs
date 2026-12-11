@@ -316,12 +316,20 @@ async fn summary(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn read(
 	State(state): State<ApiState>,
-	ChatPlayer { player, .. }: ChatPlayer,
+	ChatPlayer {
+		player,
+		impersonation,
+		..
+	}: ChatPlayer,
 	Path(id): Path<i32>,
 	Json(body): Json<ReadRequest>,
 ) -> Result<Json<ReadResponse>, GroupError> {
 	require_membership(&state, id, player.id).await?;
-	let totals = mark_read_up_to(&state, id, &player, body.up_to_message_id).await?;
+	let totals = if impersonation.is_some() {
+		totals(&state.database, id, player.id).await?
+	} else {
+		mark_read_up_to(&state, id, &player, body.up_to_message_id).await?
+	};
 	Ok(Json(ReadResponse {
 		group_id: id,
 		unread: totals.unread,

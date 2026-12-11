@@ -1181,7 +1181,8 @@ fn audit_entry(
 		target: Value::Object(target),
 		input,
 		status: status.as_u16(),
-		confirmed_by: None
+		confirmed_by: None,
+		impersonation_id: None
 	}
 }
 

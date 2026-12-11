@@ -80,6 +80,11 @@ pub enum WebsocketError {
 	SharedEmoteNotFound,
 	#[error("That player is not online")]
 	SharedEmotePartnerOffline,
+	#[error(
+		"You're signed in as this player to look only. Start again with changes \
+		 allowed to do this."
+	)]
+	ImpersonationReadOnly,
 	#[error(transparent)]
 	Party(PartyError),
 }
@@ -121,6 +126,7 @@ impl WebsocketError {
 		"shared_emote_not_found",
 		"player_offline",
 		"cant_join_voice",
+		"impersonation_read_only",
 	];
 
 	/// Whether this error describes an internal failure whose message must not
@@ -164,6 +170,7 @@ impl WebsocketError {
 			Self::SharedEmotePending => Self::ERROR_CODES[20],
 			Self::SharedEmoteNotFound => Self::ERROR_CODES[21],
 			Self::SharedEmotePartnerOffline => Self::ERROR_CODES[22],
+			Self::ImpersonationReadOnly => Self::ERROR_CODES[24],
 			Self::Party(error) if error.is_internal() => Self::ERROR_CODES[1],
 			Self::Party(error) => error.code(),
 		}
@@ -631,6 +638,8 @@ pub enum ClientBoundPacket {
 		sent_at: DateTime<FixedOffset>,
 		session_invite_id: Option<i32>,
 		session_invite_status: Option<SessionInviteStatus>,
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		sent_by_staff: bool,
 	},
 	GroupMessageEdited {
 		group_id: i32,

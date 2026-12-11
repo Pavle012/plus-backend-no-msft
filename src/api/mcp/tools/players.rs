@@ -67,7 +67,13 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 		"revokeAdminGrantBulk",
 		"Remove these cosmetics from these players?"
 	),
-	tool("impersonatePlayer", &[])
+	tool("impersonatePlayer", &[]),
+	tool("listImpersonations", &[
+		("username", Source::Profile),
+		("reason", Source::Staff),
+		("full_reason", Source::Staff)
+	]),
+	tool("endImpersonation", &[])
 ];
 
 const fn tool(op: &'static str, untrusted: Fields) -> ToolSpec {
@@ -257,6 +263,21 @@ mod tests {
 			player_only: true,
 			params: &["uuid"],
 			body: true,
+			confirm: false
+		},
+		expect(
+			"listImpersonations",
+			Gate::All(perm::ADMINISTRATOR),
+			&["active"],
+			false,
+			false
+		),
+		Expected {
+			op: "endImpersonation",
+			gate: Gate::All(0),
+			player_only: true,
+			params: &["id"],
+			body: false,
 			confirm: false
 		}
 	];

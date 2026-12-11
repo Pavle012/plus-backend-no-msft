@@ -27,6 +27,7 @@ use sea_orm::{
 	QuerySelect
 };
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
@@ -130,7 +131,8 @@ pub(crate) struct AuditEntry {
 	pub target: Value,
 	pub input: Value,
 	pub status: u16,
-	pub confirmed_by: Option<&'static str>
+	pub confirmed_by: Option<&'static str>,
+	pub impersonation_id: Option<Uuid>
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +153,7 @@ struct Slot {
 	actor: Option<(Actor, Via)>,
 	gated: bool,
 	alert: Option<HighRisk>,
+	impersonation: Option<Uuid>,
 	targets: Map<String, Value>
 }
 
@@ -207,6 +210,14 @@ pub(crate) async fn with_alerts<F: Future>(future: F) -> (F::Output, Noted) {
 	(output, noted)
 }
 
+pub(crate) fn note_impersonation(staff_id: i32, via: Via, impersonation_id: Uuid) {
+	with_slot(|slot| {
+		slot.actor = Some((Actor::Player(staff_id), via));
+		slot.gated = true;
+		slot.impersonation = Some(impersonation_id);
+	});
+}
+
 pub(crate) async fn record(state: &ApiState, mut entry: AuditEntry, alert: Option<HighRisk>) {
 	add_body_targets(&mut entry.target, &entry.route, &entry.input);
 	let alert = alert
@@ -239,6 +250,7 @@ pub(crate) async fn record(state: &ApiState, mut entry: AuditEntry, alert: Optio
 		input: Set(input),
 		status: Set(i16::try_from(entry.status).unwrap_or(i16::MAX)),
 		confirmed_by: Set(entry.confirmed_by.map(str::to_owned)),
+		impersonation_id: Set(entry.impersonation_id),
 		..Default::default()
 	};
 	match AdminAuditEvents::insert(row).exec(&state.database).await {
@@ -525,11 +537,12 @@ pub(crate) async fn layer(
 		.scope(slot.clone(), next.run(Request::from_parts(parts, body)))
 		.await;
 
-	let (noted, alert, targets) = {
+	let (noted, alert, impersonation_id, targets) = {
 		let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
 		(
 			slot.actor.filter(|_| slot.gated),
 			slot.alert.take(),
+			slot.impersonation,
 			mem::take(&mut slot.targets)
 		)
 	};
@@ -546,7 +559,8 @@ pub(crate) async fn layer(
 			target,
 			input: input_of(&uri, captured),
 			status: response.status().as_u16(),
-			confirmed_by: None
+			confirmed_by: None,
+			impersonation_id
 		};
 		tokio::spawn(async move { record(&state, entry, alert).await });
 	}

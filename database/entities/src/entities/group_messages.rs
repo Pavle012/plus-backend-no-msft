@@ -18,6 +18,7 @@ pub struct Model {
 	pub session_invite_id: Option<i32>,
 	pub sent_by_id: Option<i32>,
 	pub deleted_by: Option<MessageDeletedBy>,
+	pub impersonation_id: Option<Uuid>,
 	pub sent_by_token_id: Option<i32>,
 }
 

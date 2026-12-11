@@ -28,6 +28,7 @@ use crate::{
 	api::{
 		ApiState,
 		admin_audit::{self, Actor, Via},
+		impersonation::{self, Impersonation, Refusal},
 	},
 	database::DatabaseUserExt,
 };
@@ -257,7 +258,7 @@ pub(crate) fn mint_token(
 	access: TokenAccess,
 	authenticated_at: Option<DateTime<Utc>>,
 ) -> Result<String, pasetors::errors::Error> {
-	mint_with_staff(state, uuid, is_game_client, ttl, access, authenticated_at, None)
+	mint_with(state, uuid, is_game_client, ttl, access, authenticated_at, None, None)
 }
 
 pub(crate) fn mint_special_chat_token(
@@ -266,7 +267,7 @@ pub(crate) fn mint_special_chat_token(
 	ttl: std::time::Duration,
 	staff: Actor,
 ) -> Result<String, pasetors::errors::Error> {
-	mint_with_staff(
+	mint_with(
 		state,
 		uuid,
 		false,
@@ -274,10 +275,21 @@ pub(crate) fn mint_special_chat_token(
 		TokenAccess::SpecialChat,
 		None,
 		Some(staff),
+		None,
 	)
 }
 
-fn mint_with_staff(
+pub(crate) fn mint_impersonation_token(
+	state: &ApiState,
+	uuid: Uuid,
+	ttl: std::time::Duration,
+	impersonation: &Impersonation,
+) -> Result<String, pasetors::errors::Error> {
+	mint_with(state, uuid, false, ttl, TokenAccess::Player, None, None, Some(impersonation))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_with(
 	state: &ApiState,
 	uuid: Uuid,
 	is_game_client: bool,
@@ -285,6 +297,7 @@ fn mint_with_staff(
 	access: TokenAccess,
 	authenticated_at: Option<DateTime<Utc>>,
 	staff: Option<Actor>,
+	impersonation: Option<&Impersonation>,
 ) -> Result<String, pasetors::errors::Error> {
 	let mut claims = Claims::new()?;
 	claims.set_expires_in(&ttl)?;
@@ -300,6 +313,9 @@ fn mint_with_staff(
 		Some(Actor::Player(id)) => claims.add_additional(STAFF_CLAIM, id)?,
 		Some(Actor::Token(id)) => claims.add_additional(STAFF_TOKEN_CLAIM, id)?,
 		None => {}
+	}
+	if let Some(impersonation) = impersonation {
+		impersonation.add_claims(&mut claims)?;
 	}
 
 	local::encrypt(&state.paseto_key, &claims, None, PASETO_IMPLICIT_ASSERT)
@@ -326,9 +342,95 @@ fn token_claims(
 	.ok_or(MISSING_AUTHORIZATION_ERR)
 }
 
+fn full_path(parts: &Parts) -> &str {
+	parts
+		.extensions
+		.get::<axum::extract::OriginalUri>()
+		.map_or(parts.uri.path(), |original| original.0.path())
+}
+
+async fn check_impersonation(
+	parts: &mut Parts,
+	state: &ApiState,
+	impersonation: Impersonation,
+) -> Result<(), Response> {
+	let via = state
+		.impersonations
+		.via_if_live(&state.database, impersonation.id)
+		.await
+		.map_err(|error| {
+			crate::api::error_response(StatusCode::INTERNAL_SERVER_ERROR, error)
+		})?
+		.ok_or_else(|| Refusal::Ended.into_response())?;
+	let path = full_path(parts);
+	let refusal = impersonation::refusal(impersonation.mode, &parts.method, path);
+	if refusal.is_some() || impersonation::is_write(&parts.method, path) {
+		admin_audit::note_impersonation(
+			impersonation.staff_id,
+			impersonation::audit_via(via),
+			impersonation.id,
+		);
+	}
+	if let Some(refusal) = refusal {
+		return Err(refusal.into_response());
+	}
+	parts.extensions.insert(impersonation);
+	Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Impersonated(pub Option<Impersonation>);
+
+impl OperationInput for Impersonated {}
+
+impl FromRequestParts<ApiState> for Impersonated {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		if let Some(impersonation) = parts.extensions.get::<Impersonation>() {
+			return Ok(Self(Some(*impersonation)));
+		}
+		Ok(Self(
+			token_claims(parts, state)
+				.ok()
+				.and_then(|claims| Impersonation::from_claims(&claims))
+				.and_then(Result::ok),
+		))
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NotImpersonated;
+
+impl OperationInput for NotImpersonated {}
+
+impl FromRequestParts<ApiState> for NotImpersonated {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		let Ok(claims) = token_claims(parts, state) else {
+			return Ok(Self);
+		};
+		match Impersonation::from_claims(&claims) {
+			Some(Ok(impersonation)) => {
+				check_impersonation(parts, state, impersonation).await?;
+				Err(Refusal::Blocked.into_response())
+			}
+			Some(Err(())) => Err(INVALID_AUTHORIZATION_ERR.into_response()),
+			None => Ok(Self),
+		}
+	}
+}
+
 impl AuthenticationExtractor {
-	fn subject(
-		parts: &Parts,
+	async fn subject(
+		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<(Uuid, TokenAccess), Response> {
 		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
@@ -336,13 +438,16 @@ impl AuthenticationExtractor {
 
 		if access == TokenAccess::SpecialChat {
 			// Nested routers strip their prefix from `uri`; check the full path.
-			let path = parts
-				.extensions
-				.get::<axum::extract::OriginalUri>()
-				.map_or(parts.uri.path(), |original| original.0.path());
+			let path = full_path(parts);
 			if !special_chat_allows(&parts.method, path) {
 				return Err(OUT_OF_SCOPE_ERR.into_response());
 			}
+		}
+
+		match Impersonation::from_claims(&claims) {
+			Some(Ok(impersonation)) => check_impersonation(parts, state, impersonation).await?,
+			Some(Err(())) => return Err(INVALID_AUTHORIZATION_ERR.into_response()),
+			None => {}
 		}
 
 		let sub = claims
@@ -364,7 +469,7 @@ impl FromRequestParts<ApiState> for AuthenticationExtractor {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		Self::subject(parts, state).map(|(uuid, _)| Self(uuid))
+		Self::subject(parts, state).await.map(|(uuid, _)| Self(uuid))
 	}
 }
 
@@ -480,7 +585,7 @@ impl FromRequestParts<ApiState> for AuthenticatedPlayer {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		let (uuid, access) = AuthenticationExtractor::subject(parts, state)?;
+		let (uuid, access) = AuthenticationExtractor::subject(parts, state).await?;
 		let player = User::get_or_create(&state.database, uuid)
 			.await
 			.map_err(|e| {

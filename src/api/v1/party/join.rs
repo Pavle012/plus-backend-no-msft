@@ -29,8 +29,9 @@ use super::{
 };
 use crate::api::{
 	ApiState,
+	impersonation::Impersonation,
 	v0::{
-		account::AuthenticatedPlayer,
+		account::{AuthenticatedPlayer, Impersonated},
 		sessions::{invite_to_session, load_session},
 		social::{are_friends, is_blocked_either_way},
 		websocket::{send_to_owner, structs::ClientBoundPacket},
@@ -183,9 +184,10 @@ async fn request(
 async fn allow(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
+	Impersonated(impersonation): Impersonated,
 	Path(request_id): Path<Uuid>,
 ) -> Result<StatusCode, PartyError> {
-	respond_to_hosted_join(&state, &player, request_id, true).await?;
+	respond_to_hosted_join(&state, &player, request_id, true, impersonation).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -195,7 +197,7 @@ async fn deny(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(request_id): Path<Uuid>,
 ) -> Result<StatusCode, PartyError> {
-	respond_to_hosted_join(&state, &player, request_id, false).await?;
+	respond_to_hosted_join(&state, &player, request_id, false, None).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -309,6 +311,7 @@ pub(in crate::api) async fn respond_to_hosted_join(
 	host: &user::Model,
 	request_id: Uuid,
 	allow: bool,
+	impersonation: Option<Impersonation>,
 ) -> Result<(), PartyError> {
 	let _guard = state.party.lock().await;
 	let request = state
@@ -325,7 +328,7 @@ pub(in crate::api) async fn respond_to_hosted_join(
 		return Ok(());
 	}
 
-	match invite_requester(state, host, &request).await {
+	match invite_requester(state, host, &request, impersonation).await {
 		Ok(invite_id) => {
 			resolve(state, &request, HostedJoinResult::Allowed, Some(invite_id)).await;
 			Ok(())
@@ -341,6 +344,7 @@ async fn invite_requester(
 	state: &ApiState,
 	host: &user::Model,
 	request: &JoinRequest,
+	impersonation: Option<Impersonation>,
 ) -> Result<i32, PartyError> {
 	let session = load_session(state, request.session_id)
 		.await
@@ -373,7 +377,7 @@ async fn invite_requester(
 	}
 
 	let friends = are_friends(state, host.id, member.id).await?;
-	let invite = invite_to_session(state, host, &session, &member, friends)
+	let invite = invite_to_session(state, host, &session, &member, friends, impersonation)
 		.await
 		.map_err(session_error)?;
 	Ok(invite.id())

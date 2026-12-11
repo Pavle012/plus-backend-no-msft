@@ -16,7 +16,7 @@ use axum::{
 };
 use entities::{
 	groups,
-	sea_orm_active_enums::{GroupAddsFrom, GroupKind},
+	sea_orm_active_enums::{GroupAddsFrom, GroupKind, ImpersonationMode},
 	user,
 };
 use schemars::JsonSchema;
@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	impersonation::Impersonation,
 	permissions::{self, perm},
 	text_filter,
 	v0::{
@@ -45,6 +46,7 @@ pub(crate) fn is_special(group: &groups::Model) -> bool {
 pub(super) struct ChatPlayer {
 	pub player: user::Model,
 	pub actual_id: i32,
+	pub impersonation: Option<Uuid>,
 }
 
 impl OperationInput for ChatPlayer {
@@ -68,9 +70,14 @@ impl FromRequestParts<ApiState> for ChatPlayer {
 			.0;
 		let actual_id = caller.id;
 		let Some(header) = parts.headers.get(ACT_AS_HEADER) else {
+			let staff = parts
+				.extensions
+				.get::<Impersonation>()
+				.filter(|impersonation| impersonation.mode == ImpersonationMode::Full);
 			return Ok(Self {
 				player: caller,
-				actual_id,
+				actual_id: staff.map_or(actual_id, |impersonation| impersonation.staff_id),
+				impersonation: staff.map(|impersonation| impersonation.id),
 			});
 		};
 
@@ -85,6 +92,7 @@ impl FromRequestParts<ApiState> for ChatPlayer {
 		Ok(Self {
 			player: owner,
 			actual_id,
+			impersonation: None,
 		})
 	}
 }
