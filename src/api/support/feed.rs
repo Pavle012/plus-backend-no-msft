@@ -804,16 +804,9 @@ pub(super) async fn load(
 	} else {
 		alerts::about_appeals(db, open.iter().map(|alert| (alert.id, &alert.data))).await?
 	};
-	let me = i64::from(staff.user.id);
-	let open = open.into_iter().filter(|alert| {
-		!hidden.contains(&alert.id)
-			&& alerts::shown_to(staff, &alert.kind, &alert.data)
-			&& alert
-				.data
-				.get("user_id")
-				.and_then(Value::as_i64)
-				.is_none_or(|target| target == me)
-	});
+	let open = open
+		.into_iter()
+		.filter(|alert| shows_alert(staff, &hidden, alert));
 	items.extend(open.map(|alert| FeedItem::Alert {
 		alert: FeedAlert {
 			id: alert.id,
@@ -832,7 +825,13 @@ fn shows_alert(
 	hidden: &HashSet<Uuid>,
 	alert: &support_alerts::Model
 ) -> bool {
-	!hidden.contains(&alert.id) && alerts::shown_to(staff, &alert.kind, &alert.data)
+	!hidden.contains(&alert.id)
+		&& alerts::shown_to(staff, &alert.kind, &alert.data)
+		&& alert
+			.data
+			.get("user_id")
+			.and_then(Value::as_i64)
+			.is_none_or(|target| target == i64::from(staff.user.id))
 }
 
 pub(super) async fn badge_count(
