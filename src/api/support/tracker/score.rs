@@ -107,6 +107,7 @@ pub(super) struct Inputs {
 	pub(super) tickets_prev_7d: i64,
 	pub(super) incident: Option<(Uuid, String)>,
 	pub(super) reach: Option<Reach>,
+	pub(super) upvotes: i64,
 	pub(super) has_repro: bool,
 	pub(super) repro_source: Provenance,
 	pub(super) regression: bool,
@@ -258,7 +259,7 @@ fn yes_no(value: bool) -> String { if value { "yes" } else { "no" }.to_owned() }
 
 pub(super) fn compute(inputs: &Inputs, settings: &IssueTrackerSettings) -> Scored {
 	let weights = &settings.weights;
-	let mut breakdown = Vec::with_capacity(13);
+	let mut breakdown = Vec::with_capacity(14);
 
 	breakdown.push(flat(
 		"severity",
@@ -370,6 +371,20 @@ pub(super) fn compute(inputs: &Inputs, settings: &IssueTrackerSettings) -> Score
 		}
 	});
 
+	let upvotes = inputs.upvotes.max(0);
+	breakdown.push(capped(
+		"upvotes",
+		format!("{} on GitHub", count(upvotes, "thumbs-up", "thumbs-up")),
+		weights.upvotes.per_doubling * (1.0 + upvotes as f64).log2(),
+		weights.upvotes.per_doubling,
+		weights.upvotes.cap,
+		if upvotes > 0 {
+			"GitHub reactions".to_owned()
+		} else {
+			String::new()
+		}
+	));
+
 	breakdown.push(Entry {
 		weight: Some(weights.repro),
 		..flat(
@@ -447,6 +462,7 @@ pub(super) fn compute(inputs: &Inputs, settings: &IssueTrackerSettings) -> Score
 			"tickets_prev_7d": inputs.tickets_prev_7d,
 			"incident_id": inputs.incident.as_ref().map(|(id, _)| id),
 			"project_players": inputs.reach.as_ref().map(|reach| reach.players),
+			"upvotes": inputs.upvotes,
 			"age_days": inputs.age_days,
 			"idle_days": inputs.idle_days,
 			"severity": inputs.severity,
@@ -701,6 +717,7 @@ mod tests {
 			tickets_prev_7d: 0,
 			incident: None,
 			reach: None,
+			upvotes: 0,
 			has_repro: false,
 			repro_source: Provenance::none(),
 			regression: false,

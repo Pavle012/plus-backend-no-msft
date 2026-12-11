@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use super::{
 	access::{self, Viewer, WRITE_ANY},
+	alerts::{self, Moved},
 	rescore::{effective_band, rescore},
 	routes::{IssueDetail, IssuePath, ReadGate, detail_of, visible_row},
 	score::{DATA_LOSS_KINDS, SEVERITIES, band_from_name, band_name},
@@ -278,14 +279,15 @@ impl Edit {
 async fn set_band(
 	db: &impl ConnectionTrait,
 	issue_id: Uuid,
-	manual: Option<i16>
-) -> SupportResult<()> {
+	manual: Option<i16>,
+	user_id: i32
+) -> SupportResult<Option<Moved>> {
 	let Some(scores) = IssueScores::find_by_id(issue_id).one(db).await? else {
-		return Ok(());
+		return Ok(None);
 	};
 	let band = effective_band(manual, scores.computed_band);
 	if band == scores.band {
-		return Ok(());
+		return Ok(None);
 	}
 	db.execute(Statement::from_sql_and_values(
 		DbBackend::Postgres,
@@ -305,7 +307,14 @@ async fn set_band(
 		})
 	)
 	.await?;
-	Ok(())
+	Ok(Some(Moved {
+		issue_id,
+		from: Some(scores.band),
+		to: band,
+		score: scores.score,
+		signal: manual.map(|_| "Priority set by hand".to_owned()),
+		set_by: Some(user_id)
+	}))
 }
 
 pub(super) async fn apply(
@@ -329,10 +338,14 @@ pub(super) async fn apply(
 		> 0;
 	if changed {
 		write_event(db, issue_id, Some(viewer.user_id), edit.kind(), edit.data()).await?;
-		match &edit {
-			Edit::Priority { band, .. } => set_band(db, issue_id, Some(*band)).await?,
-			Edit::ClearPriority => set_band(db, issue_id, None).await?,
-			_ => {}
+		let moved = match &edit {
+			Edit::Priority { band, .. } =>
+				set_band(db, issue_id, Some(*band), viewer.user_id).await?,
+			Edit::ClearPriority => set_band(db, issue_id, None, viewer.user_id).await?,
+			_ => None
+		};
+		if let Some(moved) = moved {
+			alerts::band_moved(state, vec![(moved, false)]).await;
 		}
 		if let Err(error) = rescore(state, &[issue_id]).await {
 			tracing::warn!(%error, %issue_id, "couldn't rescore an issue after an edit");

@@ -38,6 +38,8 @@ use uuid::Uuid;
 use super::{
 	access::{READ_ANY, Viewer},
 	edits,
+	environments::{Environments, environments},
+	fingerprints::{self, FingerprintView},
 	list::{
 		FROM_SQL,
 		Filters,
@@ -545,6 +547,8 @@ pub(super) struct IssueDetail {
 	manual_band_note: Option<String>,
 	breakdown: Value,
 	support: Option<SupportBlock>,
+	environments: Option<Environments>,
+	fingerprints: Vec<FingerprintView>,
 	prs: Vec<PrDetail>
 }
 
@@ -823,6 +827,8 @@ pub(super) async fn detail_of(
 			.and_then(|overrides| overrides.manual_band_note.clone()),
 		breakdown: data.breakdown.clone().unwrap_or(Value::Array(Vec::new())),
 		support: support_block(state, viewer, &data).await?,
+		environments: environments(state, &data).await?,
+		fingerprints: fingerprints::listed(state, viewer, id).await?,
 		prs: prs
 			.into_iter()
 			.map(|pr| PrDetail {
@@ -844,6 +850,13 @@ fn get_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"The list row plus body, labels, provenance for severity, data loss, repro \
 			 and regression, the score breakdown, linked PRs and the support block. \
+			 `environments` counts what linked tickets ran (top 5 values per field \
+			 plus `other`, first and last mod version seen; tickets from blocked \
+			 contacts left out), null without linked tickets. `fingerprints` lists \
+			 the issue's crash fingerprints with exception, top frames, source, \
+			 ticket count, `also_on` (other open issues with it) and \
+			 `matches_here` (new tickets with it match this issue; `matched_issue` \
+			 names the issue they match, the open one with most linked tickets). \
 			 Ticket numbers show for `VIEW_SUPPORT` (`link: full`) and for maintainers \
 			 of the issue's project (`redacted` or `none`); everyone else gets counts \
 			 only (`tickets: null`). `guess` is Haiku's stored answer with its `status` \
@@ -1078,6 +1091,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/issues/{id}/regression",
 			put_with(edits::set_regression, edits::set_regression_doc)
 				.delete_with(edits::clear_regression, edits::clear_regression_doc)
+		)
+		.api_route(
+			"/admin/issues/{id}/fingerprints/{fingerprint}",
+			put_with(fingerprints::add, fingerprints::add_doc)
+				.delete_with(fingerprints::remove, fingerprints::remove_doc)
 		)
 }
 

@@ -42,6 +42,7 @@ pub(super) struct IssueData {
 	pub(super) labels: Vec<String>,
 	pub(super) assignees: Vec<String>,
 	pub(super) comments_count: i32,
+	pub(super) reactions_up: Option<i32>,
 	pub(super) created_at: DateTime<FixedOffset>,
 	pub(super) updated_at: DateTime<FixedOffset>,
 	pub(super) closed_at: Option<DateTime<FixedOffset>>,
@@ -130,12 +131,24 @@ pub(super) fn issue_from_rest(issue: &Value) -> Option<IssueData> {
 		labels: names(issue, "/labels", "name"),
 		assignees: names(issue, "/assignees", "login"),
 		comments_count: small(issue, "/comments").unwrap_or(0),
+		reactions_up: small(issue, "/reactions/+1"),
 		updated_at: time(issue, "/updated_at").unwrap_or(created_at),
 		created_at,
 		closed_at: time(issue, "/closed_at"),
 		last_comment_at: None,
 		closing_prs: None
 	})
+}
+
+fn thumbs_up(node: &Value) -> Option<i32> {
+	let groups = node.get("reactionGroups")?.as_array()?;
+	Some(
+		groups
+			.iter()
+			.find(|group| text(group, "/content") == Some("THUMBS_UP"))
+			.and_then(|group| small(group, "/reactors/totalCount"))
+			.unwrap_or(0)
+	)
 }
 
 fn graphql_reason(reason: Option<&str>) -> Option<String> {
@@ -187,6 +200,7 @@ pub(super) fn issue_from_graphql(node: &Value) -> Option<IssueData> {
 		labels: names(node, "/labels/nodes", "name"),
 		assignees: names(node, "/assignees/nodes", "login"),
 		comments_count: small(node, "/comments/totalCount").unwrap_or(0),
+		reactions_up: thumbs_up(node),
 		updated_at: time(node, "/updatedAt").unwrap_or(created_at),
 		created_at,
 		closed_at: time(node, "/closedAt"),
@@ -206,6 +220,7 @@ pub(super) fn issue_fields() -> &'static str {
 		"labels(first: 50) { nodes { name } } ",
 		"assignees(first: 20) { nodes { login } } ",
 		"comments(last: 1) { totalCount nodes { createdAt } } ",
+		"reactionGroups { content reactors { totalCount } } ",
 		"closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { ",
 		"databaseId number title state isDraft merged url updatedAt author { login } ",
 		"repository { databaseId } } }"

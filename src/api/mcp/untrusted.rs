@@ -89,7 +89,9 @@ struct Context {
 	breakdown: bool,
 	guess: bool,
 	severity: bool,
-	view: bool
+	view: bool,
+	environment: bool,
+	fingerprint: bool
 }
 
 impl Context {
@@ -109,7 +111,9 @@ impl Context {
 			breakdown: parent == Some("breakdown"),
 			guess: parent == Some("guess"),
 			severity: parent == Some("severity_provenance"),
-			view: map.contains_key("slug") && map.contains_key("filters")
+			view: map.contains_key("slug") && map.contains_key("filters"),
+			environment: parent == Some("top"),
+			fingerprint: parent == Some("fingerprints")
 		}
 	}
 
@@ -156,6 +160,9 @@ fn rule(key: &str, context: &Context) -> Option<Source> {
 		"source" if context.breakdown => Source::Github,
 		"name" if context.view => Source::Staff,
 		"severity_note" | "pin_note" | "manual_band_note" | "manual_by_name" => Source::Staff,
+		"value" if context.environment => Source::Client,
+		"first_version" | "last_version" => Source::Client,
+		"frames" | "exception" if context.fingerprint => Source::Client,
 		_ => return None
 	})
 }

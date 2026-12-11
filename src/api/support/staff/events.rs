@@ -205,6 +205,13 @@ fn ticket_event(name: &'static str, ticket: &support_tickets::Model) -> StaffEve
 }
 
 async fn may_see(state: &ApiState, staff: &SupportStaff, event: &StaffEvent) -> bool {
+	if let Some(target) = event
+		.data
+		.pointer("/alert/data/user_id")
+		.and_then(Value::as_i64)
+	{
+		return staff.full_view() && target == i64::from(staff.user.id);
+	}
 	if matches!(event.name, "feed_upsert" | "feed_remove") && !staff.full_view() {
 		return false;
 	}

@@ -76,11 +76,11 @@ const UPSERT_ISSUE_SQL: &str = concat!(
 	"body_truncated, author_login, state, state_reason, issue_type, labels, \
 	 assignee_logins, ",
 	"comments_count, project_id, github_created_at, github_updated_at, closed_at, ",
-	"last_comment_at, last_activity_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+	"last_comment_at, last_activity_at, reactions_up) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
 	 $10, $11, ",
 	"$12, $13, $14, $15, (SELECT project_id FROM github_repos WHERE id = $4), $16, $17, \
 	 $18, ",
-	"$19, GREATEST($17, $19)) ",
+	"$19, GREATEST($17, $19), COALESCE($20, 0)) ",
 	"ON CONFLICT (github_id) DO UPDATE SET node_id = EXCLUDED.node_id, ",
 	"repo_id = EXCLUDED.repo_id, number = EXCLUDED.number, title = EXCLUDED.title, ",
 	"body = EXCLUDED.body, body_truncated = EXCLUDED.body_truncated, ",
@@ -88,6 +88,7 @@ const UPSERT_ISSUE_SQL: &str = concat!(
 	"state_reason = EXCLUDED.state_reason, issue_type = EXCLUDED.issue_type, ",
 	"labels = EXCLUDED.labels, assignee_logins = EXCLUDED.assignee_logins, ",
 	"comments_count = EXCLUDED.comments_count, ",
+	"reactions_up = COALESCE($20, github_issues.reactions_up), ",
 	"github_created_at = EXCLUDED.github_created_at, ",
 	"github_updated_at = EXCLUDED.github_updated_at, closed_at = EXCLUDED.closed_at, ",
 	"last_comment_at = GREATEST(github_issues.last_comment_at, \
@@ -300,6 +301,7 @@ pub(super) async fn upsert_issue(
 			issue.updated_at.into(),
 			issue.closed_at.into(),
 			issue.last_comment_at.into(),
+			issue.reactions_up.into(),
 		]))
 		.await?;
 	let Some(row) = row else {

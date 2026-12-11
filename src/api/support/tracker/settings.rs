@@ -23,7 +23,8 @@ pub(crate) struct IssueTrackerSettings {
 	pub(crate) regression_window_days: u32,
 	pub(crate) reach: BTreeMap<String, ReachSource>,
 	pub(crate) ai: AiSettings,
-	pub(crate) sync: SyncSettings
+	pub(crate) sync: SyncSettings,
+	pub(crate) alerts: AlertSettings
 }
 
 impl Default for IssueTrackerSettings {
@@ -45,7 +46,8 @@ impl Default for IssueTrackerSettings {
 				)
 			]),
 			ai: AiSettings::default(),
-			sync: SyncSettings::default()
+			sync: SyncSettings::default(),
+			alerts: AlertSettings::default()
 		}
 	}
 }
@@ -163,6 +165,7 @@ pub(crate) struct Weights {
 	pub(crate) trend: Each,
 	pub(crate) incident: f64,
 	pub(crate) reach: PerDecade,
+	pub(crate) upvotes: PerDoubling,
 	pub(crate) repro: f64,
 	pub(crate) regression: f64,
 	pub(crate) age: PerThirtyDays,
@@ -192,6 +195,10 @@ impl Default for Weights {
 				per_decade: 5.0,
 				cap: 15.0
 			},
+			upvotes: PerDoubling {
+				per_doubling: 3.0,
+				cap: 12.0
+			},
 			repro: 5.0,
 			regression: 10.0,
 			age: PerThirtyDays {
@@ -209,7 +216,7 @@ impl Default for Weights {
 }
 
 impl Weights {
-	fn numbers(&self) -> [f64; 26] {
+	fn numbers(&self) -> [f64; 28] {
 		[
 			self.severity.game_breaking,
 			self.severity.experience_breaking,
@@ -230,6 +237,8 @@ impl Weights {
 			self.incident,
 			self.reach.per_decade,
 			self.reach.cap,
+			self.upvotes.per_doubling,
+			self.upvotes.cap,
 			self.repro,
 			self.regression,
 			self.age.per_30_days,
@@ -337,6 +346,24 @@ impl Default for SyncSettings {
 	}
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct AlertSettings {
+	pub(crate) band_jump: u32,
+	pub(crate) stale_p0_hours: u32,
+	pub(crate) repeat_hours: u32
+}
+
+impl Default for AlertSettings {
+	fn default() -> Self {
+		Self {
+			band_jump: 2,
+			stale_p0_hours: 48,
+			repeat_hours: 24
+		}
+	}
+}
+
 impl IssueTrackerSettings {
 	pub(crate) fn validate(&self) -> Result<(), &'static str> {
 		let weights = self.weights.numbers();
@@ -393,6 +420,12 @@ impl IssueTrackerSettings {
 					&& (0.0..1.0).contains(&self.sync.rate_floor)
 					&& self.sync.reconcile_hour_utc < 24,
 				"issue_tracker.sync has a value out of range"
+			),
+			(
+				(1..=3).contains(&self.alerts.band_jump)
+					&& (1..=24 * 30).contains(&self.alerts.stale_p0_hours)
+					&& (1..=24 * 30).contains(&self.alerts.repeat_hours),
+				"issue_tracker.alerts has a value out of range"
 			)
 		];
 		match rules.into_iter().find(|(valid, _)| !valid) {

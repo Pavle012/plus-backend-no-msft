@@ -22,7 +22,10 @@ macro_rules! incident_issues {
 }
 
 mod access;
+mod alerts;
 mod edits;
+mod environments;
+pub(in crate::api) mod fingerprints;
 pub(in crate::api) mod github;
 mod guess;
 mod haiku;

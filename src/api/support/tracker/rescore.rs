@@ -21,6 +21,8 @@ use tokio::{select, time::sleep};
 use uuid::Uuid;
 
 use super::{
+	alerts::{self, Moved, biggest_rise},
+	fingerprints,
 	reach,
 	score::{
 		Inputs,
@@ -46,14 +48,16 @@ use crate::api::{
 
 const CHUNK: usize = 200;
 const IDLE_WAKE: Duration = Duration::from_secs(30);
+const STALE_EVERY: TimeDelta = TimeDelta::hours(1);
+const FRESH: TimeDelta = TimeDelta::hours(24);
 const SETTLE: Duration = Duration::from_secs(2);
 
 const ISSUES_SQL: &str = concat!(
 	"SELECT g.id, g.state, g.labels, g.body, g.issue_type, g.github_created_at, ",
 	"g.github_updated_at, g.last_comment_at, g.project_id, p.slug AS project_slug, ",
 	"COALESCE(p.mod_ids, '{}') AS mod_ids, s.fields AS support_fields, ",
-	"s.fixed_in_version, sc.band AS old_band, ",
-	"(sc.issue_id IS NOT NULL) AS scored ",
+	"s.fixed_in_version, sc.band AS old_band, sc.breakdown AS old_breakdown, ",
+	"g.reactions_up, (sc.issue_id IS NOT NULL) AS scored ",
 	"FROM github_issues g LEFT JOIN support_projects p ON p.id = g.project_id ",
 	"LEFT JOIN support_issues s ON s.id = g.support_issue_id ",
 	"LEFT JOIN issue_scores sc ON sc.issue_id = g.id ",
@@ -134,6 +138,8 @@ struct IssueRow {
 	support_fields: Option<Value>,
 	fixed_in_version: Option<String>,
 	old_band: Option<i16>,
+	old_breakdown: Option<Value>,
+	reactions_up: i32,
 	scored: bool
 }
 
@@ -520,6 +526,7 @@ fn inputs_for(
 		tickets_prev_7d: i64::try_from(tickets_prev_7d).unwrap_or(i64::MAX),
 		incident,
 		reach,
+		upvotes: i64::from(row.reactions_up.max(0)),
 		has_repro,
 		repro_source,
 		regression,
@@ -535,14 +542,16 @@ async fn store(
 	scored: Scored,
 	manual: Option<i16>,
 	version: u32
-) -> Result<(), DbErr> {
+) -> Result<Option<Moved>, DbErr> {
 	let band = effective_band(manual, scored.computed_band);
+	let breakdown = json!(scored.breakdown);
+	let signal = biggest_rise(row.old_breakdown.as_ref(), &breakdown);
 	db.execute(statement(UPSERT_SCORE_SQL, vec![
 		row.id.into(),
 		scored.score.into(),
 		scored.computed_band.into(),
 		band.into(),
-		json!(scored.breakdown).into(),
+		breakdown.into(),
 		scored.inputs.into(),
 		i32::try_from(version).unwrap_or(i32::MAX).into(),
 	]))
@@ -563,7 +572,27 @@ async fn store(
 		)
 		.await?;
 	}
-	Ok(())
+	if row.old_band == Some(band) {
+		return Ok(None);
+	}
+	Ok(Some(Moved {
+		issue_id: row.id,
+		from: row.old_band,
+		to: band,
+		score: scored.score,
+		signal,
+		set_by: None
+	}))
+}
+
+async fn store_fingerprints(
+	db: &impl ConnectionTrait,
+	row: &IssueRow,
+	tickets: &[TicketRow]
+) -> Result<(), DbErr> {
+	let linked = fingerprints::of_tickets(tickets.iter().map(|ticket| ticket.log_summary.as_ref()));
+	let pasted = fingerprints::of_body(&row.body);
+	fingerprints::sync(db, row.id, &linked, &pasted).await
 }
 
 pub(super) fn effective_band(manual: Option<i16>, computed: i16) -> i16 {
@@ -587,12 +616,24 @@ async fn store_facts(
 	Ok(())
 }
 
+#[derive(Debug, Default)]
+struct Outcome {
+	done: usize,
+	moves: Vec<(Moved, bool)>
+}
+
 pub(super) async fn rescore(state: &ApiState, ids: &[Uuid]) -> Result<usize, DbErr> {
+	let mut outcome = Outcome::default();
+	let ran = run(state, ids, &mut outcome).await;
+	alerts::band_moved(state, outcome.moves).await;
+	ran.map(|()| outcome.done)
+}
+
+async fn run(state: &ApiState, ids: &[Uuid], outcome: &mut Outcome) -> Result<(), DbErr> {
 	let settings = state.settings.get().issue_tracker.clone();
 	let db = &state.database;
 	let runtime = state.support_runtime.tracker();
 	let forced = runtime.forced();
-	let mut done = 0;
 	for chunk in ids.chunks(CHUNK) {
 		let rows: Vec<IssueRow> =
 			IssueRow::find_by_statement(statement(ISSUES_SQL, vec![
@@ -613,21 +654,27 @@ pub(super) async fn rescore(state: &ApiState, ids: &[Uuid]) -> Result<usize, DbE
 			let scored = compute(&inputs, &settings);
 			let tickets = batch.tickets.get(&row.id).map_or(&[][..], Vec::as_slice);
 			store_facts(db, row, inputs.kind, last_activity(row, tickets)).await?;
+			store_fingerprints(db, row, tickets).await?;
 			let manual = batch
 				.overrides
 				.get(&row.id)
 				.and_then(|item| item.manual_band);
-			store(db, row, scored, manual, settings.version).await?;
+			if let Some(moved) = store(db, row, scored, manual, settings.version).await?
+				&& row.state == "open"
+			{
+				let fresh = now - utc(row.github_created_at) < FRESH;
+				outcome.moves.push((moved, fresh));
+			}
 			if forced.contains(&row.id) {
 				runtime.unforce(row.id);
 			}
-			done += 1;
+			outcome.done += 1;
 		}
 	}
-	Ok(done)
+	Ok(())
 }
 
-pub(super) async fn rescore_open(state: &ApiState) -> Result<usize, DbErr> {
+async fn open_ids(state: &ApiState) -> Result<Vec<Uuid>, DbErr> {
 	let mut ids: HashSet<Uuid> = state
 		.database
 		.query_all(statement(OPEN_SQL, Vec::new()))
@@ -636,8 +683,25 @@ pub(super) async fn rescore_open(state: &ApiState) -> Result<usize, DbErr> {
 		.filter_map(|row| row.try_get("", "id").ok())
 		.collect();
 	ids.extend(state.support_runtime.tracker().forced());
-	let ids: Vec<Uuid> = ids.into_iter().collect();
+	Ok(ids.into_iter().collect())
+}
+
+pub(super) async fn rescore_open(state: &ApiState) -> Result<usize, DbErr> {
+	let ids = open_ids(state).await?;
 	rescore(state, &ids).await
+}
+
+async fn rescore_for_settings(state: &ApiState) -> Result<(), DbErr> {
+	let ids = open_ids(state).await?;
+	let mut outcome = Outcome::default();
+	let ran = run(state, &ids, &mut outcome).await;
+	let entered = outcome
+		.moves
+		.iter()
+		.filter(|(moved, _)| moved.to == 0 && moved.from.is_some_and(|from| from != 0))
+		.count();
+	let alerted = alerts::scoring_changed(state, entered).await;
+	ran.and(alerted)
 }
 
 async fn scored_on_old_settings(state: &ApiState, version: u32) -> bool {
@@ -660,6 +724,7 @@ pub(super) fn spawn_scorer(state: ApiState) {
 	tokio::spawn(async move {
 		let runtime = state.support_runtime.tracker();
 		let mut version = None;
+		let mut stale_checked: Option<DateTime<Utc>> = None;
 		loop {
 			select! {
 				() = runtime.woken() => {}
@@ -676,11 +741,18 @@ pub(super) fn spawn_scorer(state: ApiState) {
 					tracing::warn!(%error, "couldn't refresh project reach");
 				}
 				runtime.take_dirty();
-				if let Err(error) = rescore_open(&state).await {
+				if let Err(error) = rescore_for_settings(&state).await {
 					tracing::warn!(%error, "couldn't rescore open issues after a settings change");
 				}
 			}
 			version = Some(current);
+			let now = Utc::now();
+			if stale_checked.is_none_or(|at| now - at >= STALE_EVERY) {
+				stale_checked = Some(now);
+				if let Err(error) = alerts::stale_p0(&state).await {
+					tracing::warn!(%error, "couldn't check for stale P0 issues");
+				}
+			}
 			let dirty = runtime.take_dirty();
 			if dirty.is_empty() {
 				continue;
@@ -720,6 +792,8 @@ mod tests {
 			support_fields: None,
 			fixed_in_version: Some("1.5.1".to_owned()),
 			old_band: None,
+			old_breakdown: None,
+			reactions_up: 0,
 			scored
 		}
 	}

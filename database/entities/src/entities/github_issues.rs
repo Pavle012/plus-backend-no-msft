@@ -26,6 +26,7 @@ pub struct Model {
 	pub labels: Vec<String>,
 	pub assignee_logins: Vec<String>,
 	pub comments_count: i32,
+	pub reactions_up: i32,
 	pub support_issue_id: Option<Uuid>,
 	pub project_id: Option<Uuid>,
 	#[sea_orm(column_type = "Text")]
