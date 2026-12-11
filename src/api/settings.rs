@@ -16,7 +16,10 @@ use serde_json::Value;
 
 use crate::api::{
 	permissions::perm,
-	support::settings::{SupportAgentSettings, SupportKbSettings, SupportSettings},
+	support::{
+		settings::{SupportAgentSettings, SupportKbSettings, SupportSettings},
+		tracker::settings::{IssueTrackerSettings, edit_versioned}
+	},
 	v1::MAX_UNCOMPRESSED_BYTES,
 };
 
@@ -36,6 +39,7 @@ pub(crate) struct Settings {
 	pub(crate) support_agent: SupportAgentSettings,
 	pub(crate) support_kb: SupportKbSettings,
 	pub(crate) admin: Admin,
+	pub(crate) issue_tracker: IssueTrackerSettings,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -223,6 +227,7 @@ impl Settings {
 			.validate()
 			.and_then(|()| self.support_agent.validate())
 			.and_then(|()| self.support_kb.validate())
+			.and_then(|()| self.issue_tracker.validate())
 			.map_err(|message| SettingsError::Invalid(message.to_owned()))
 	}
 }
@@ -285,7 +290,10 @@ impl SharedSettings {
 		&self,
 		patch: Value,
 	) -> Result<(Arc<Settings>, Arc<Settings>), SettingsError> {
-		self.update_with(|value| merge(value, patch), |_, _| Ok::<_, SettingsError>(()))
+		self.update_with(
+			|value| edit_versioned(value, false, |value| merge(value, patch)),
+			|_, _| Ok::<_, SettingsError>(()),
+		)
 	}
 
 	pub(crate) fn update_with<E: From<SettingsError>>(
