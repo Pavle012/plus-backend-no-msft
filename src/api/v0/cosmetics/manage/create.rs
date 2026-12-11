@@ -333,8 +333,8 @@ where
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct CosmeticUploadRequest {
-	#[schemars(with = "String")]
-	file: String,
+	#[schemars(with = "Option<String>")]
+	file: Option<String>,
 	/// The cosmetic type: one of `cape`, `backpack`, `glasses`, `wings`, `glove`,
 	/// `hat`, `aura`, `boots`, `shoulder`, `emote`.
 	r#type: String,
@@ -349,6 +349,7 @@ struct CosmeticUploadRequest {
 	base_price: Option<f32>,
 	/// One or more allowed body slots (repeat the field for multiple).
 	/// not required for emotes
+	#[schemars(default)]
 	slots: Vec<String>,
 	/// Optional group name. When set, this cosmetic becomes a variant of the
 	/// (find-or-created) group of the same name and type, so the player buys
