@@ -45,7 +45,8 @@ use crate::api::{
 		staff::{
 			access::{NoteGate, ReadGate, StaffGate, SupportStaff, maintained_projects},
 			views::user_names
-		}
+		},
+		tracker::fingerprints
 	}
 };
 
@@ -265,7 +266,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Link to issue: tie a fingerprint to an existing issue")
 		.description(
 			"Sets the fingerprint's issue, replacing any earlier one, so one diagnosis \
-			 per issue catches the next ticket with it. `409 issue_gone` when the issue \
+			 per issue catches the next ticket with it. A \"not this bug\" removal of \
+			 the fingerprint from that issue is undone. `409 issue_gone` when the issue \
 			 was deleted on GitHub or moved out. `MANAGE_SUPPORT`, or a `SUPPORT_DEV` \
 			 maintainer of the fingerprint's project."
 		)
@@ -600,6 +602,7 @@ pub(super) async fn link(
 	let mut active: support_crash_fingerprints::ActiveModel = row.into();
 	active.issue_id = Set(Some(issue.id));
 	active.update(db).await?;
+	fingerprints::restore_linked(&state, issue.id, &fingerprint, staff.user.id).await?;
 	Ok(Json(Linked {
 		fingerprint,
 		issue_id: issue.id

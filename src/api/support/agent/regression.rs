@@ -19,13 +19,16 @@ use entities::{
 		SupportAttachmentKind,
 		SupportAttachmentStorage,
 		SupportAuthorKind,
+		SupportIssueState,
 		SupportReadVia,
 		SupportResolution
 	},
 	support_attachments,
 	support_events,
+	support_issues,
 	support_messages,
 	support_regression_cases,
+	support_ticket_issues,
 	support_tickets
 };
 use s3::error::S3Error;
@@ -61,7 +64,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::AgentCaller,
+			agent::{AgentCaller, tickets::matching_issue},
 			read_log,
 			redaction,
 			requests,
@@ -95,6 +98,9 @@ const REFRESH_EXPIRY: &str =
 const EXPIRE_ORPHANS: &str =
 	"UPDATE support_regression_cases SET expires_at = created_at + make_interval(days => \
 	 $1) WHERE ticket_id IS NULL AND expires_at IS NULL";
+const GITHUB_ISSUE_BEFORE: &str =
+	"SELECT 1 AS found FROM github_issues g JOIN github_repos r ON r.id = g.repo_id \
+	 WHERE lower(r.full_name) = lower($1) AND g.number = $2 AND g.github_created_at < $3";
 
 type AdminGate = StaffGate<{ perm::ADMINISTRATOR }>;
 
@@ -423,8 +429,9 @@ pub(super) fn add_doc(op: TransformOperation) -> TransformOperation {
 			 copies of their log and text files, the ticket's `client_info` (left out \
 			 when a \
 			 file sent for a request after the reply may have changed it) and \
-			 `log_summary` (left out when it came from a later message), and \
-			 `expected`: \
+			 `log_summary` (left out when it came from a later message), the \
+			 `matching_issue` the agent would see for that log summary (as on the \
+			 agent's ticket, else null), and `expected`: \
 			 `root_cause` (one of the eval's root causes), \
 			 `resolution`, optional `resolution_detail` (the mod's name for \
 			 `third_party_mod`), `handoff` with an optional `handoff_reason`, and \
@@ -529,6 +536,14 @@ pub(super) async fn add(
 		Some(until) if info_changed_after(db, ticket.id, until).await? => None,
 		_ => ticket.client_info.clone()
 	};
+	let matching_issue = matching_before(
+		db,
+		ticket.id,
+		until.unwrap_or(review.created_at),
+		log_summary.as_ref(),
+		&settings.support.github_repos
+	)
+	.await?;
 	let owners: HashMap<Uuid, i64> = attachments
 		.iter()
 		.map(|attachment| (attachment.id, attachment.message_id))
@@ -573,6 +588,7 @@ pub(super) async fn add(
 		client_info: Set(client_info),
 		log_summary: Set(log_summary),
 		expected: Set(serde_json::to_value(&expected).unwrap_or_else(|_| json!({}))),
+		matching_issue: Set(matching_issue),
 		created_by: Set(Some(staff.user.id)),
 		created_at: Set(now),
 		expires_at: Set(expires_at)
@@ -601,6 +617,60 @@ pub(super) async fn add(
 		.pop()
 		.ok_or_else(|| SupportError::internal("regression case view missing"))?;
 	Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn matching_before(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	cutoff: DateTime<FixedOffset>,
+	summary: Option<&Value>,
+	repos: &[String]
+) -> SupportResult<Option<Value>> {
+	let links = SupportTicketIssues::find()
+		.filter(support_ticket_issues::Column::TicketId.eq(ticket_id))
+		.all(db)
+		.await?;
+	let earlier: Vec<Uuid> = links
+		.iter()
+		.filter(|link| link.created_at < cutoff)
+		.map(|link| link.issue_id)
+		.collect();
+	if !earlier.is_empty()
+		&& SupportIssues::find()
+			.filter(support_issues::Column::Id.is_in(earlier))
+			.filter(support_issues::Column::State.eq(SupportIssueState::Open))
+			.filter(support_issues::Column::GoneAt.is_null())
+			.count(db)
+			.await? > 0
+	{
+		return Ok(None);
+	}
+	let Some(found) = matching_issue(db, ticket_id, summary, repos).await? else {
+		return Ok(None);
+	};
+	let existed = match (found.issue_id, found.number) {
+		(Some(issue_id), _) => {
+			!links
+				.iter()
+				.any(|link| link.issue_id == issue_id && link.created_at >= cutoff)
+				&& SupportIssues::find_by_id(issue_id)
+					.one(db)
+					.await?
+					.is_some_and(|issue| issue.created_at < cutoff)
+		}
+		(None, Some(number)) => db
+			.query_one(Statement::from_sql_and_values(
+				DbBackend::Postgres,
+				GITHUB_ISSUE_BEFORE,
+				[found.repo.clone().into(), number.into(), cutoff.into()]
+			))
+			.await?
+			.is_some(),
+		(None, None) => false
+	};
+	Ok(existed
+		.then(|| serde_json::to_value(found).ok())
+		.flatten())
 }
 
 async fn info_changed_after(
@@ -766,7 +836,8 @@ pub(super) fn export_doc(op: TransformOperation) -> TransformOperation {
 			 `support-agent eval --dataset` reads: `id`, `created_at` (the first \
 			 message), `regression: true`, the ticket's `source` (its channel), \
 			 `category`, `language` and `persona` while the ticket exists, \
-			 `client_info`, `log_summary`, the \
+			 `client_info`, `log_summary`, `matching_issue` (captured when the case \
+			 was added, else null), the \
 			 contact's redacted `messages` with `at` and the files they carried, \
 			 `attachments` with their redacted `text` inline, and `expected` with the \
 			 reviewer's fields plus `resolutions` and `human_only` (from `handoff`), \
@@ -836,6 +907,7 @@ pub(super) async fn export(
 			"persona": ticket.and_then(|ticket| ticket.persona.clone()),
 			"client_info": case.client_info,
 			"log_summary": case.log_summary,
+			"matching_issue": case.matching_issue,
 			"messages": messages,
 			"attachments": attachments,
 			"expected": expected,

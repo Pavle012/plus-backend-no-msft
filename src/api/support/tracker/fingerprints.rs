@@ -78,13 +78,27 @@ const LISTED_SQL: &str = concat!(
 	"WHERE f.issue_id = $1 AND f.removed_at IS NULL ORDER BY tickets DESC, f.created_at"
 );
 const MATCH_SQL: &str = concat!(
-	"SELECT g.id, r.full_name AS repo, g.number ",
+	"SELECT g.id, r.full_name AS repo, g.number, g.title, g.support_issue_id ",
 	"FROM issue_fingerprints f JOIN github_issues g ON g.id = f.issue_id ",
 	"JOIN github_repos r ON r.id = g.repo_id ",
 	"WHERE f.fingerprint = $1 AND f.removed_at IS NULL AND g.state = 'open' ",
-	"AND g.gone_at IS NULL AND r.removed_at IS NULL ",
-	"ORDER BY (SELECT count(*) FROM support_ticket_issues l WHERE l.issue_id = \
-	 g.support_issue_id) DESC, g.github_created_at, g.id LIMIT 1"
+	"AND g.gone_at IS NULL AND r.removed_at IS NULL AND lower(r.full_name) = ANY($2::text[]) ",
+	"ORDER BY (SELECT count(*) FROM support_tickets k WHERE k.id IN (SELECT l.ticket_id ",
+	"FROM support_ticket_issues l WHERE l.issue_id = g.support_issue_id) ",
+	"OR k.incident_id IN (SELECT i.id FROM support_incidents i WHERE ",
+	incident_url_matches!(),
+	")) DESC, g.github_created_at, g.id LIMIT 1"
+);
+
+const REMOVED_SQL: &str = concat!(
+	"SELECT 1 AS removed FROM issue_fingerprints f JOIN github_issues g ON g.id = f.issue_id ",
+	"WHERE g.support_issue_id = $1 AND f.fingerprint = $2 AND f.removed_at IS NOT NULL"
+);
+const RESTORE_SQL: &str = concat!(
+	"UPDATE issue_fingerprints f SET removed_at = NULL, removed_by = NULL, ",
+	"source = 'maintainer', added_by = $3 FROM github_issues g ",
+	"WHERE g.id = f.issue_id AND g.support_issue_id = $1 AND f.fingerprint = $2 ",
+	"AND f.removed_at IS NOT NULL RETURNING f.issue_id AS id"
 );
 
 type WriteGate = StaffGate<WRITE_ANY>;
@@ -167,19 +181,80 @@ pub(super) async fn sync(
 pub(in crate::api) struct FingerprintMatch {
 	pub(in crate::api) id: Uuid,
 	pub(in crate::api) repo: String,
-	pub(in crate::api) number: i32
+	pub(in crate::api) number: i32,
+	pub(in crate::api) title: String,
+	pub(in crate::api) support_issue_id: Option<Uuid>
 }
 
 pub(in crate::api) async fn matching_issue(
 	db: &impl ConnectionTrait,
-	fingerprint: &str
+	fingerprint: &str,
+	repos: &[String]
 ) -> Result<Option<FingerprintMatch>, DbErr> {
 	let Some(fingerprint) = normalized(fingerprint) else {
 		return Ok(None);
 	};
-	FingerprintMatch::find_by_statement(statement(MATCH_SQL, vec![fingerprint.into()]))
-		.one(db)
-		.await
+	let repos: Vec<String> = repos.iter().map(|repo| repo.trim().to_ascii_lowercase()).collect();
+	FingerprintMatch::find_by_statement(statement(MATCH_SQL, vec![
+		fingerprint.into(),
+		repos.into(),
+	]))
+	.one(db)
+	.await
+}
+
+pub(in crate::api) async fn removed_from(
+	db: &impl ConnectionTrait,
+	support_issue_id: Uuid,
+	fingerprint: &str
+) -> Result<bool, DbErr> {
+	let Some(fingerprint) = normalized(fingerprint) else {
+		return Ok(false);
+	};
+	Ok(db
+		.query_one(statement(REMOVED_SQL, vec![
+			support_issue_id.into(),
+			fingerprint.into(),
+		]))
+		.await?
+		.is_some())
+}
+
+pub(in crate::api) async fn restore_linked(
+	state: &ApiState,
+	support_issue_id: Uuid,
+	fingerprint: &str,
+	user_id: i32
+) -> Result<(), DbErr> {
+	let Some(fingerprint) = normalized(fingerprint) else {
+		return Ok(());
+	};
+	let db = &state.database;
+	let restored: Vec<Uuid> =
+		HiddenIssue::find_by_statement(statement(RESTORE_SQL, vec![
+			support_issue_id.into(),
+			fingerprint.clone().into(),
+			user_id.into(),
+		]))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|issue| issue.id)
+		.collect();
+	for issue_id in &restored {
+		write_event(
+			db,
+			*issue_id,
+			Some(user_id),
+			"fingerprint_added",
+			json!({ "fingerprint": fingerprint, "source": MAINTAINER })
+		)
+		.await?;
+	}
+	if !restored.is_empty() {
+		state.support_runtime.tracker().mark_dirty(restored);
+	}
+	Ok(())
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -240,10 +315,11 @@ pub(super) async fn listed(
 	{
 		elsewhere.entry(row.fingerprint).or_default().push(row.issue);
 	}
+	let repos = state.settings.get().support.github_repos.clone();
 	let mut views = Vec::with_capacity(rows.len());
 	for row in rows {
 		let also_on = elsewhere.remove(&row.fingerprint).unwrap_or_default();
-		let found = matching_issue(db, &row.fingerprint).await?;
+		let found = matching_issue(db, &row.fingerprint, &repos).await?;
 		let matches_here = found.as_ref().is_some_and(|found| found.id == issue_id);
 		let matched_issue = found
 			.map(|found| format!("{}#{}", found.repo, found.number))
