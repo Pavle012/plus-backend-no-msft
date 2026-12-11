@@ -312,6 +312,7 @@ async fn set_band(
 		from: Some(scores.band),
 		to: band,
 		score: scores.score,
+		previous_score: None,
 		signal: manual.map(|_| "Priority set by hand".to_owned()),
 		set_by: Some(user_id)
 	}))

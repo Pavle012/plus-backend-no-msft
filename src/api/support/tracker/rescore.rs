@@ -56,7 +56,8 @@ const ISSUES_SQL: &str = concat!(
 	"SELECT g.id, g.state, g.labels, g.body, g.issue_type, g.github_created_at, ",
 	"g.github_updated_at, g.last_comment_at, g.project_id, p.slug AS project_slug, ",
 	"COALESCE(p.mod_ids, '{}') AS mod_ids, s.fields AS support_fields, ",
-	"s.fixed_in_version, sc.band AS old_band, sc.breakdown AS old_breakdown, ",
+	"s.fixed_in_version, sc.band AS old_band, sc.score AS old_score, ",
+	"sc.breakdown AS old_breakdown, ",
 	"g.reactions_up, (sc.issue_id IS NOT NULL) AS scored ",
 	"FROM github_issues g LEFT JOIN support_projects p ON p.id = g.project_id ",
 	"LEFT JOIN support_issues s ON s.id = g.support_issue_id ",
@@ -138,6 +139,7 @@ struct IssueRow {
 	support_fields: Option<Value>,
 	fixed_in_version: Option<String>,
 	old_band: Option<i16>,
+	old_score: Option<f64>,
 	old_breakdown: Option<Value>,
 	reactions_up: i32,
 	scored: bool
@@ -580,6 +582,7 @@ async fn store(
 		from: row.old_band,
 		to: band,
 		score: scored.score,
+		previous_score: row.old_score,
 		signal,
 		set_by: None
 	}))
@@ -794,6 +797,7 @@ mod tests {
 			support_fields: None,
 			fixed_in_version: Some("1.5.1".to_owned()),
 			old_band: None,
+			old_score: None,
 			old_breakdown: None,
 			reactions_up: 0,
 			scored

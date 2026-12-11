@@ -1,5 +1,16 @@
-use entities::{prelude::*, staff_github_links, support_alerts};
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult, Statement, Value as SqlValue};
+use entities::{prelude::*, staff_github_links, support_alerts, support_settings_history};
+use sea_orm::{
+	ConnectionTrait,
+	DbBackend,
+	DbErr,
+	EntityTrait,
+	FromQueryResult,
+	QueryFilter,
+	QueryOrder,
+	Statement,
+	Value as SqlValue,
+	sea_query::Expr
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -7,7 +18,7 @@ use super::{
 	access::Viewer,
 	routes::visible_row,
 	score::{band_name, round1},
-	settings::AlertSettings,
+	settings::{AlertSettings, SETTINGS_KEY},
 	store::write_event
 };
 use crate::api::{
@@ -17,7 +28,7 @@ use crate::api::{
 		alerts::{FEED_UPSERT, ISSUE_ALERT, raise, view},
 		away::is_away,
 		push::PushKind,
-		staff::{access::maintained_projects, events::StaffEvent}
+		staff::{access::maintained_projects, events::StaffEvent, views::user_names}
 	}
 };
 
@@ -39,8 +50,10 @@ const CLAIM_SQL: &str = concat!(
 );
 const FACTS_SQL: &str = concat!(
 	"SELECT g.id, r.full_name AS repo, g.number, g.title, g.state, g.project_id, ",
-	"p.maintainer_ids FROM github_issues g JOIN github_repos r ON r.id = g.repo_id ",
-	"LEFT JOIN support_projects p ON p.id = g.project_id WHERE g.id = $1"
+	"p.maintainer_ids, sc.score FROM github_issues g ",
+	"JOIN github_repos r ON r.id = g.repo_id ",
+	"LEFT JOIN support_projects p ON p.id = g.project_id ",
+	"LEFT JOIN issue_scores sc ON sc.issue_id = g.id WHERE g.id = $1"
 );
 const MANAGERS_SQL: &str = concat!(
 	"SELECT ur.user_id FROM user_role ur JOIN role r ON r.id = ur.role_id ",
@@ -79,6 +92,7 @@ pub(super) struct Moved {
 	pub(super) from: Option<i16>,
 	pub(super) to: i16,
 	pub(super) score: f64,
+	pub(super) previous_score: Option<f64>,
 	pub(super) signal: Option<String>,
 	pub(super) set_by: Option<i32>
 }
@@ -91,7 +105,8 @@ struct Facts {
 	title: String,
 	state: String,
 	project_id: Option<Uuid>,
-	maintainer_ids: Option<Vec<i32>>
+	maintainer_ids: Option<Vec<i32>>,
+	score: Option<f64>
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -311,6 +326,7 @@ async fn send(
 	}
 	let url = format!("/issues?issue={issue_id}");
 	let body = push_body(kind, &facts, moved, settings);
+	let score = moved.map(|moved| moved.score).or(facts.score);
 	for user_id in &users {
 		let alert = raise(
 			db,
@@ -325,7 +341,9 @@ async fn send(
 				"project_id": facts.project_id,
 				"from": moved.and_then(|moved| moved.from).map(band_name),
 				"band": moved.map_or("p0", |moved| band_name(moved.to)),
-				"score": moved.map(|moved| moved.score),
+				"score": score,
+				"previous_score": moved.and_then(|moved| moved.previous_score),
+				"stale_hours": (kind == STALE_P0).then_some(settings.stale_p0_hours),
 				"signal": moved.and_then(|moved| moved.signal.clone()),
 				"url": url
 			})
@@ -341,7 +359,7 @@ async fn send(
 		json!({
 			"kind": kind,
 			"band": moved.map_or("p0", |moved| band_name(moved.to)),
-			"score": moved.map(|moved| moved.score),
+			"score": score,
 			"recipients": users.len()
 		})
 	)
@@ -387,6 +405,17 @@ pub(super) async fn scoring_changed(state: &ApiState, entered_p0: usize) -> Resu
 	} else {
 		format!("The scoring change moved {entered_p0} issues into P0.")
 	};
+	let change = SupportSettingsHistory::find()
+		.filter(Expr::cust_with_values(
+			"starts_with(support_settings_history.key, $1)",
+			[format!("{SETTINGS_KEY}.")]
+		))
+		.order_by_desc(support_settings_history::Column::Id)
+		.one(db)
+		.await?;
+	let actor = change.as_ref().and_then(|change| change.actor_user_id);
+	let actor_name = user_names(db, actor).await?.into_values().next();
+	let settings_key = change.map(|change| change.key);
 	for user_id in users {
 		let lists_issues = viewer_for(db, user_id)
 			.await?
@@ -399,6 +428,8 @@ pub(super) async fn scoring_changed(state: &ApiState, entered_p0: usize) -> Resu
 				"user_id": user_id,
 				"alert": SCORING_CHANGE,
 				"entered_p0": entered_p0,
+				"actor_name": actor_name,
+				"settings_key": settings_key,
 				"url": url
 			})
 		)
