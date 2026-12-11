@@ -1362,8 +1362,23 @@ mod tests {
 		let id = Uuid::new_v4();
 		let subscriptions = watching.iter().copied().collect::<HashSet<_>>();
 		let kind = ClientKind::Game;
-		rt.connections.write().await.insert(id, RealtimeConnection { owner, tx, subscriptions, kind, access });
-		rt.connections_by_owner.write().await.entry(owner).or_default().insert(id);
+		rt.connections.write().await.insert(
+			id,
+			RealtimeConnection {
+				owner,
+				tx,
+				subscriptions,
+				kind,
+				access,
+				features: HashSet::new(),
+			},
+		);
+		rt.connections_by_owner
+			.write()
+			.await
+			.entry(owner)
+			.or_default()
+			.insert(id);
 		for player in watching {
 			rt.watchers.write().await.entry(*player).or_default().insert(id);
 		}

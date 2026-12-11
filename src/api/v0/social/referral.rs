@@ -8,7 +8,7 @@ use aide::{
 use axum::{Json, extract::State};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entities::{
-	friend_referral, prelude::*, relationship_requests,
+	friend_referral, prelude::*, relationship_requests, relationships,
 	sea_orm_active_enums::RelationshipRequestStatus, user,
 };
 use schemars::JsonSchema;
@@ -24,7 +24,10 @@ use crate::{
 		ApiState,
 		v0::{
 			account::AuthenticatedPlayer,
-			social::{SocialError, is_blocked_either_way, requests::make_friends},
+			social::{
+				SocialError, canonical_pair, check_friend_caps, is_blocked_either_way,
+				lock_friend_lists, presence::forget_friends, requests::make_friends,
+			},
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
 	},
@@ -145,10 +148,11 @@ async fn redeem(
 		return Err(SocialError::SelfTarget);
 	}
 	if is_blocked_either_way(&state, player.id, owner.id).await? {
-		return Err(SocialError::Blocked);
+		return Err(SocialError::ReferralCodeUnknown);
 	}
 
 	let txn = state.database.begin().await?;
+	lock_friend_lists(&txn, player.id, owner.id).await?;
 	FriendReferral::insert(friend_referral::ActiveModel {
 		referred_id: Set(player.id),
 		referrer_id: Set(owner.id),
@@ -160,9 +164,20 @@ async fn redeem(
 		Some(SqlErr::UniqueConstraintViolation(_)) => SocialError::AlreadyReferred,
 		_ => error.into(),
 	})?;
+	let (low, high) = canonical_pair(player.id, owner.id);
+	let already_friends = Relationships::find()
+		.filter(relationships::Column::UserAId.eq(low))
+		.filter(relationships::Column::UserBId.eq(high))
+		.one(&txn)
+		.await?
+		.is_some();
+	if !already_friends {
+		check_friend_caps(&state, &txn, player.id, owner.id).await?;
+	}
 	make_friends(&txn, player.id, owner.id).await?;
 	accept_pending_requests(&txn, player.id, owner.id).await?;
 	txn.commit().await?;
+	forget_friends(&state, &[player.minecraft_uuid, owner.minecraft_uuid]);
 
 	send_to_owner(&state, owner.minecraft_uuid, || {
 		ClientBoundPacket::ReferralRedeemed {

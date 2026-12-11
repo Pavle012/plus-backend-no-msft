@@ -22,7 +22,7 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-	QueryFilter, Set, sea_query::OnConflict,
+	QueryFilter, Set, TransactionTrait, sea_query::OnConflict,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -33,7 +33,9 @@ use crate::{
 		v0::{
 			account::AuthenticatedPlayer,
 			social::{
-				SocialError, canonical_pair, find_user_by_uuid, is_blocked_either_way,
+				SocialError, accepts_requests_from, canonical_pair, check_friend_caps,
+				find_user_by_uuid, is_blocked_either_way, lock_friend_lists,
+				presence::forget_friends,
 			},
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
@@ -330,19 +332,25 @@ async fn send(
 		.one(&state.database)
 		.await?
 	{
+		let txn = state.database.begin().await?;
+		lock_friend_lists(&txn, player.id, target.id).await?;
+		check_friend_caps(&state, &txn, player.id, target.id).await?;
 		let mut active: relationship_requests::ActiveModel = incoming.clone().into();
 		active.status = Set(RelationshipRequestStatus::Accepted);
 		active.responded_at = Set(Some(Utc::now().into()));
-		active.update(&state.database).await?;
+		active.update(&txn).await?;
 
-		make_friends(&state.database, player.id, target.id).await?;
+		make_friends(&txn, player.id, target.id).await?;
+		txn.commit().await?;
+		forget_friends(&state, &[player.minecraft_uuid, target.minecraft_uuid]);
 
-		send_to_owner(&state, target.minecraft_uuid, || {
-			ClientBoundPacket::FriendRequestUpdated {
-				request_id: incoming.id,
-				status: "accepted".to_string(),
-			}
-		})
+		request_updated(
+			&state,
+			Some(target.minecraft_uuid),
+			player.minecraft_uuid,
+			incoming.id,
+			"accepted",
+		)
 		.await;
 
 		return Ok((StatusCode::OK, Json(None)));
@@ -359,6 +367,10 @@ async fn send(
 	if existing_outgoing.is_some() {
 		return Err(SocialError::RequestAlreadyPending);
 	}
+	if !accepts_requests_from(&state, player.id, target.id).await? {
+		return Err(SocialError::FriendRequestsClosed);
+	}
+	check_friend_caps(&state, &state.database, player.id, target.id).await?;
 
 	let request = RelationshipRequests::insert(relationship_requests::ActiveModel {
 		sender_id: Set(player.id),
@@ -389,6 +401,22 @@ async fn send(
 	))
 }
 
+async fn request_updated(
+	state: &ApiState,
+	other: Option<Uuid>,
+	actor: Uuid,
+	request_id: i32,
+	status: &str,
+) {
+	for owner in other.into_iter().chain([actor]) {
+		send_to_owner(state, owner, || ClientBoundPacket::FriendRequestUpdated {
+			request_id,
+			status: status.to_owned(),
+		})
+		.await;
+	}
+}
+
 async fn load_pending_request(
 	state: &ApiState,
 	id: i32,
@@ -410,26 +438,26 @@ async fn accept(
 	if request.recipient_id != player.id {
 		return Err(SocialError::RequestForbidden);
 	}
+	let txn = state.database.begin().await?;
+	lock_friend_lists(&txn, player.id, request.sender_id).await?;
+	check_friend_caps(&state, &txn, player.id, request.sender_id).await?;
 
 	let mut active: relationship_requests::ActiveModel = request.clone().into();
 	active.status = Set(RelationshipRequestStatus::Accepted);
 	active.responded_at = Set(Some(Utc::now().into()));
-	active.update(&state.database).await?;
+	active.update(&txn).await?;
 
-	make_friends(&state.database, player.id, request.sender_id).await?;
+	make_friends(&txn, player.id, request.sender_id).await?;
+	txn.commit().await?;
 
-	if let Some(sender) = User::find_by_id(request.sender_id)
+	let sender = User::find_by_id(request.sender_id)
 		.one(&state.database)
 		.await?
-	{
-		send_to_owner(&state, sender.minecraft_uuid, || {
-			ClientBoundPacket::FriendRequestUpdated {
-				request_id: request.id,
-				status: "accepted".to_string(),
-			}
-		})
-		.await;
+		.map(|sender| sender.minecraft_uuid);
+	if let Some(sender) = sender {
+		forget_friends(&state, &[player.minecraft_uuid, sender]);
 	}
+	request_updated(&state, sender, player.minecraft_uuid, request.id, "accepted").await;
 
 	Ok(StatusCode::NO_CONTENT)
 }
@@ -450,18 +478,11 @@ async fn decline(
 	active.responded_at = Set(Some(Utc::now().into()));
 	active.update(&state.database).await?;
 
-	if let Some(sender) = User::find_by_id(request.sender_id)
+	let sender = User::find_by_id(request.sender_id)
 		.one(&state.database)
 		.await?
-	{
-		send_to_owner(&state, sender.minecraft_uuid, || {
-			ClientBoundPacket::FriendRequestUpdated {
-				request_id: request.id,
-				status: "declined".to_string(),
-			}
-		})
-		.await;
-	}
+		.map(|sender| sender.minecraft_uuid);
+	request_updated(&state, sender, player.minecraft_uuid, request.id, "declined").await;
 
 	Ok(StatusCode::NO_CONTENT)
 }
@@ -477,10 +498,16 @@ async fn cancel(
 		return Err(SocialError::RequestForbidden);
 	}
 
-	let mut active: relationship_requests::ActiveModel = request.into();
+	let mut active: relationship_requests::ActiveModel = request.clone().into();
 	active.status = Set(RelationshipRequestStatus::Cancelled);
 	active.responded_at = Set(Some(Utc::now().into()));
 	active.update(&state.database).await?;
+
+	let recipient = User::find_by_id(request.recipient_id)
+		.one(&state.database)
+		.await?
+		.map(|recipient| recipient.minecraft_uuid);
+	request_updated(&state, recipient, player.minecraft_uuid, request.id, "cancelled").await;
 
 	Ok(StatusCode::NO_CONTENT)
 }
