@@ -12,7 +12,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
 	api_token,
 	prelude::*,
-	sea_orm_active_enums::{ImpersonationMode, StaffAccessScope},
+	sea_orm_active_enums::{AuditVia, ImpersonationMode, StaffAccessScope},
 	staff_access_log, staff_impersonations, user,
 };
 use schemars::JsonSchema;
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
 	api::{
-		ApiState,
+		ApiState, mcp,
 		permissions::{Caller, Require, perm},
 		v0::social::SocialApiError,
 	},
@@ -74,6 +74,13 @@ pub(crate) async fn record(
 	scope: StaffAccessScope,
 	access: Access,
 ) -> Result<(), DbErr> {
+	let via = if mcp::audit::active() {
+		AuditVia::Mcp
+	} else if access.api_token_id.is_some() {
+		AuditVia::Api
+	} else {
+		AuditVia::Panel
+	};
 	StaffAccessLog::insert(staff_access_log::ActiveModel {
 		id: NotSet,
 		staff_id: Set(access.staff_id),
@@ -89,6 +96,7 @@ pub(crate) async fn record(
 		mode: Set(access.mode),
 		full_reason: Set(access.full_reason),
 		ended_at: NotSet,
+		via: Set(Some(via)),
 	})
 	.exec_without_returning(db)
 	.await?;
