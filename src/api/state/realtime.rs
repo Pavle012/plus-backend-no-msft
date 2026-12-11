@@ -1,15 +1,17 @@
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{BTreeMap, HashMap, HashSet},
 	sync::{
 		Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak,
 		atomic::{AtomicU64, Ordering},
 	},
+	time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
 use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_value};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, mpsc};
 use uuid::Uuid;
 
@@ -49,7 +51,10 @@ pub struct RealtimeState {
 	pub bonus_retries: BonusRetries,
 	pub socket_retirements: SocketRetirements,
 	pub player_updates: PlayerLocks,
+	pub unread_pushes: PlayerLocks,
 	pub slot_rules: Arc<RwLock<()>>,
+	pub friend_presence: FriendPresence,
+	pub encounters: Arc<StdMutex<EncounterTracker>>,
 }
 
 impl RealtimeState {
@@ -65,10 +70,19 @@ impl RealtimeState {
 			.filter(|connection| connection.kind == ClientKind::Game)
 			.count();
 
+		let mut features = BTreeMap::new();
+		for feature in connections
+			.values()
+			.flat_map(|connection| &connection.features)
+		{
+			*features.entry(*feature).or_insert(0) += 1;
+		}
+
 		ConnectionCounts {
 			total,
 			game,
 			other: total - game,
+			features,
 		}
 	}
 
@@ -141,6 +155,7 @@ pub struct ConnectionCounts {
 	pub total: usize,
 	pub game: usize,
 	pub other: usize,
+	pub features: BTreeMap<ClientFeature, usize>,
 }
 
 /// A single live websocket connection.
@@ -151,11 +166,106 @@ pub struct RealtimeConnection {
 	pub subscriptions: HashSet<Uuid>,
 	pub kind: ClientKind,
 	pub access: TokenAccess,
+	pub features: HashSet<ClientFeature>,
 }
 
 impl RealtimeConnection {
 	pub fn acts_as_owner(&self) -> bool {
 		self.access != TokenAccess::SpecialChat
+	}
+
+	pub fn supports(&self, feature: ClientFeature) -> bool {
+		self.features.contains(&feature)
+	}
+}
+
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	Hash,
+	PartialOrd,
+	Ord,
+	Serialize,
+	Deserialize,
+	JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFeature {
+	FriendPresence,
+	VoiceProvider,
+}
+
+impl ClientFeature {
+	pub const ALL: [Self; 2] = [Self::FriendPresence, Self::VoiceProvider];
+
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::FriendPresence => "friend_presence",
+			Self::VoiceProvider => "voice_provider",
+		}
+	}
+
+	pub fn parse_list(list: &str) -> HashSet<Self> {
+		list.split(',')
+			.filter_map(|name| from_value(Value::String(name.trim().to_owned())).ok())
+			.collect()
+	}
+}
+
+#[derive(Debug, Default)]
+pub struct EncounterTracker {
+	pub pairs: HashMap<(Uuid, Uuid), PairAccrual>,
+	pub last_tick: Option<Instant>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PairAccrual {
+	pub together: Duration,
+	pub recorded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FriendPresence(Arc<StdMutex<FriendPresenceState>>);
+
+#[derive(Debug)]
+pub struct FriendPresenceState {
+	pub booted_at: Instant,
+	pub announced: HashMap<Uuid, PresenceView>,
+	pub friends: HashMap<Uuid, Arc<HashSet<Uuid>>>,
+	pub epoch: u64,
+	pub offline_timers: HashMap<Uuid, u64>,
+	pub timer_seq: u64,
+	pub ended_activities: HashMap<Uuid, EndedActivity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndedActivity {
+	pub kind: ActivityKind,
+	pub host: Option<String>,
+	pub started_at: DateTime<Utc>,
+	pub ended_at: Instant,
+}
+
+impl Default for FriendPresence {
+	fn default() -> Self {
+		Self(Arc::new(StdMutex::new(FriendPresenceState {
+			booted_at: Instant::now(),
+			announced: HashMap::new(),
+			friends: HashMap::new(),
+			epoch: 0,
+			offline_timers: HashMap::new(),
+			timer_seq: 0,
+			ended_activities: HashMap::new(),
+		})))
+	}
+}
+
+impl FriendPresence {
+	pub fn lock(&self) -> MutexGuard<'_, FriendPresenceState> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 }
 
@@ -170,6 +280,12 @@ pub struct PlayerRuntimeState {
 	pub aura_defaults: HashSet<i32>,
 	/// The status the player picked, `None` meaning derive it from their connection.
 	pub status_override: Option<PlayerStatus>,
+	pub custom_status: Option<CustomStatus>,
+	pub activity: Option<Activity>,
+	pub activity_connection: Option<ConnectionId>,
+	pub activity_host: Option<String>,
+	pub hosted_until: Option<DateTime<Utc>>,
+	pub show_activity: bool,
 	pub bonuses: Vec<BonusRef>,
 	pub pet_play: PetPlay,
 	pub live: bool,
@@ -194,6 +310,88 @@ pub fn effective_status(
 		return PlayerStatus::Offline;
 	}
 	status_override.unwrap_or(PlayerStatus::Online)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CustomStatus {
+	pub text: String,
+	pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl CustomStatus {
+	pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+		self.expires_at.is_none_or(|expires_at| expires_at > now)
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+	Menu,
+	Singleplayer,
+	Hosted,
+	Lan,
+	Multiplayer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Activity {
+	pub kind: ActivityKind,
+	pub label: String,
+	pub name: Option<String>,
+	pub detail: Option<String>,
+	pub started_at: DateTime<Utc>,
+	pub joinable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceView {
+	pub status: PlayerStatus,
+	pub custom_status: Option<CustomStatus>,
+	pub activity: Option<Activity>,
+}
+
+impl PresenceView {
+	pub fn of(connected: bool, runtime: Option<&PlayerRuntimeState>) -> Self {
+		let status = effective_status(
+			connected,
+			runtime.and_then(|runtime| runtime.status_override),
+		);
+		Self {
+			status,
+			custom_status: visible_custom_status(
+				status,
+				runtime.and_then(|runtime| runtime.custom_status.as_ref()),
+			),
+			activity: runtime.and_then(|runtime| visible_activity(status, runtime)),
+		}
+	}
+}
+
+fn visible_activity(
+	status: PlayerStatus,
+	runtime: &PlayerRuntimeState,
+) -> Option<Activity> {
+	let mut activity = runtime
+		.activity
+		.clone()
+		.filter(|_| status != PlayerStatus::Offline && runtime.show_activity)?;
+	activity.joinable = activity.kind == ActivityKind::Hosted
+		&& runtime
+			.hosted_until
+			.is_some_and(|hosted_until| hosted_until > Utc::now());
+	Some(activity)
+}
+
+pub fn visible_custom_status(
+	status: PlayerStatus,
+	custom_status: Option<&CustomStatus>,
+) -> Option<CustomStatus> {
+	custom_status
+		.filter(|custom_status| {
+			status != PlayerStatus::Offline && custom_status.is_live(Utc::now())
+		})
+		.cloned()
 }
 
 pub fn shows_badge(in_game: bool, status_override: Option<PlayerStatus>) -> bool {
@@ -263,6 +461,7 @@ mod status_tests {
 				subscriptions: HashSet::new(),
 				kind: ClientKind::Other,
 				access: TokenAccess::Player,
+				features: HashSet::new(),
 			},
 		)]);
 		let mut owner_connections = HashSet::from([launcher]);
@@ -277,6 +476,7 @@ mod status_tests {
 				subscriptions: HashSet::new(),
 				kind: ClientKind::Game,
 				access: TokenAccess::Player,
+				features: HashSet::new(),
 			},
 		);
 		owner_connections.insert(game);

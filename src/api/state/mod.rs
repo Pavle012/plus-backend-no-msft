@@ -31,9 +31,11 @@ pub(in crate::api) use self::{
 		holding_slot_rules,
 	},
 	realtime::{
-		ActiveEmote, ConnectionCounts, ConnectionId, PlayerRuntimeState, PlaytimeSession,
+		ActiveEmote, Activity, ActivityKind, ClientFeature, ConnectionCounts,
+		ConnectionId, CustomStatus, EndedActivity, PlayerRuntimeState, PlaytimeSession,
+		PresenceView,
 		RealtimeConnection, RealtimeState, effective_status, holds_game_connection,
-		shows_badge,
+		shows_badge, visible_custom_status,
 	},
 };
 use uuid::Uuid;
@@ -97,6 +99,8 @@ const PARTY_INVITES_PER_WINDOW: u32 = 20;
 const VOICE_WINDOW: Duration = Duration::from_secs(60);
 const VOICE_REQUESTS_PER_WINDOW: u32 = 10;
 const PARTY_STATE_WINDOW: Duration = Duration::from_secs(1);
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
+const ACTIVITY_CHANGES_PER_WINDOW: u32 = 20;
 const PARTY_STATES_PER_WINDOW: u32 = 8;
 const PLAY_TOGETHER_WINDOW: Duration = Duration::from_secs(60);
 const PLAY_TOGETHERS_PER_WINDOW: u32 = 6;
@@ -104,6 +108,13 @@ const PLAY_RESPONSE_WINDOW: Duration = Duration::from_secs(60);
 const PLAY_RESPONSES_PER_WINDOW: u32 = 30;
 const HOSTED_JOIN_WINDOW: Duration = Duration::from_secs(60);
 const HOSTED_JOINS_PER_WINDOW: u32 = 10;
+const SOCIAL_SETTINGS_WINDOW: Duration = Duration::from_secs(60);
+const SOCIAL_SETTINGS_PER_WINDOW: u32 = 30;
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const PROFILE_EDITS_PER_HOUR: u32 = 10;
+const REPORTS_PER_HOUR: u32 = 3;
+const PROFILE_VIEW_WINDOW: Duration = Duration::from_secs(60);
+const PROFILE_VIEWS_PER_WINDOW: u32 = 120;
 const GIFT_CODE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const GIFT_CODES_PER_WINDOW: u32 = 10;
 const SHARED_EMOTE_WINDOW: Duration = Duration::from_secs(60);
@@ -177,6 +188,7 @@ pub(super) struct ApiStateInner {
 	pub(super) friend_request_limit: RateLimiter<i32>,
 	pub(super) party_invite_limit: RateLimiter<i32>,
 	pub(super) party_state_limit: RateLimiter<ConnectionId>,
+	pub(super) activity_limit: RateLimiter<ConnectionId>,
 	pub(super) voice_token_limit: RateLimiter<i32>,
 	pub(super) voice_pass_limit: RateLimiter<i32>,
 	pub(super) play_together_limit: RateLimiter<i32>,
@@ -197,6 +209,10 @@ pub(super) struct ApiStateInner {
 	/// the TTL picks up purchase counts for popularity sorting.
 	pub(super) cosmetics_list: Cache<String, Arc<Vec<CosmeticInfo>>>,
 	pub(super) pricing_regions: RegionCache,
+	pub(super) social_settings_limit: RateLimiter<i32>,
+	pub(super) profile_edit_limit: RateLimiter<i32>,
+	pub(super) profile_view_limit: RateLimiter<i32>,
+	pub(super) report_limit: RateLimiter<i32>,
 }
 
 #[derive(Clone)]
@@ -338,6 +354,11 @@ impl ApiState {
 				PARTY_STATES_PER_WINDOW,
 				PARTY_STATE_WINDOW,
 			),
+			activity_limit: lockouts.limiter(
+				"activity",
+				ACTIVITY_CHANGES_PER_WINDOW,
+				ACTIVITY_WINDOW,
+			),
 			voice_token_limit: lockouts.limiter(
 				"voice_tokens",
 				VOICE_REQUESTS_PER_WINDOW,
@@ -406,6 +427,22 @@ impl ApiState {
 				.time_to_live(COSMETICS_LIST_TTL)
 				.build(),
 			pricing_regions: RegionCache::new(),
+			social_settings_limit: lockouts.limiter(
+				"social_settings",
+				SOCIAL_SETTINGS_PER_WINDOW,
+				SOCIAL_SETTINGS_WINDOW,
+			),
+			profile_edit_limit: lockouts.limiter(
+				"profile_edits",
+				PROFILE_EDITS_PER_HOUR,
+				HOUR,
+			),
+			profile_view_limit: lockouts.limiter(
+				"profile_views",
+				PROFILE_VIEWS_PER_WINDOW,
+				PROFILE_VIEW_WINDOW,
+			),
+			report_limit: lockouts.limiter("reports", REPORTS_PER_HOUR, HOUR),
 			s3_public_url: args.s3_public_url.trim_end_matches('/').into(),
 			s3_bucket,
 			database,
