@@ -32,6 +32,8 @@ COOKIE = "__Host-plus_session"
 ADMINISTRATOR, MANAGE_ROLES, VIEW_ANALYTICS = 1 << 0, 1 << 1, 1 << 2
 MANAGE_API_TOKENS, USE_SPECIAL_CHAT = 1 << 8, 1 << 9
 VIEW_REVENUE, MANAGE_REFERRALS = 1 << 10, 1 << 13
+VIEW_SUPPORT, SUPPORT_DEV = 1 << 17, 1 << 21
+VIEW_ISSUES, MANAGE_ISSUES = 1 << 25, 1 << 26
 KEY_FORBIDDEN = ADMINISTRATOR | MANAGE_ROLES | MANAGE_API_TOKENS
 UNUSED_BIT = 1 << 40
 U64 = (1 << 64) - 1
@@ -511,6 +513,109 @@ def test_special_chat(admin):
 	check("401" in websocket_handshake(cookie=f"{COOKIE}={admin}", origin="https://evil.example")[0], "websocket refuses a cookie from a foreign origin")
 
 
+ISSUE_READ = VIEW_ISSUES | SUPPORT_DEV | VIEW_SUPPORT
+ISSUE_WRITE = MANAGE_ISSUES | SUPPORT_DEV
+ISSUE_SAVE = VIEW_ISSUES | SUPPORT_DEV
+ISSUE_TOOLS = {
+	**{name: ("any", ISSUE_READ) for name in (
+		"list_issues", "next_issues", "list_issue_facets", "get_issue", "get_issue_by_ref",
+		"get_issue_score", "list_issue_events", "list_issue_views", "get_issue_view",
+		"get_my_github_link", "unlink_my_github",
+	)},
+	**{name: ("any", ISSUE_WRITE) for name in (
+		"set_issue_severity", "clear_issue_severity", "pin_issue", "unpin_issue",
+		"set_issue_priority", "clear_issue_priority", "set_issue_repro", "clear_issue_repro",
+		"set_issue_regression", "clear_issue_regression",
+	)},
+	**{name: ("any", ISSUE_SAVE) for name in ("create_issue_view", "update_issue_view", "delete_issue_view")},
+	**{name: ("all", MANAGE_ISSUES) for name in (
+		"get_issue_settings", "update_issue_settings", "list_issue_settings_history",
+	)},
+}
+ISSUE_CONFIRM = {"delete_issue_view", "update_issue_settings", "unlink_my_github"}
+
+
+def mcp_session(token=None, key=None):
+	state = {"session": None, "id": 0}
+
+	def send(payload):
+		request = urllib.request.Request(API + "/mcp", method="POST", data=json.dumps(payload).encode())
+		request.add_header("Content-Type", "application/json")
+		request.add_header("Accept", "application/json, text/event-stream")
+		if token:
+			request.add_header("Authorization", f"Bearer {token}")
+		if key:
+			request.add_header("X-Api-Token", key)
+		if state["session"]:
+			request.add_header("Mcp-Session-Id", state["session"])
+		with urllib.request.urlopen(request) as response:
+			state["session"] = response.headers.get("Mcp-Session-Id") or state["session"]
+			text = response.read().decode()
+		for line in text.splitlines():
+			if line.startswith("data:") and line[5:].strip():
+				return json.loads(line[5:])
+		return json.loads(text) if text.strip() else None
+
+	def rpc(method, params=None):
+		if params is None:
+			return send({"jsonrpc": "2.0", "method": method})
+		state["id"] += 1
+		return send({"jsonrpc": "2.0", "id": state["id"], "method": method, "params": params})
+
+	rpc("initialize", {
+		"protocolVersion": "2025-06-18", "capabilities": {},
+		"clientInfo": {"name": "test-permissions", "version": "1"},
+	})
+	rpc("notifications/initialized")
+	return rpc
+
+
+def issue_tools(rpc):
+	listed = rpc("tools/list", {})["result"]["tools"]
+	return {tool["name"]: tool for tool in listed if tool["name"] in ISSUE_TOOLS}
+
+
+def expected_issue_tools(bits):
+	if bits & ADMINISTRATOR:
+		return set(ISSUE_TOOLS)
+	return {
+		name for name, (kind, mask) in ISSUE_TOOLS.items()
+		if (bits & mask == mask if kind == "all" else bits & mask)
+	}
+
+
+def test_issue_tracker_mcp(admin):
+	print("Issue tracker MCP tools: listed by gate, players only, confirm, hidden tools refused")
+	for bits, label in (
+		(VIEW_ISSUES | MANAGE_ISSUES, "dev role"), (VIEW_ISSUES, "VIEW_ISSUES"),
+		(MANAGE_ISSUES, "MANAGE_ISSUES"), (SUPPORT_DEV, "SUPPORT_DEV"),
+		(VIEW_SUPPORT, "VIEW_SUPPORT"), (UNUSED_BIT, "an unrelated flag"),
+	):
+		_, token, _ = player_with(admin, bits)
+		seen = set(issue_tools(mcp_session(token)))
+		want = expected_issue_tools(bits)
+		check(seen == want, f"{label} sees its {len(want)} tracker tools {sorted(seen ^ want) or ''}")
+	tools = issue_tools(mcp_session(admin))
+	check(set(tools) == set(ISSUE_TOOLS), f"administrator sees all {len(ISSUE_TOOLS)} tracker tools")
+	for name, tool in tools.items():
+		read_only = tool["annotations"].get("readOnlyHint") is True
+		check(read_only == name.startswith(("list_", "get_", "next_")), f"{name}: readOnlyHint matches the method")
+		needs = "confirm" in tool["inputSchema"].get("required", [])
+		check(needs == (name in ISSUE_CONFIRM), f"{name}: confirm {'required' if needs else 'not asked'}")
+	key, _ = create_key(admin, U64 & ~KEY_FORBIDDEN)
+	check(not issue_tools(mcp_session(key=key)), "API keys get no tracker tools")
+
+	_, dev, _ = player_with(admin, VIEW_ISSUES | MANAGE_ISSUES)
+	rpc = mcp_session(dev)
+	result = rpc("tools/call", {"name": "delete_issue_view", "arguments": {"slug": "zz-test"}})["result"]
+	check(result.get("isError") and "confirm" in result["content"][0]["text"], "delete_issue_view refuses without confirm")
+	result = rpc("tools/call", {"name": "delete_issue_view", "arguments": {"slug": "zz-test", "confirm": True}})["result"]
+	check(result.get("isError") and '"status":404' in result["content"][0]["text"], "with confirm it reaches the route")
+	_, viewer, _ = player_with(admin, VIEW_SUPPORT)
+	answer = mcp_session(viewer)("tools/call", {"name": "pin_issue", "arguments": {"id": str(uuid.uuid4())}})
+	check("error" in answer, "a hidden tracker tool can't be called")
+
+
 def main():
 	host = urllib.parse.urlparse(API).hostname
 	if host not in ("localhost", "127.0.0.1", "::1"):
@@ -527,6 +632,7 @@ def main():
 	test_api_keys(admin)
 	test_revenue_split(admin)
 	test_route_matrix(admin)
+	test_issue_tracker_mcp(admin)
 	test_login_rate_limit()
 
 	print(f"\n{len(failures)} failure(s)")
