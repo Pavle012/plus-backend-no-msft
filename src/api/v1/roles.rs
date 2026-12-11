@@ -22,11 +22,14 @@ use sea_orm::{
 	sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
 	api::{
 		ApiState,
+		admin_alerts::{self, POWERFUL},
+		admin_audit::{self, HighRisk},
 		permissions::{self, Require, RequirePlayer, perm},
 		v0::{
 			account::AuthenticatedPlayer,
@@ -320,6 +323,7 @@ async fn create(
 	.exec_with_returning(&state.database)
 	.await
 	.map_err(name_taken)?;
+	admin_audit::note_target("role_id", created.id);
 
 	tracing::info!(id = created.id, name = %created.name, by = %actor.minecraft_uuid, "Created a role");
 
@@ -340,6 +344,7 @@ async fn update(
 	guard(&state, &actor, body.position, flags).await?;
 
 	let toggled = equips_any(permissions::flags(&existing)) != equips_any(flags);
+	let added = flags & !permissions::flags(&existing) & POWERFUL;
 	let mut active: role::ActiveModel = existing.into();
 	active.name = Set(body.name);
 	active.color = Set(body.color);
@@ -349,8 +354,23 @@ async fn update(
 
 	tracing::info!(id, name = %updated.name, by = %actor.minecraft_uuid, "Updated a role");
 
-	if toggled {
-		refresh_wardrobes(&state, role_members(&state, id).await?);
+	if toggled || added != 0 {
+		let members = role_members(&state, id).await?;
+		if added != 0 && !members.is_empty() {
+			admin_audit::note_alert(HighRisk {
+				action: admin_alerts::ROLE_POWERED,
+				object: format!("role:{id}"),
+				details: json!({
+					"role_id": id,
+					"role": updated.name,
+					"added": added.to_string(),
+					"members": members.len(),
+				}),
+			});
+		}
+		if toggled {
+			refresh_wardrobes(&state, members);
+		}
 	}
 
 	Ok(Json(updated.into()))
@@ -434,7 +454,7 @@ async fn assign(
 	// Players who never logged in can still be given a role ahead of time.
 	let player = User::get_or_create(&state.database, player).await?;
 	guard_member(&state, &actor, &player).await?;
-	UserRole::insert(user_role::ActiveModel {
+	let inserted = UserRole::insert(user_role::ActiveModel {
 		user_id: Set(player.id),
 		role_id: Set(id),
 	})
@@ -444,9 +464,21 @@ async fn assign(
 			.to_owned(),
 	)
 	.exec_without_returning(&state.database)
-	.await?;
+	.await?
+		> 0;
 
 	tracing::info!(role = %role.name, player = %player.minecraft_uuid, by = %actor.minecraft_uuid, "Assigned a role");
+	if inserted && permissions::flags(&role) & POWERFUL != 0 {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::ROLE_GIVEN,
+			object: format!("role:{id}:{}", player.minecraft_uuid),
+			details: json!({
+				"role_id": id,
+				"role": role.name,
+				"player": player.minecraft_uuid,
+			}),
+		});
+	}
 	if equips_any(permissions::flags(&role)) {
 		refresh_wardrobes(&state, vec![player]);
 	}

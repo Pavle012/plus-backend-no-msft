@@ -16,7 +16,7 @@ use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use uuid::Uuid;
 
 use crate::{
-	api::{ApiState, permissions::{Require, perm}, v0::bundles::BundleInfo},
+	api::{ApiState, admin_audit, permissions::{Require, perm}, v0::bundles::BundleInfo},
 	paynow::{PayNowError, catalog},
 	store::{
 		product_settings::Key,
@@ -263,6 +263,7 @@ async fn endpoint(
 	}
 	.insert(&state.database)
 	.await?;
+	admin_audit::note_target("bundle_id", bundle.id);
 
 	let product_id = state
 		.paynow

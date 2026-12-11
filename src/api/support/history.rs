@@ -14,7 +14,7 @@ use crate::api::{
 	support::SupportResult
 };
 
-const SECTIONS: &[&str] = &["support", "support_agent", "support_kb"];
+const SECTIONS: &[&str] = &["support", "support_agent", "support_kb", "admin"];
 const MAX_REASON_CHARS: usize = 500;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]

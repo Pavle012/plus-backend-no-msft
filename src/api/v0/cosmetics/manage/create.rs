@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		admin_audit,
 		permissions::{Require, perm},
 		v0::{
 			bonuses::sets_changed,
@@ -710,6 +711,7 @@ async fn endpoint(
 		_ => HashMap::new(),
 	};
 	txn.commit().await?;
+	admin_audit::note_target("cosmetic_id", model.id);
 
 	crate::api::v0::cosmetics::notify_catalog_updated(&state);
 	if model.group_id.is_some() {

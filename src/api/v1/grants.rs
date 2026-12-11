@@ -15,10 +15,13 @@ use entities::{prelude::*, user};
 use schemars::JsonSchema;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	admin_alerts,
+	admin_audit::{self, HighRisk},
 	permissions::{Require, perm},
 	v0::{
 		cosmetics::grant::{GrantError, grant_cosmetics, revoke_cosmetics},
@@ -189,6 +192,15 @@ async fn revoke_bulk(
 	Json(body): Json<BulkRequest>,
 ) -> Result<Json<BulkRevokeResponse>, GrantError> {
 	let removed = revoke_cosmetics(&state, &body.players, &body.cosmetic_ids).await?;
+	let players = removed.len();
+	let grants = removed.values().map(Vec::len).sum::<usize>();
+	if admin_alerts::large_revoke(&state.settings.get().admin.alerts, players, grants) {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::BULK_REVOKE,
+			object: admin_alerts::BULK_REVOKE.to_owned(),
+			details: json!({ "players": players, "grants": grants }),
+		});
+	}
 
 	Ok(Json(BulkRevokeResponse { removed }))
 }

@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::api::{
 	ApiState,
+	admin_audit,
 	permissions::{Require, perm},
 	v0::collections::{StoreAssetError, store_asset},
 };
@@ -194,6 +195,7 @@ async fn endpoint(
 	}
 	.insert(&state.database)
 	.await?;
+	admin_audit::note_target("collection_id", collection.id);
 
 	Ok((
 		StatusCode::CREATED,

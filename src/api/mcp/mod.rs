@@ -64,7 +64,7 @@ use rmcp::{
 	}
 };
 use sea_orm::{EntityTrait, Set};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 use urlencoding::encode;
 use uuid::Uuid;
@@ -79,7 +79,7 @@ use self::{
 use crate::api::{
 	ApiState,
 	INTERNAL_MESSAGE,
-	admin_audit::{self, Actor, AuditEntry, Via},
+	admin_audit::{self, Actor, AuditEntry, HighRisk, Noted, Via},
 	api_tokens::{SCOPE_SUPPORT_AGENT, TOKEN_HEADER},
 	lockouts::LockoutLog,
 	oauth::{self, ACCESS_PREFIX, SCOPE},
@@ -594,7 +594,7 @@ impl ServerHandler for McpSession {
 		if !visible {
 			let denied = Refusal::new(StatusCode::FORBIDDEN, PLAYER_FORBIDDEN);
 			self.shared
-				.audit(entry, &arguments, caller, &call, denied.status);
+				.audit(entry, &arguments, caller, &call, denied.status, None);
 			return Ok(denied.result.into());
 		}
 		Ok(self
@@ -635,10 +635,9 @@ impl Shared {
 		caller: &McpCaller,
 		call: McpCall
 	) -> CallToolResult {
-		let (result, status) = self
-			.run(entry, arguments, parts, caller, call.clone())
-			.await;
-		self.audit(entry, arguments, caller, &call, status);
+		let ((result, status), noted) =
+			admin_audit::with_alerts(self.run(entry, arguments, parts, caller, call.clone())).await;
+		self.audit_noted(entry, arguments, caller, &call, status, noted);
 		result
 	}
 
@@ -648,11 +647,30 @@ impl Shared {
 		arguments: &JsonObject,
 		caller: &McpCaller,
 		call: &McpCall,
-		status: StatusCode
+		status: StatusCode,
+		alert: Option<HighRisk>
 	) {
-		let row = audit_entry(entry, arguments, caller, call, status);
-		let db = self.state.database.clone();
-		tokio::spawn(async move { admin_audit::record(&db, row).await });
+		let noted = Noted {
+			alert,
+			targets: Map::new()
+		};
+		self.audit_noted(entry, arguments, caller, call, status, noted);
+	}
+
+	fn audit_noted(
+		&self,
+		entry: &Entry,
+		arguments: &JsonObject,
+		caller: &McpCaller,
+		call: &McpCall,
+		status: StatusCode,
+		noted: Noted
+	) {
+		let mut row = audit_entry(entry, arguments, caller, call, status);
+		admin_audit::add_targets(&mut row.target, noted.targets);
+		let state = self.state.clone();
+		let alert = noted.alert;
+		tokio::spawn(async move { admin_audit::record(&state, row, alert).await });
 	}
 
 	async fn run(

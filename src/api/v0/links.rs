@@ -24,7 +24,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	api::{ApiState, permissions::{Require, perm}},
+	api::{ApiState, admin_audit, permissions::{Require, perm}},
 	store::pricing::normalise_code,
 	utils::{
 		hash::sha256_hex_parts,
@@ -303,6 +303,7 @@ async fn create(
 	}
 	.insert(&state.database)
 	.await?;
+	admin_audit::note_target("link_id", &link.slug);
 
 	Ok((StatusCode::CREATED, Json(LinkInfo::from_model(link))))
 }

@@ -208,6 +208,12 @@ async fn may_see(state: &ApiState, staff: &SupportStaff, event: &StaffEvent) -> 
 	if matches!(event.name, "feed_upsert" | "feed_remove") && !staff.full_view() {
 		return false;
 	}
+	if let Some(alert) = event.data.get("alert")
+		&& let Some(kind) = alert.get("kind").and_then(Value::as_str)
+		&& kind == alerts::ADMIN_ALERT
+	{
+		return alerts::shown_to(staff, kind, alert.get("data").unwrap_or(&Value::Null));
+	}
 	if staff.full_view() {
 		return staff.sees_appeals()
 			|| (!event.appeal && !alert_about_appeal(state, event).await);

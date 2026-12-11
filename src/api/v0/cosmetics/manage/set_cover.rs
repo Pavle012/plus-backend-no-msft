@@ -16,6 +16,7 @@ use serde::Serialize;
 use super::create::{UploadError, store_cover};
 use crate::api::{
 	ApiState,
+	admin_audit,
 	permissions::{Require, perm},
 	v0::cosmetics::limits::{MAX_COVER_BYTES, SET_COVER_BODY_LIMIT},
 };
@@ -167,6 +168,7 @@ async fn endpoint(
 	}
 
 	let cosmetic_id = cosmetic_id.ok_or(SetCoverError::InvalidId)?;
+	admin_audit::note_target("cosmetic_id", cosmetic_id);
 	let data = file_data.ok_or(UploadError::MissingFile)?;
 	if data.len() > MAX_COVER_BYTES {
 		return Err(UploadError::CoverTooLarge(data.len()).into());

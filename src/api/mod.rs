@@ -1,4 +1,5 @@
 mod permissions;
+mod admin_alerts;
 mod admin_audit;
 mod api_tokens;
 mod buyer;
@@ -222,6 +223,7 @@ pub(crate) async fn start(args: ServeArgs) {
 		);
 	}
 
+	v1::index_actions(&[&openapi_v0, &openapi_v1]);
 	let mcp = mcp::router(
 		state.clone(),
 		v0.clone().merge(v1.clone()),
@@ -242,7 +244,7 @@ pub(crate) async fn start(args: ServeArgs) {
 
 	let app = app
 		.layer(axum::middleware::from_fn_with_state(
-			state.database.clone(),
+			state.clone(),
 			admin_audit::layer,
 		))
 		.layer(axum::middleware::from_fn_with_state(

@@ -272,6 +272,7 @@ struct Message {
 	number: Option<i64>,
 	alert_id: Option<Uuid>,
 	alert_kind: Option<String>,
+	audit_id: Option<i64>,
 	url: Option<String>,
 	folded: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -298,6 +299,7 @@ impl Message {
 			number: Some(ticket.number),
 			alert_id: None,
 			alert_kind: None,
+			audit_id: None,
 			url: None,
 			folded: 0,
 			link_approval_id: None,
@@ -320,6 +322,7 @@ impl Message {
 			number: None,
 			alert_id: Some(alert.id),
 			alert_kind: Some(alert.kind.clone()),
+			audit_id: None,
 			url: None,
 			folded: 0,
 			link_approval_id: None,
@@ -346,6 +349,7 @@ impl Message {
 			number: Some(ticket.number),
 			alert_id: None,
 			alert_kind: Some(LINK_APPROVAL_KIND.to_owned()),
+			audit_id: None,
 			url: None,
 			folded: 0,
 			link_approval_id: Some(approval.id),
@@ -354,6 +358,15 @@ impl Message {
 				PushAction::decide(approval.id, false),
 			],
 			badge: None
+		}
+	}
+
+	fn admin_alert(alert: &support_alerts::Model) -> Self {
+		Self {
+			kind: PushKind::AdminAlert,
+			title: "Admin alert".to_owned(),
+			audit_id: alert.data.get("audit_id").and_then(Value::as_i64),
+			..Self::alert(alert)
 		}
 	}
 }
@@ -850,7 +863,8 @@ struct Fold {
 #[derive(Default)]
 pub(super) struct Pusher {
 	folds: HashMap<(i32, Uuid), Fold>,
-	alerts: HashMap<Uuid, Instant>
+	alerts: HashMap<Uuid, Instant>,
+	objects: HashMap<(i32, String), Instant>
 }
 
 impl Pusher {
@@ -865,6 +879,7 @@ impl Pusher {
 			.retain(|_, fold| fold.waiting.is_some() || fold.sent_at.elapsed() < FOLD);
 		self.alerts
 			.retain(|_, seen| seen.elapsed() < Duration::from_secs(24 * 60 * 60));
+		self.objects.retain(|_, sent| sent.elapsed() < FOLD);
 	}
 
 	async fn run(&mut self, state: &ApiState, job: Job) -> Result<(), DbErr> {
@@ -892,6 +907,9 @@ impl Pusher {
 			Job::Alert(alert) => {
 				if self.alerts.insert(alert.id, Instant::now()).is_some() {
 					return Ok(());
+				}
+				if alert.kind == alerts::ADMIN_ALERT {
+					return self.admin_alert(state, &alert).await;
 				}
 				let message = Message::alert(&alert);
 				let appeal = !alerts::about_appeals(db, [(alert.id, &alert.data)])
@@ -959,6 +977,7 @@ impl Pusher {
 						number: None,
 						alert_id: None,
 						alert_kind: None,
+						audit_id: None,
 						url: Some(url),
 						folded: 0,
 						link_approval_id: None,
@@ -986,6 +1005,36 @@ impl Pusher {
 				}
 				deliver(state, user_id, message);
 			}
+		}
+		Ok(())
+	}
+
+	async fn admin_alert(
+		&mut self,
+		state: &ApiState,
+		alert: &support_alerts::Model
+	) -> Result<(), DbErr> {
+		let db = &state.database;
+		let actor = alerts::actor_of(&alert.data);
+		let object = alert
+			.data
+			.get("object")
+			.and_then(Value::as_str)
+			.unwrap_or(alerts::ADMIN_ALERT)
+			.to_owned();
+		let message = Message::admin_alert(alert);
+		for user_id in subscribers(db).await? {
+			if Some(user_id) == actor
+				|| !may_receive(db, user_id, PushKind::AdminAlert, None).await?
+			{
+				continue;
+			}
+			let key = (user_id, object.clone());
+			if self.objects.get(&key).is_some_and(|sent| sent.elapsed() < FOLD) {
+				continue;
+			}
+			self.objects.insert(key, Instant::now());
+			deliver(state, user_id, message.clone());
 		}
 		Ok(())
 	}

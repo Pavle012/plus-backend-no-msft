@@ -48,7 +48,7 @@ use self::{
 	rewards::{Granted, Reward, deliver, grant},
 };
 use crate::api::{
-	ApiState, error_response,
+	ApiState, admin_audit, error_response,
 	permissions::{Require, perm},
 	v0::{
 		account::{AuthenticatedPlayer, ClientKind},
@@ -323,6 +323,7 @@ async fn create(
 		.insert(&state.database)
 		.await
 		.map_err(slug_conflict)?;
+	admin_audit::note_target("event_id", event.id);
 
 	Ok(Json(view(event)?))
 }

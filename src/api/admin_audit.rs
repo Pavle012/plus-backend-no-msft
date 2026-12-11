@@ -1,4 +1,8 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+	future::Future,
+	mem,
+	sync::{Arc, Mutex, PoisonError}
+};
 
 use axum::{
 	body::{Body, Bytes, to_bytes},
@@ -8,10 +12,14 @@ use axum::{
 	response::{IntoResponse, Response}
 };
 use entities::{admin_audit_events, prelude::*, sea_orm_active_enums::AuditVia};
-use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
+use sea_orm::{ActiveValue::Set, EntityTrait};
 use serde_json::{Map, Value, json};
 
-use crate::api::mcp;
+use crate::api::{
+	ApiState,
+	admin_alerts::{self, AlertContext},
+	mcp
+};
 
 const BODY_LIMIT: usize = 64 * 1024;
 
@@ -49,6 +57,16 @@ const PERSON_KEYS: &[&str] = &[
 ];
 const OMITTED_KINDS: &[&str] = &[
 	"secret", "file", "text", "person", "multipart", "body"
+];
+const TARGET_KEYS: &[&str] = &[
+	"player",
+	"players",
+	"cosmetic_id",
+	"cosmetic_ids",
+	"bundle_id",
+	"bundle_ids",
+	"discount_id",
+	"role_id"
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,10 +106,25 @@ pub(crate) struct AuditEntry {
 	pub status: u16
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HighRisk {
+	pub action: &'static str,
+	pub object: String,
+	pub details: Value
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Noted {
+	pub alert: Option<HighRisk>,
+	pub targets: Map<String, Value>
+}
+
 #[derive(Debug, Default)]
 struct Slot {
 	actor: Option<(Actor, Via)>,
-	gated: bool
+	gated: bool,
+	alert: Option<HighRisk>,
+	targets: Map<String, Value>
 }
 
 tokio::task_local! {
@@ -112,7 +145,51 @@ pub(crate) fn note_actor(actor: Actor, via: Via) {
 
 pub(crate) fn note_gated() { with_slot(|slot| slot.gated = true); }
 
-pub(crate) async fn record(db: &DatabaseConnection, entry: AuditEntry) {
+pub(crate) fn note_alert(alert: HighRisk) { with_slot(|slot| slot.alert = Some(alert)); }
+
+pub(crate) fn note_target(key: &str, id: impl ToString) {
+	let id = Value::String(id.to_string());
+	with_slot(|slot| match slot.targets.get_mut(key) {
+		Some(Value::Array(ids)) => ids.push(id),
+		Some(existing) => {
+			let first = existing.take();
+			*existing = Value::Array(vec![first, id]);
+		}
+		None => {
+			slot.targets.insert(key.to_owned(), id);
+		}
+	});
+}
+
+pub(crate) fn add_targets(target: &mut Value, targets: Map<String, Value>) {
+	if let Value::Object(target) = target {
+		for (key, ids) in targets {
+			target.entry(key).or_insert(ids);
+		}
+	}
+}
+
+pub(crate) async fn with_alerts<F: Future>(future: F) -> (F::Output, Noted) {
+	let slot = Arc::new(Mutex::new(Slot::default()));
+	let output = SLOT.scope(slot.clone(), future).await;
+	let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+	let noted = Noted {
+		alert: slot.alert.take(),
+		targets: mem::take(&mut slot.targets)
+	};
+	(output, noted)
+}
+
+pub(crate) async fn record(state: &ApiState, mut entry: AuditEntry, alert: Option<HighRisk>) {
+	add_body_targets(&mut entry.target, &entry.input);
+	let alert = alert
+		.or_else(|| admin_alerts::by_route(&entry))
+		.filter(|_| (200..300).contains(&entry.status));
+	let context = AlertContext {
+		actor: entry.actor,
+		via: entry.via,
+		client_name: entry.client_name.clone()
+	};
 	let mut input = entry.input;
 	redact(&mut input);
 	let (actor_user_id, api_token_id) = match entry.actor {
@@ -134,8 +211,40 @@ pub(crate) async fn record(db: &DatabaseConnection, entry: AuditEntry) {
 		status: Set(i16::try_from(entry.status).unwrap_or(i16::MAX)),
 		..Default::default()
 	};
-	if let Err(error) = AdminAuditEvents::insert(row).exec(db).await {
-		tracing::warn!(%error, route = %entry.route, "Unable to write an audit row");
+	match AdminAuditEvents::insert(row).exec(&state.database).await {
+		Ok(inserted) =>
+			if let Some(alert) = alert {
+				admin_alerts::raise(state, context, inserted.last_insert_id, alert).await;
+			},
+		Err(error) => {
+			tracing::warn!(%error, route = %entry.route, "Unable to write an audit row");
+		}
+	}
+}
+
+fn add_body_targets(target: &mut Value, input: &Value) {
+	let (Value::Object(target), Some(Value::Object(body))) = (target, input.get("body")) else {
+		return;
+	};
+	for key in TARGET_KEYS {
+		let ids = match body.get(*key) {
+			Some(Value::Array(items)) =>
+				Value::Array(items.iter().filter_map(id_text).map(Value::String).collect()),
+			Some(value) => match id_text(value) {
+				Some(id) => Value::String(id),
+				None => continue
+			},
+			None => continue
+		};
+		target.entry((*key).to_owned()).or_insert(ids);
+	}
+}
+
+fn id_text(value: &Value) -> Option<String> {
+	match value {
+		Value::String(text) => Some(text.clone()),
+		Value::Number(number) => Some(number.to_string()),
+		_ => None
 	}
 }
 
@@ -205,7 +314,7 @@ enum Captured {
 }
 
 pub(crate) async fn layer(
-	State(db): State<DatabaseConnection>,
+	State(state): State<ApiState>,
 	request: Request,
 	next: Next
 ) -> Response {
@@ -222,7 +331,7 @@ pub(crate) async fn layer(
 	};
 
 	let (mut parts, body) = request.into_parts();
-	let target = path_target(&mut parts).await;
+	let mut target = path_target(&mut parts).await;
 	let (captured, body) = match capture(&parts, body).await {
 		Ok(captured) => captured,
 		Err(response) => return response
@@ -235,11 +344,16 @@ pub(crate) async fn layer(
 		.scope(slot.clone(), next.run(Request::from_parts(parts, body)))
 		.await;
 
-	let noted = {
-		let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-		slot.actor.filter(|_| slot.gated)
+	let (noted, alert, targets) = {
+		let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+		(
+			slot.actor.filter(|_| slot.gated),
+			slot.alert.take(),
+			mem::take(&mut slot.targets)
+		)
 	};
 	if let Some((actor, via)) = noted {
+		add_targets(&mut target, targets);
 		let entry = AuditEntry {
 			actor: Some(actor),
 			via,
@@ -252,7 +366,7 @@ pub(crate) async fn layer(
 			input: input_of(&uri, captured),
 			status: response.status().as_u16()
 		};
-		tokio::spawn(async move { record(&db, entry).await });
+		tokio::spawn(async move { record(&state, entry, alert).await });
 	}
 	response
 }
