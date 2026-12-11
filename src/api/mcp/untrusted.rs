@@ -146,7 +146,7 @@ fn rule(key: &str, context: &Context) -> Option<Source> {
 		| "player_name" => Source::Profile,
 		"assignee_name" | "actor_name" | "note" | "escalation_note" | "fix_note"
 		| "block_reason" | "away_note" | "resolution_detail" | "previous" => Source::Staff,
-		"agent_notes" | "summary" | "question" => Source::Ai,
+		"agent_notes" | "summary" | "question" | "guess_reason" => Source::Ai,
 		"whisper" => Source::Whisper,
 		"title" | "labels" if context.github => Source::Github,
 		"body" | "author" | "assignees" if context.github => Source::Github,

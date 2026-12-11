@@ -301,7 +301,8 @@ pub(super) fn row_select(sql: &mut Sql, viewer: &Viewer) -> String {
 		 sc.score, sc.band, sc.computed_band, o.manual_band, o.manual_band_by, \
 		 o.pinned_at, {SEVERITY_SQL} AS severity, CASE WHEN o.severity IS NOT NULL THEN \
 		 'override' WHEN a.severity IS NOT NULL THEN 'guess' ELSE 'none' END AS \
-		 severity_origin, {DATA_LOSS_SQL} AS data_loss_kinds, g.kind, sc.inputs, \
+		 severity_origin, a.reason AS guess_reason, {DATA_LOSS_SQL} AS data_loss_kinds, \
+		 g.kind, sc.inputs, \
 		 sc.breakdown, g.assignee_logins, g.github_created_at, g.last_activity_at, \
 		 g.closed_at, {pr}, (SELECT json_agg(json_build_object('id', n.id, 'kind', \
 		 n.kind, 'support_issue_id', n.issue_id) ORDER BY n.asked_at) FROM \
@@ -506,6 +507,7 @@ pub(super) struct RowData {
 	pub(super) pinned_at: Option<DateTime<FixedOffset>>,
 	pub(super) severity: String,
 	pub(super) severity_origin: String,
+	pub(super) guess_reason: Option<String>,
 	pub(super) data_loss_kinds: Vec<String>,
 	pub(super) kind: String,
 	pub(super) inputs: Option<Value>,
@@ -559,6 +561,7 @@ pub(super) struct IssueRow {
 	pub(super) pinned_at: Option<DateTime<FixedOffset>>,
 	pub(super) severity: String,
 	pub(super) severity_origin: String,
+	pub(super) guess_reason: Option<String>,
 	pub(super) data_loss_kinds: Vec<String>,
 	pub(super) kind: String,
 	pub(super) players_affected: i64,
@@ -637,6 +640,10 @@ pub(super) fn to_row(
 		pinned_at: data.pinned_at,
 		severity: data.severity.clone(),
 		severity_origin: data.severity_origin.clone(),
+		guess_reason: data
+			.guess_reason
+			.clone()
+			.filter(|_| data.severity_origin == "guess"),
 		data_loss_kinds: sorted_kinds(&data.data_loss_kinds),
 		kind: data.kind.clone(),
 		players_affected: count_in(inputs, "players"),
