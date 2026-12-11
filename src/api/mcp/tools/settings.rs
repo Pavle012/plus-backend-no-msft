@@ -28,6 +28,17 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 		],
 		upload: None,
 		chat: None
+	},
+	ToolSpec {
+		op: "listMyAuditEvents",
+		confirm: None,
+		untrusted: &[
+			("client_name", Source::Client),
+			("client_version", Source::Client),
+			("input", Source::Staff)
+		],
+		upload: None,
+		chat: None
 	}
 ];
 
@@ -61,7 +72,8 @@ mod tests {
 			[
 				"get_server_settings",
 				"update_server_settings",
-				"list_audit_events"
+				"list_audit_events",
+				"list_my_audit_events"
 			]
 		);
 		assert!(TOOLS.iter().all(|spec| spec.confirm.is_none()));
