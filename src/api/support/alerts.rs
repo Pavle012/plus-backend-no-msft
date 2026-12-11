@@ -193,7 +193,10 @@ pub(super) fn announce(runtime: &SupportRuntime, alert: &support_alerts::Model) 
 	}
 	runtime.push().alert(alert);
 	let (name, data) = if alert.resolved_at.is_some() {
-		(FEED_REMOVE, json!({ "kind": "alert", "id": alert.id }))
+		(
+			FEED_REMOVE,
+			json!({ "kind": "alert", "id": alert.id, "alert": view(alert) })
+		)
 	} else {
 		(
 			FEED_UPSERT,

@@ -90,6 +90,7 @@ pub(super) const FOLD: Duration = Duration::from_secs(5 * 60);
 const LINK_APPROVAL_KIND: &str = "link_approval";
 pub(super) const STAFF_BITS: u64 =
 	perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT | perm::SUPPORT_DEV;
+const PUSH_BITS: u64 = STAFF_BITS | perm::MANAGE_ISSUES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -786,6 +787,14 @@ pub(super) async fn still_staff(
 	db: &impl ConnectionTrait,
 	user_id: i32
 ) -> Result<Option<SupportStaff>, DbErr> {
+	staff_with(db, user_id, STAFF_BITS).await
+}
+
+async fn staff_with(
+	db: &impl ConnectionTrait,
+	user_id: i32,
+	any: u64
+) -> Result<Option<SupportStaff>, DbErr> {
 	let Some(user) = User::find_by_id(user_id).one(db).await? else {
 		return Ok(None);
 	};
@@ -793,15 +802,19 @@ pub(super) async fn still_staff(
 		return Ok(None);
 	}
 	let bits = union(&roles_of(db, user_id).await?);
-	if !has(bits, perm::ADMINISTRATOR) && bits & STAFF_BITS == 0 {
+	if !has(bits, perm::ADMINISTRATOR) && bits & any == 0 {
 		return Ok(None);
 	}
 	Ok(Some(SupportStaff { user, bits }))
 }
 
+fn issues_only(staff: &SupportStaff) -> bool {
+	!staff.holds(perm::ADMINISTRATOR) && staff.bits & STAFF_BITS == 0
+}
+
 pub(super) async fn prune(db: &impl ConnectionTrait) -> Result<(), DbErr> {
 	for user_id in subscribers(db).await? {
-		if still_staff(db, user_id).await?.is_none() {
+		if staff_with(db, user_id, PUSH_BITS).await?.is_none() {
 			drop_subscriptions(db, user_id).await?;
 		}
 	}
@@ -830,10 +843,13 @@ async fn may_receive(
 	if !subscribed {
 		return Ok(false);
 	}
-	let Some(staff) = still_staff(db, user_id).await? else {
+	let Some(staff) = staff_with(db, user_id, PUSH_BITS).await? else {
 		drop_subscriptions(db, user_id).await?;
 		return Ok(false);
 	};
+	if issues_only(&staff) && kind != PushKind::IssueAlert {
+		return Ok(false);
+	}
 	if kind.needs_manage() && !staff.holds(perm::MANAGE_SUPPORT) {
 		return Ok(false);
 	}
@@ -1092,7 +1108,7 @@ async fn send_all(
 	let db = &state.database;
 	let push = state.support_runtime.push();
 	let mut message = message.clone();
-	match still_staff(db, user_id).await? {
+	match staff_with(db, user_id, PUSH_BITS).await? {
 		Some(staff) => {
 			let admin = staff.holds(perm::ADMINISTRATOR);
 			message.actions.retain(|action| admin || !action.admin_only);

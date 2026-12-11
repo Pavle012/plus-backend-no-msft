@@ -26,6 +26,11 @@ pub(super) const BAND_JUMP: &str = "band_jump";
 pub(super) const STALE_P0: &str = "stale_p0";
 const SCORING_CHANGE: &str = "scoring_change";
 const PUSH_TITLE: &str = "Issue alert";
+const RECEIVES_ALERTS: u64 = perm::VIEW_SUPPORT
+	| perm::MANAGE_SUPPORT
+	| perm::SUPPORT_DEV
+	| perm::MANAGE_ISSUES
+	| perm::ADMINISTRATOR;
 
 const CLAIM_SQL: &str = concat!(
 	"INSERT INTO issue_alerts (issue_id, kind, sent_at) VALUES ($1, $2, now()) ",
@@ -211,6 +216,9 @@ async fn who_sees(
 		let Some(viewer) = viewer_for(db, user_id).await? else {
 			continue;
 		};
+		if viewer.bits & RECEIVES_ALERTS == 0 {
+			continue;
+		}
 		if manage_only && !viewer.manages_settings() {
 			continue;
 		}

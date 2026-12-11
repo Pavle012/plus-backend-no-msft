@@ -43,7 +43,7 @@ use crate::api::{
 		read_log::{self, Reach},
 		staff::{
 			TicketPath,
-			access::{Need, StaffGate, SupportStaff}
+			access::{Need, ReadGate, StaffGate, SupportStaff}
 		},
 		tickets
 	}
@@ -53,9 +53,9 @@ const MAX_PROJECTS: usize = 100;
 const MAX_SUBSCRIPTIONS: u64 = 10;
 const MAX_KEY_CHARS: usize = 200;
 
-pub(super) type FeedGate = StaffGate<{ perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT }>;
-pub(super) type MeGate =
-	StaffGate<{ perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT | perm::SUPPORT_DEV }>;
+pub(super) type MeGate = StaffGate<
+	{ perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT | perm::SUPPORT_DEV | perm::MANAGE_ISSUES }
+>;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct Feed {
@@ -75,15 +75,17 @@ pub(super) fn feed_doc(op: TransformOperation) -> TransformOperation {
 			 open flag: who flagged it, the kind, and `retracted` when the flagged \
 			 message was deleted for the player. `asked` names the staff member the \
 			 agent escalated a question to, until the escalation clears. The event \
-			 stream sends `feed_upsert` and `feed_remove`. Requires `VIEW_SUPPORT` or \
-			 `MANAGE_SUPPORT`."
+			 stream sends `feed_upsert` and `feed_remove`. Requires `VIEW_SUPPORT`, \
+			 `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`; without \
+			 `VIEW_SUPPORT` or `MANAGE_SUPPORT` it holds only the issue alerts sent \
+			 to the caller."
 		)
 		.tag("support")
 }
 
 pub(super) async fn get_feed(
 	State(state): State<ApiState>,
-	StaffGate(staff): FeedGate
+	StaffGate(staff): MeGate
 ) -> SupportResult<Json<Feed>> {
 	state.support_runtime.cipher()?;
 	let items = feed::load(&state, &staff).await?;
@@ -141,7 +143,7 @@ pub(super) fn get_status_doc(op: TransformOperation) -> TransformOperation {
 			 picked projects, or every project when the list is empty. `push` says \
 			 whether Web Push is set up on this server, gives the VAPID public key for \
 			 `PushManager.subscribe`, and counts your subscriptions. Requires \
-			 `VIEW_SUPPORT`, `MANAGE_SUPPORT` or `SUPPORT_DEV`."
+			 `VIEW_SUPPORT`, `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`."
 		)
 		.tag("support")
 }
@@ -155,8 +157,8 @@ pub(super) fn put_status_doc(op: TransformOperation) -> TransformOperation {
 			 go back up for grabs at once (`away_release`), and assigned ones stay with \
 			 you and show under Stale. Away ends on its own at that time; `away_until: \
 			 null` is Back now and clears the note. `away_note` takes at most 500 \
-			 characters, or null to clear it. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT` \
-			 or `SUPPORT_DEV`."
+			 characters, or null to clear it. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, \
+			 `SUPPORT_DEV` or `MANAGE_ISSUES`."
 		)
 		.tag("support")
 }
@@ -296,7 +298,8 @@ pub(super) fn subscribe_doc(op: TransformOperation) -> TransformOperation {
 			 the oldest go first. `503 push_not_configured` when the server has no \
 			 VAPID keys. Pushes carry `kind`, `title`, `body`, `ticket_id`, `number`, \
 			 `alert_id`, `alert_kind` and `folded`; open the ticket, or the feed for an \
-			 alert. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT` or `SUPPORT_DEV`."
+			 alert. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, `SUPPORT_DEV` or \
+			 `MANAGE_ISSUES`; `MANAGE_ISSUES` alone gets only `issue_alert` pushes."
 		)
 		.tag("support")
 }
@@ -306,7 +309,7 @@ pub(super) fn unsubscribe_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Turn off Web Push in this browser")
 		.description(
 			"Removes your subscription with this endpoint. Requires `VIEW_SUPPORT`, \
-			 `MANAGE_SUPPORT` or `SUPPORT_DEV`."
+			 `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`."
 		)
 		.tag("support")
 }
@@ -439,7 +442,7 @@ async fn set_watch(
 
 pub(super) async fn watch(
 	State(state): State<ApiState>,
-	StaffGate(staff): MeGate,
+	StaffGate(staff): ReadGate,
 	Path(path): Path<TicketPath>
 ) -> SupportResult<StatusCode> {
 	set_watch(&state, &staff, path.id, true).await
@@ -447,7 +450,7 @@ pub(super) async fn watch(
 
 pub(super) async fn unwatch(
 	State(state): State<ApiState>,
-	StaffGate(staff): MeGate,
+	StaffGate(staff): ReadGate,
 	Path(path): Path<TicketPath>
 ) -> SupportResult<StatusCode> {
 	set_watch(&state, &staff, path.id, false).await
