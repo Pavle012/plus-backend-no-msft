@@ -74,6 +74,10 @@ async fn require_not_blocked_by_members(
 	group: &entities::groups::Model,
 	player_id: i32,
 ) -> Result<(), GroupError> {
+	if group.kind != GroupKind::Dm {
+		return Ok(());
+	}
+
 	let others = member_ids(state, group.id)
 		.await?
 		.into_iter()
@@ -503,8 +507,8 @@ async fn send(
 	};
 	require_membership(&state, id, player.id).await?;
 	let group = load_group(&state, id).await?;
-	require_not_blocked_by_members(&state, &group, player.id).await?;
 	require_dm_still_open(&state, &group, player.id).await?;
+	require_not_blocked_by_members(&state, &group, player.id).await?;
 
 	let content = body.content.trim();
 	let max = state.settings.get().chat.max_message_length;
@@ -619,8 +623,8 @@ async fn edit(
 	require_membership(&state, id, player.id).await?;
 	let message = load_own_message(&state, id, message_id, player.id).await?;
 	let group = load_group(&state, id).await?;
-	require_not_blocked_by_members(&state, &group, player.id).await?;
 	require_dm_still_open(&state, &group, player.id).await?;
+	require_not_blocked_by_members(&state, &group, player.id).await?;
 
 	let settings = state.settings.get();
 	let window = Duration::seconds(
