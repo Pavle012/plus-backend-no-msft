@@ -31,10 +31,15 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	admin_alerts,
+	permissions::perm,
 	support::{
 		SupportRuntime,
 		copy,
-		staff::{access::APPEAL, events::StaffEvent},
+		staff::{
+			access::{APPEAL, SupportStaff},
+			events::StaffEvent
+		},
 		stream::Presence
 	}
 };
@@ -68,6 +73,7 @@ pub(in crate::api) const INCIDENT_ISSUE_CLOSED: &str = "incident_issue_closed";
 pub(in crate::api) const PRIVACY_EDIT_FAILING: &str = "privacy_edit_failing";
 pub(in crate::api) const AGENT_CANARY_ROLLBACK: &str = "agent_canary_rollback";
 pub(in crate::api) const AGENT_CANARY_EXPIRED: &str = "agent_canary_expired";
+pub(in crate::api) const ADMIN_ALERT: &str = "admin_alert";
 const NOT_IN_FEED: [&str; 1] = [KB_GAP];
 const NO_PUSH: [&str; 2] = [KB_GAP, DELIVERY_FAILED];
 
@@ -148,6 +154,24 @@ pub(super) async fn issue_candidate(
 	)
 	.await
 	.map(Some)
+}
+
+pub(in crate::api) async fn raise_admin_alert(state: &ApiState, data: Value) {
+	match raise(&state.database, ADMIN_ALERT, data).await {
+		Ok(alert) => announce(&state.support_runtime, &alert),
+		Err(error) => tracing::warn!(%error, "unable to raise an admin alert")
+	}
+}
+
+pub(super) fn actor_of(data: &Value) -> Option<i32> {
+	data.get("actor_user_id")
+		.and_then(Value::as_i64)
+		.and_then(|id| i32::try_from(id).ok())
+}
+
+pub(super) fn shown_to(staff: &SupportStaff, kind: &str, data: &Value) -> bool {
+	kind != ADMIN_ALERT
+		|| (staff.holds(perm::ADMINISTRATOR) && actor_of(data) != Some(staff.user.id))
 }
 
 pub(super) async fn resolve(
@@ -323,6 +347,7 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 			"Ticket #{number} mentions self-harm or a threat. It went to the team with \
 			 high priority."
 		),
+		(ADMIN_ALERT, ..) => admin_alerts::describe(&alert.data),
 		(PRIVACY_EDIT_FAILING, ..) => "A GitHub issue still shows a deleted player's \
 		                               details. Editing it failed 5 times."
 			.to_owned(),

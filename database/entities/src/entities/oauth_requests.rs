@@ -21,7 +21,9 @@ pub struct Model {
 	#[sea_orm(column_type = "Text", nullable, unique)]
 	pub code_hash: Option<String>,
 	pub created_at: DateTimeWithTimeZone,
-	pub expires_at: DateTimeWithTimeZone
+	pub expires_at: DateTimeWithTimeZone,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub limits: Option<Json>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

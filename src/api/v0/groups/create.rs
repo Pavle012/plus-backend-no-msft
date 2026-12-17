@@ -144,7 +144,8 @@ pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 }
 
 fn delegations_doc(op: TransformOperation) -> TransformOperation {
-	op.summary("List players whose chats you can act as")
+	op.id("listDelegations")
+		.summary("List players whose chats you can act as")
 		.description(
 			"Pass one of these as the `x-polyplus-act-as` header on chat routes. \
 			 Empty unless called from a dashboard session holding `ACT_AS_DELEGATE`.",

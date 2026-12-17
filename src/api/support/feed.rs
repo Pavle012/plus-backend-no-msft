@@ -79,6 +79,7 @@ use crate::api::{
 
 const TICK: Duration = Duration::from_secs(60);
 const PRUNE_EVERY: u32 = 10;
+const ADMIN_ALERT_TTL: TimeDelta = TimeDelta::days(7);
 const FIRST_OVERDUE_HOURS: i64 = 4;
 const LATE_OVERDUE_HOURS: i64 = 24;
 const HANDOFF_OVERDUE: [i64; 2] = [FIRST_OVERDUE_HOURS, LATE_OVERDUE_HOURS];
@@ -803,7 +804,9 @@ pub(super) async fn load(
 	} else {
 		alerts::about_appeals(db, open.iter().map(|alert| (alert.id, &alert.data))).await?
 	};
-	let open = open.into_iter().filter(|alert| !hidden.contains(&alert.id));
+	let open = open.into_iter().filter(|alert| {
+		!hidden.contains(&alert.id) && alerts::shown_to(staff, &alert.kind, &alert.data)
+	});
 	items.extend(open.map(|alert| FeedItem::Alert {
 		alert: FeedAlert {
 			id: alert.id,
@@ -815,6 +818,14 @@ pub(super) async fn load(
 	}));
 	items.sort_by_key(|item| Reverse(item.at()));
 	Ok(items)
+}
+
+fn shows_alert(
+	staff: &SupportStaff,
+	hidden: &HashSet<Uuid>,
+	alert: &support_alerts::Model
+) -> bool {
+	!hidden.contains(&alert.id) && alerts::shown_to(staff, &alert.kind, &alert.data)
 }
 
 pub(super) async fn badge_count(
@@ -835,24 +846,23 @@ pub(super) async fn badge_count(
 		);
 	}
 	let tickets = tickets.count(db).await?;
-	let open: Vec<(Uuid, Value)> = SupportAlerts::find()
-		.select_only()
-		.columns([support_alerts::Column::Id, support_alerts::Column::Data])
+	let open = SupportAlerts::find()
 		.filter(support_alerts::Column::ResolvedAt.is_null())
 		.filter(support_alerts::Column::Kind.is_not_in(alerts::not_in_feed()))
 		.order_by_desc(support_alerts::Column::CreatedAt)
 		.limit(ALERT_LIMIT)
-		.into_tuple()
 		.all(db)
 		.await?;
 	let hidden = if staff.sees_appeals() {
-		0
+		HashSet::new()
 	} else {
-		alerts::about_appeals(db, open.iter().map(|(id, data)| (*id, data)))
-			.await?
-			.len()
+		alerts::about_appeals(db, open.iter().map(|alert| (alert.id, &alert.data))).await?
 	};
-	Ok(Some(tickets + (open.len() - hidden) as u64))
+	let shown = open
+		.iter()
+		.filter(|alert| shows_alert(staff, &hidden, alert))
+		.count();
+	Ok(Some(tickets + shown as u64))
 }
 
 pub(in crate::api) async fn delivery_failed(
@@ -936,6 +946,22 @@ async fn settle_delivery_alerts(state: &ApiState) -> Result<(), DbErr> {
 			let resolved = alerts::resolve(db, alert).await?;
 			alerts::announce(&state.support_runtime, &resolved);
 		}
+	}
+	Ok(())
+}
+
+async fn settle_admin_alerts(state: &ApiState) -> Result<(), DbErr> {
+	let db = &state.database;
+	let before = (Utc::now() - ADMIN_ALERT_TTL).fixed_offset();
+	let old = SupportAlerts::find()
+		.filter(support_alerts::Column::Kind.eq(alerts::ADMIN_ALERT))
+		.filter(support_alerts::Column::ResolvedAt.is_null())
+		.filter(support_alerts::Column::CreatedAt.lt(before))
+		.all(db)
+		.await?;
+	for alert in old {
+		let resolved = alerts::resolve(db, alert).await?;
+		alerts::announce(&state.support_runtime, &resolved);
 	}
 	Ok(())
 }
@@ -1250,6 +1276,7 @@ async fn tick(state: &ApiState, ticks: u32) {
 	logged("overdue feed items", sweep_overdue(state).await);
 	logged("stale feed items", drop_stale_rows(state).await);
 	logged("delivery alerts", settle_delivery_alerts(state).await);
+	logged("admin alerts", settle_admin_alerts(state).await);
 	logged("escalation alerts", escalation::sweep(state).await);
 	if ticks.is_multiple_of(PRUNE_EVERY) {
 		logged("push subscriptions", push::prune(&state.database).await);

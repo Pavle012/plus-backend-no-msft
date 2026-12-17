@@ -22,6 +22,8 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	admin_audit::{self, Actor, Via},
+	v0::account::{TokenAccess, TokenStaff},
 	v0::groups::{
 		ChatPlayer, GroupError, enforce_special_chat_cooldown, load_group, member_and_delegate_ids,
 		member_ids, require_membership,
@@ -87,6 +89,14 @@ pub struct GroupMessage {
 	sent_at: DateTime<FixedOffset>,
 	edited_at: Option<DateTime<FixedOffset>>,
 	session_invite: Option<SessionInviteInfo>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	sent_by: Option<SentBy>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SentBy {
+	id: Uuid,
+	username: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -182,7 +192,8 @@ pub(super) async fn notify_other_members(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn list(
 	State(state): State<ApiState>,
-	ChatPlayer { player, .. }: ChatPlayer,
+	ChatPlayer { player, actual_id }: ChatPlayer,
+	access: TokenAccess,
 	Path(id): Path<i32>,
 	Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<GroupMessage>>, GroupError> {
@@ -215,6 +226,32 @@ async fn list(
 		.map(|user| (user.id, user.minecraft_uuid))
 		.collect::<std::collections::HashMap<_, _>>();
 
+	let staff_view = access == TokenAccess::SpecialChat || actual_id != player.id;
+	let staff_ids = rows
+		.iter()
+		.filter_map(|row| row.sent_by_id)
+		.filter(|_| staff_view)
+		.collect::<Vec<_>>();
+	let staff = if staff_ids.is_empty() {
+		std::collections::HashMap::new()
+	} else {
+		User::find()
+			.filter(user::Column::Id.is_in(staff_ids))
+			.all(&state.database)
+			.await?
+			.into_iter()
+			.map(|user| {
+				(
+					user.id,
+					SentBy {
+						id: user.minecraft_uuid,
+						username: user.username,
+					},
+				)
+			})
+			.collect::<std::collections::HashMap<_, _>>()
+	};
+
 	let invite_ids = rows
 		.iter()
 		.filter_map(|row| row.session_invite_id)
@@ -244,6 +281,7 @@ async fn list(
 		rows.into_iter()
 			.filter_map(|row| {
 				let session_invite = row.session_invite_id.and_then(|id| invites.get(&id)).cloned();
+				let sent_by = row.sent_by_id.and_then(|id| staff.get(&id)).cloned();
 				senders.get(&row.sender_id).map(|uuid| GroupMessage {
 					id: row.id,
 					sender: *uuid,
@@ -251,6 +289,7 @@ async fn list(
 					sent_at: row.sent_at,
 					edited_at: row.edited_at,
 					session_invite,
+					sent_by,
 				})
 			})
 			.collect(),
@@ -264,6 +303,8 @@ pub(crate) async fn deliver(
 	group: &entities::groups::Model,
 	sender: &entities::user::Model,
 	sent_by_id: Option<i32>,
+	sent_by_token_id: Option<i32>,
+	exclude: i32,
 	content: &str,
 	idempotency_key: Option<Uuid>,
 ) -> Result<entities::group_messages::Model, sea_orm::DbErr> {
@@ -275,6 +316,7 @@ pub(crate) async fn deliver(
 		group_id: Set(group_id),
 		sender_id: Set(sender.id),
 		sent_by_id: Set(sent_by_id),
+		sent_by_token_id: Set(sent_by_token_id),
 		content: Set(content.to_string()),
 		sent_at: ActiveValue::NotSet,
 		edited_at: Set(None),
@@ -286,7 +328,7 @@ pub(crate) async fn deliver(
 	.await?;
 	txn.commit().await?;
 
-	notify_other_members(state, group_id, sent_by_id.unwrap_or(sender.id), || {
+	notify_other_members(state, group_id, exclude, || {
 		ClientBoundPacket::GroupMessageReceived {
 			group_id,
 			message_id: message.id,
@@ -305,11 +347,25 @@ pub(crate) async fn deliver(
 async fn send(
 	State(state): State<ApiState>,
 	ChatPlayer { player, actual_id }: ChatPlayer,
+	TokenStaff(staff): TokenStaff,
 	Path(id): Path<i32>,
 	Json(body): Json<SendMessageRequest>,
 ) -> Result<(StatusCode, Json<GroupMessage>), GroupError> {
 	use entities::{group_messages, prelude::*};
 
+	if let Some(staff) = staff {
+		let via = match staff {
+			Actor::Player(_) => Via::Panel,
+			Actor::Token(_) => Via::Api,
+		};
+		admin_audit::note_actor(staff, via);
+		admin_audit::note_gated();
+	}
+	let (staff_user, staff_token) = match staff {
+		Some(Actor::Player(id)) => (Some(id), None),
+		Some(Actor::Token(id)) => (None, Some(id)),
+		None => (None, None),
+	};
 	require_membership(&state, id, player.id).await?;
 	let group = load_group(&state, id).await?;
 	require_not_blocked_by_members(&state, &group, player.id).await?;
@@ -336,6 +392,7 @@ async fn send(
 				sent_at: existing.sent_at,
 				edited_at: existing.edited_at,
 				session_invite: None,
+				sent_by: None,
 			}),
 		));
 	}
@@ -350,7 +407,9 @@ async fn send(
 		&state,
 		&group,
 		&player,
-		(actual_id != player.id).then_some(actual_id),
+		staff_user.or((actual_id != player.id).then_some(actual_id)),
+		staff_token,
+		actual_id,
 		content,
 		body.idempotency_key,
 	)
@@ -365,6 +424,7 @@ async fn send(
 			sent_at: message.sent_at,
 			edited_at: message.edited_at,
 			session_invite: None,
+			sent_by: None,
 		}),
 	))
 }
@@ -429,6 +489,7 @@ async fn edit(
 		sent_at: message.sent_at,
 		edited_at: message.edited_at,
 		session_invite: load_invite_info(&state, session_invite_id).await?,
+		sent_by: None,
 	}))
 }
 

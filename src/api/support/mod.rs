@@ -77,7 +77,7 @@ use sha2::Sha256;
 
 pub(crate) use self::encrypted::COLUMNS as ENCRYPTED_COLUMNS;
 pub(in crate::api) use self::{
-	alerts::spawn_alert_watcher,
+	alerts::{raise_admin_alert, spawn_alert_watcher},
 	attachments::spawn_upload_sweeper,
 	error::{SupportError, SupportResult},
 	feed::spawn_feed_worker,

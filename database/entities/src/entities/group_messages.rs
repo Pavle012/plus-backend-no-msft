@@ -16,6 +16,7 @@ pub struct Model {
 	pub idempotency_key: Option<Uuid>,
 	pub session_invite_id: Option<i32>,
 	pub sent_by_id: Option<i32>,
+	pub sent_by_token_id: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

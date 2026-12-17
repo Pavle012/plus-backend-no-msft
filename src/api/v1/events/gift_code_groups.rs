@@ -39,6 +39,7 @@ use super::{
 use crate::{
 	api::{
 		ApiState,
+		admin_audit,
 		permissions::{Caller, Require, perm},
 		v1::discounts::{enabled_by_default, escape_like},
 	},
@@ -455,6 +456,7 @@ async fn create(
 	}
 	.insert(&state.database)
 	.await?;
+	admin_audit::note_target("gift_code_group_id", group.id);
 	start_generation(&state.database, group.id, body.count, false).await?;
 
 	let group = GiftCodeGroup::find_by_id(group.id)

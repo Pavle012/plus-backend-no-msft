@@ -30,6 +30,7 @@ use sea_orm::{
 	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -50,7 +51,10 @@ use super::{
 };
 use crate::api::{
 	ApiState,
+	admin_alerts,
+	admin_audit::{self, HighRisk},
 	error_response,
+	mcp::limits::{ClientLimits, LimitsError},
 	permissions::{RequirePlayer, roles_of, union}
 };
 
@@ -80,7 +84,9 @@ struct IssuedTokens {
 }
 
 pub(in crate::api) struct Access {
-	pub(in crate::api) user: user::Model
+	pub(in crate::api) user: user::Model,
+	pub(in crate::api) grant: Uuid,
+	pub(in crate::api) limits: Option<ClientLimits>
 }
 
 fn same_resource(state: &ApiState, given: Option<&str>) -> bool {
@@ -251,7 +257,8 @@ async fn exchange_code(
 		scope: Set(request.scope.clone()),
 		created_at: Set(now),
 		last_used_at: Set(now),
-		revoked_at: Set(None)
+		revoked_at: Set(None),
+		limits: Set(request.limits.clone())
 	}
 	.insert(&txn)
 	.await?;
@@ -362,7 +369,11 @@ pub(in crate::api) async fn resolve_access(
 			.exec(db)
 			.await?;
 	}
-	Ok(Some(Access { user }))
+	Ok(Some(Access {
+		user,
+		grant: grant.id,
+		limits: ClientLimits::from_column(grant.limits.as_ref())
+	}))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -435,8 +446,31 @@ pub(super) struct GrantView {
 	id: Uuid,
 	client: GrantClient,
 	scope: String,
+	limits: Option<ClientLimits>,
 	created_at: DateTime<FixedOffset>,
 	last_used_at: DateTime<FixedOffset>
+}
+
+impl GrantView {
+	fn new(grant: oauth_grants::Model, client: oauth_clients::Model) -> Self {
+		Self {
+			id: grant.id,
+			client: GrantClient {
+				id: client.id,
+				name: client.name,
+				uri: client.uri
+			},
+			limits: ClientLimits::from_column(grant.limits.as_ref()),
+			scope: grant.scope,
+			created_at: grant.created_at,
+			last_used_at: grant.last_used_at
+		}
+	}
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct GrantLimits {
+	limits: Option<ClientLimits>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -448,6 +482,8 @@ pub(super) struct GrantPath {
 pub(super) enum GrantError {
 	#[error("No connected client with that ID")]
 	NotFound,
+	#[error(transparent)]
+	Limits(#[from] LimitsError),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] DbErr)
 }
@@ -457,6 +493,7 @@ impl IntoResponse for GrantError {
 		error_response(
 			match self {
 				Self::NotFound => StatusCode::NOT_FOUND,
+				Self::Limits(_) => StatusCode::BAD_REQUEST,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR
 			},
 			self
@@ -469,7 +506,9 @@ pub(super) fn list_grants_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Your connected MCP clients")
 		.description(
 			"Clients you signed in to the staff MCP server, newest first, for the \
-			 panel's Connect a client card. Needs a dashboard session."
+			 panel's Connect a client card. `limits` is null for full access, or \
+			 `{read_only, areas}` as chosen on the consent page or with \
+			 `updateOauthGrantLimits`. Needs a dashboard session."
 		)
 		.tag("oauth")
 }
@@ -491,22 +530,66 @@ pub(super) async fn list_grants(
 		.await?;
 	Ok(Json(
 		rows.into_iter()
-			.filter_map(|(grant, client)| {
-				let client = client?;
-				Some(GrantView {
-					id: grant.id,
-					client: GrantClient {
-						id: client.id,
-						name: client.name,
-						uri: client.uri
-					},
-					scope: grant.scope,
-					created_at: grant.created_at,
-					last_used_at: grant.last_used_at
-				})
-			})
+			.filter_map(|(grant, client)| Some(GrantView::new(grant, client?)))
 			.collect()
 	))
+}
+
+pub(super) fn update_limits_doc(op: TransformOperation) -> TransformOperation {
+	op.id("updateOauthGrantLimits")
+		.summary("Change what a connected MCP client can do")
+		.description(
+			"Replaces the client's limits and applies them to its next call. `limits: \
+			 null` is full access; `read_only` keeps only tools that read; `areas` \
+			 keeps only tools in those areas. Narrowing needs no confirm. The panel \
+			 asks before widening, since that gives the client more than before. Only \
+			 your own clients. Needs a dashboard session. `400` for an empty `areas` \
+			 list."
+		)
+		.tag("oauth")
+}
+
+pub(super) async fn update_limits(
+	State(state): State<ApiState>,
+	RequirePlayer(user): RequirePlayer<0>,
+	Path(path): Path<GrantPath>,
+	Json(body): Json<GrantLimits>
+) -> Result<Json<GrantView>, GrantError> {
+	let limits = match body.limits {
+		Some(limits) => limits.normalized()?,
+		None => None
+	};
+	let (grant, client) = OauthGrants::find_by_id(path.id)
+		.find_also_related(OauthClients)
+		.filter(oauth_grants::Column::UserId.eq(user.id))
+		.filter(oauth_grants::Column::RevokedAt.is_null())
+		.one(&state.database)
+		.await?
+		.ok_or(GrantError::NotFound)?;
+	let client = client.ok_or(GrantError::NotFound)?;
+	let before = ClientLimits::from_column(grant.limits.as_ref());
+	let mut changed: oauth_grants::ActiveModel = grant.into();
+	changed.limits = Set(ClientLimits::to_column(limits.as_ref()));
+	let grant = changed.update(&state.database).await?;
+	if ClientLimits::widens(before.as_ref(), limits.as_ref()) {
+		tracing::info!(
+			user_id = user.id,
+			grant = %grant.id,
+			full = limits.is_none(),
+			"an MCP client's limits were widened"
+		);
+		if limits.is_none() {
+			admin_audit::note_alert(HighRisk {
+				action: admin_alerts::FULL_ACCESS,
+				object: format!("oauth_grant:{}", grant.id),
+				details: json!({
+					"grant_id": grant.id,
+					"client": client.name,
+				})
+			});
+		}
+	}
+	Ok(Json(GrantView::new(grant, client)))
 }
 
 pub(super) fn revoke_grant_doc(op: TransformOperation) -> TransformOperation {

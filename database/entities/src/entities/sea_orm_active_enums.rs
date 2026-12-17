@@ -5,6 +5,29 @@ use sea_orm::entity::prelude::*;
 #[derive(
 	Debug,
 	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "audit_via")]
+#[serde(rename_all = "snake_case")]
+pub enum AuditVia {
+	#[sea_orm(string_value = "panel")]
+	Panel,
+	#[sea_orm(string_value = "mcp")]
+	Mcp,
+	#[sea_orm(string_value = "api")]
+	Api,
+}
+#[derive(
+	Debug,
+	Clone,
 	PartialEq,
 	Eq,
 	EnumIter,

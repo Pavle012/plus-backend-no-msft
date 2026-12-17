@@ -17,10 +17,13 @@ use entities::{api_token, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
 	api::{
 		ApiState,
+		admin_alerts,
+		admin_audit::{self, HighRisk},
 		api_tokens::{self, generate_token},
 		permissions::{self, Require, RequirePlayer, perm},
 	},
@@ -232,6 +235,7 @@ async fn create(
 	})
 	.exec_with_returning(&state.database)
 	.await?;
+	admin_audit::note_target("token_id", created.id);
 
 	tracing::info!(
 		id = created.id,
@@ -240,6 +244,17 @@ async fn create(
 		by = %creator.minecraft_uuid,
 		"Issued an api token"
 	);
+	if admin_alerts::wide_token(&state.settings.get().admin.alerts, token_permissions) {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::API_TOKEN,
+			object: format!("token:{}", created.id),
+			details: json!({
+				"token_id": created.id,
+				"label": created.label,
+				"permissions": token_permissions.to_string(),
+			}),
+		});
+	}
 
 	Ok((
 		StatusCode::CREATED,

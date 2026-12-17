@@ -18,8 +18,9 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	permissions::{Require, perm},
-	v0::account::{TokenAccess, mint_token},
+	admin_audit::Actor,
+	permissions::{Caller, Require, perm},
+	v0::account::mint_special_chat_token,
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -119,13 +120,14 @@ async fn token(
 
 	tracing::info!(target = %body.uuid, by = %staff, "Minted a Special Chat token");
 	// Scoped, so it cannot be used for the target's roles or anything but chat.
-	let token = mint_token(
+	let token = mint_special_chat_token(
 		&state,
 		body.uuid,
-		false,
 		Duration::from_secs(60 * 60 * 2),
-		TokenAccess::SpecialChat,
-		None,
+		match &staff {
+			Caller::Player(player) => Actor::Player(player.id),
+			Caller::Key { id, .. } => Actor::Token(*id),
+		},
 	)?;
 
 	Ok(Json(TokenResponse { token }))

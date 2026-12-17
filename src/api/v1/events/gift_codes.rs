@@ -34,6 +34,7 @@ use super::{
 use crate::{
 	api::{
 		ApiState,
+		admin_audit,
 		permissions::{Caller, Require, perm},
 		v1::discounts::{enabled_by_default, escape_like},
 	},
@@ -392,6 +393,7 @@ async fn create(
 		row.code = Set(unused_code(&state.database, None, GENERATED_LENGTH).await?);
 	}
 	let code = row.insert(&state.database).await.map_err(code_conflict)?;
+	admin_audit::note_target("gift_code_id", code.id);
 
 	Ok(Json(view(code, None)?))
 }

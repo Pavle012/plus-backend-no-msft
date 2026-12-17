@@ -76,7 +76,10 @@ fn lookup_player_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminLookupPlayer")
 		.summary("Find a signed-in player by username")
 		.description(
-			"Resolves a case-insensitive exact username to the UUID of a player 			 the backend already knows. Read only: it never asks Mojang and never 			 creates a player. When several players have held the name, the 			 newest one wins. Requires `MANAGE_COSMETICS` or `VIEW_PLAYERS`."
+			"Resolves a case-insensitive exact username to the UUID of a player \
+			 the backend already knows. Read only: it never asks Mojang and never \
+			 creates a player. When several players have held the name, the \
+			 newest one wins. Requires `MANAGE_COSMETICS` or `VIEW_PLAYERS`."
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::BAD_REQUEST.as_u16() }, String, _>(|res| {

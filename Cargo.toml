@@ -109,6 +109,7 @@ plusrenderer = { git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.3.
 rmcp = { version = "3.11.0", default-features = false, features = [
 	"server",
 	"transport-streamable-http-server",
+	"elicitation",
 ] }
 
 [features]

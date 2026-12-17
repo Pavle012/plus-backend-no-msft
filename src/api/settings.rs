@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{
+	permissions::perm,
 	support::settings::{SupportAgentSettings, SupportKbSettings, SupportSettings},
 	v1::MAX_UNCOMPRESSED_BYTES,
 };
@@ -34,6 +35,33 @@ pub(crate) struct Settings {
 	pub(crate) support: SupportSettings,
 	pub(crate) support_agent: SupportAgentSettings,
 	pub(crate) support_kb: SupportKbSettings,
+	pub(crate) admin: Admin,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Admin {
+	pub(crate) alerts: AdminAlerts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct AdminAlerts {
+	pub(crate) token_bit_count: u32,
+	pub(crate) token_bits: u64,
+	pub(crate) bulk_revoke_players: usize,
+	pub(crate) bulk_revoke_grants: usize,
+}
+
+impl Default for AdminAlerts {
+	fn default() -> Self {
+		Self {
+			token_bit_count: 4,
+			token_bits: perm::MANAGE_PLAYERS | perm::MANAGE_STORE | perm::MANAGE_DISCOUNTS,
+			bulk_revoke_players: 10,
+			bulk_revoke_grants: 50,
+		}
+	}
 }
 
 /// What players may sync and share. Served to every player.
@@ -177,6 +205,12 @@ impl Settings {
 				"chat.max_message_length must be positive",
 			),
 			(self.outfits.max_outfits > 0, "outfits.max_outfits must be positive"),
+			(
+				self.admin.alerts.token_bit_count > 0
+					&& self.admin.alerts.bulk_revoke_players > 0
+					&& self.admin.alerts.bulk_revoke_grants > 0,
+				"admin.alerts thresholds must be positive",
+			),
 			(
 				durations.iter().all(|&secs| secs <= MAX_DURATION_SECS),
 				"Durations must be at most 10 years",

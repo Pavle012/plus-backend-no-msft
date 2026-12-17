@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::discounts::enabled_by_default;
 use crate::{
-	api::{ApiState, permissions::{self, Require, perm}},
+	api::{ApiState, admin_audit, permissions::{self, Require, perm}},
 	store::pricing::normalise_code,
 	utils::{
 		pagination::{NumberedPage, PageQuery, fetch_page},
@@ -165,8 +165,8 @@ fn remove_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Delete a creator code")
 		.description(
 			"Deletes a creator code and unlinks its tracked links. Orders keep \
-			 the code they were placed with; prefer disabling one in use. Admin \
-			 password required.",
+			 the code they were placed with; prefer disabling one in use. Requires \
+			 `MANAGE_REFERRALS`.",
 		)
 		.tag("referrals")
 }
@@ -258,6 +258,7 @@ async fn create(
 		Some(SqlErr::UniqueConstraintViolation(_)) => ReferralError::DuplicateCode(code),
 		_ => error.into(),
 	})?;
+	admin_audit::note_target("referral_id", &model.code);
 
 	Ok(Json(view(model, &Stats::default(), 0, granted)))
 }
