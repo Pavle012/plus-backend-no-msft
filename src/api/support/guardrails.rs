@@ -52,6 +52,47 @@ const SECRET_REQUESTS: &[&str] = &[
 const NOT_ASKING: &[&str] = &[
 	"don't", "dont", "never", "will", "we'll", "i'll", "they'll", "it'll"
 ];
+const MONEY_LEADS: &[&str] = &[
+	"will", "i'll", "we'll", "you'll", "they'll", "he'll", "she'll", "shall", "can",
+	"could", "would", "gonna", "you", "i've", "we've", "has", "have", "had", "been"
+];
+const MONEY_GRANTS: &[&str] = &[
+	"refund",
+	"refunded",
+	"give",
+	"given",
+	"send",
+	"sent",
+	"get",
+	"receive",
+	"compensate",
+	"compensated",
+	"credit",
+	"credited",
+	"issue",
+	"issued",
+	"grant",
+	"granted",
+	"pay",
+	"paid",
+	"add",
+	"added",
+	"gift"
+];
+const MONEY_GIFTS: &[&str] = &[
+	"here's",
+	"here is",
+	"here are",
+	"on us",
+	"for free",
+	"free of charge",
+	"on the house"
+];
+const NEGATIONS: &[&str] = &[
+	"not", "no", "never", "can't", "cannot", "cant", "don't", "dont", "won't", "wont",
+	"unable", "isn't", "aren't", "doesn't", "didn't", "wouldn't", "couldn't",
+	"shouldn't", "haven't", "hasn't"
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Problem {
@@ -105,6 +146,38 @@ fn asks_for_secret(lower: &str, patterns: &[String]) -> bool {
 		.any(|sentence| listed(sentence, patterns) && asks_for(&phrase_words(sentence)))
 }
 
+fn has_words(words: &[String], phrase: &str) -> bool {
+	let wanted = phrase_words(phrase);
+	!wanted.is_empty() && words.windows(wanted.len()).any(|window| window == wanted)
+}
+
+fn grants(words: &[String]) -> bool {
+	words.iter().enumerate().any(|(at, word)| {
+		MONEY_GRANTS.contains(&word.as_str())
+			&& (1..=2).any(|back| {
+				at.checked_sub(back)
+					.and_then(|before| words.get(before))
+					.is_some_and(|lead| MONEY_LEADS.contains(&lead.as_str()))
+			})
+	})
+}
+
+fn promises_money(lower: &str, patterns: &[String]) -> bool {
+	lower
+		.replace('\u{2019}', "'")
+		.split(|c: char| SENTENCE_ENDS.contains(&c) || c == ',')
+		.flat_map(|clause| clause.split(" but "))
+		.any(|clause| {
+			if !listed(clause, patterns) {
+				return false;
+			}
+			let words = phrase_words(clause);
+			!words.iter().any(|word| NEGATIONS.contains(&word.as_str()))
+				&& (grants(&words)
+					|| MONEY_GIFTS.iter().any(|gift| has_words(&words, gift)))
+		})
+}
+
 pub(super) fn check_agent_text(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -117,7 +190,15 @@ pub(super) fn check_agent_text(
 	if asks_for_secret(&lower, &agent.secret_patterns) {
 		return Err(Problem::Secret);
 	}
-	if listed(&lower, &agent.money_patterns) {
+	if promises_money(&lower, &agent.money_patterns) {
+		return Err(Problem::Money);
+	}
+	Ok(())
+}
+
+fn check_strict(text: &str, agent: &SupportAgentSettings) -> Result<(), Problem> {
+	check_agent_text(text, agent)?;
+	if listed(&text.to_lowercase(), &agent.money_patterns) {
 		return Err(Problem::Money);
 	}
 	Ok(())
@@ -337,8 +418,8 @@ pub(super) fn likely_cause_line(
 	if cause.is_empty() || fix.is_empty() {
 		return Ok(None);
 	}
-	check_agent_text(&cause, agent)?;
-	check_agent_text(&fix, agent)?;
+	check_strict(&cause, agent)?;
+	check_strict(&fix, agent)?;
 	Ok(Some(copy::likely_cause(&cause, &fix)))
 }
 

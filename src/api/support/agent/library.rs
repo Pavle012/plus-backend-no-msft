@@ -39,7 +39,7 @@ use crate::api::{
 			turns::{may_act, not_actionable}
 		},
 		incidents::rule_of,
-		kb::{article_url, articles_base, cutoff, is_fresh, score, words},
+		kb::{agent_score, article_url, articles_base, cutoff, is_fresh, words},
 		macros::{MacroActions, PLAYER_TAG, Placeholders, STALE_DAYS, render, setup_of},
 		rules::RuleMatch,
 		staff::views::open_json,
@@ -48,7 +48,7 @@ use crate::api::{
 };
 
 const SEARCH_LIMIT: usize = 10;
-const LIST_LIMIT: usize = 50;
+const LIST_LIMIT: usize = 150;
 const MAX_QUERY_CHARS: usize = 200;
 const NOTES_PER_PROJECT: usize = 3;
 
@@ -71,7 +71,10 @@ pub(super) struct AgentArticle {
 	category: Option<String>,
 	url: Option<String>,
 	body: String,
-	updated_at: Option<DateTimeWithTimeZone>
+	updated_at: Option<DateTimeWithTimeZone>,
+	stale: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	score: Option<u32>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -93,8 +96,15 @@ fn query_text(raw: Option<String>) -> SupportResult<Option<String>> {
 	Ok(text)
 }
 
-fn article_view(help_url: &str, article: support_kb_articles::Model) -> AgentArticle {
+fn article_view(
+	help_url: &str,
+	article: support_kb_articles::Model,
+	stale: bool,
+	score: Option<u32>
+) -> AgentArticle {
 	AgentArticle {
+		stale,
+		score,
 		url: article_url(help_url, &article.path),
 		updated_at: [article.last_commit_at, article.confirmed_at]
 			.into_iter()
@@ -112,11 +122,15 @@ pub(super) fn articles_doc(op: TransformOperation) -> TransformOperation {
 	op.id("supportAgentArticles")
 		.summary("Search the Knowledgebase")
 		.description(
-			"Fresh Knowledgebase articles with their full text. With `q`, the 10 that \
-			 match best (title words count most, then keywords, with `category` as a \
-			 tie-breaker). Without it, up to 50 articles in title order, kept to \
-			 `category` when given. `total` counts every match. Articles carry agreed \
-			 answers and win over macros and older replies."
+			"Knowledgebase articles with their full text. With `q`, the 10 that match \
+			 best, with their `score`: title words count most, then keywords, then the \
+			 article's text, with simple word endings ignored and `category` as a \
+			 tie-breaker, fresh articles first on equal scores. Without it, up to 150 \
+			 articles in title order, kept to `category` when given. `stale` marks an \
+			 article last edited or confirmed before `support_kb.fresh_since`: it may \
+			 be out of date, and players never get it as a card. `total` counts every \
+			 match. Articles carry agreed answers and win over macros and older \
+			 replies."
 		)
 		.tag("support-agent")
 }
@@ -136,25 +150,32 @@ pub(super) async fn articles(
 	let all: Vec<support_kb_articles::Model> = SupportKbArticles::find()
 		.order_by_asc(support_kb_articles::Column::Title)
 		.all(&state.database)
-		.await?
-		.into_iter()
-		.filter(|article| is_fresh(article, fresh_after))
-		.collect();
+		.await?;
 	let help_url = articles_base(&settings.support.help_url, &settings.support_kb);
-	let (picked, total) = match text.as_deref().map(words) {
+	let view = |article: support_kb_articles::Model, score: Option<u32>| {
+		let stale = !is_fresh(&article, fresh_after);
+		article_view(help_url, article, stale, score)
+	};
+	let (items, total) = match text.as_deref().map(words) {
 		Some(wanted) => {
-			let mut scored: Vec<(u32, support_kb_articles::Model)> = all
+			let mut scored: Vec<(u32, bool, support_kb_articles::Model)> = all
 				.into_iter()
-				.map(|article| (score(&article, &wanted, category.as_deref()), article))
-				.filter(|(score, _)| *score > 0)
+				.map(|article| {
+					(
+						agent_score(&article, &wanted, category.as_deref()),
+						is_fresh(&article, fresh_after),
+						article
+					)
+				})
+				.filter(|(score, ..)| *score > 0)
 				.collect();
-			scored.sort_by_key(|(score, _)| Reverse(*score));
+			scored.sort_by_key(|(score, fresh, _)| (Reverse(*score), Reverse(*fresh)));
 			let total = scored.len();
 			(
 				scored
 					.into_iter()
 					.take(SEARCH_LIMIT)
-					.map(|(_, article)| article)
+					.map(|(score, _, article)| view(article, Some(score)))
 					.collect::<Vec<_>>(),
 				total
 			)
@@ -172,22 +193,25 @@ pub(super) async fn articles(
 				})
 				.collect();
 			let total = kept.len();
-			(kept.into_iter().take(LIST_LIMIT).collect(), total)
+			(
+				kept.into_iter()
+					.take(LIST_LIMIT)
+					.map(|article| view(article, None))
+					.collect(),
+				total
+			)
 		}
 	};
-	Ok(Json(AgentArticles {
-		items: picked
-			.into_iter()
-			.map(|article| article_view(help_url, article))
-			.collect(),
-		total
-	}))
+	Ok(Json(AgentArticles { items, total }))
 }
 
 pub(super) fn article_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSupportAgentArticle")
 		.summary("Read one Knowledgebase article")
-		.description("The article's full text. `404` for an article that isn't fresh.")
+		.description(
+			"The article's full text. `stale` marks an article last edited or confirmed \
+			 before `support_kb.fresh_since`."
+		)
 		.tag("support-agent")
 }
 
@@ -200,9 +224,14 @@ pub(super) async fn article(
 	let found = SupportKbArticles::find_by_id(path.id)
 		.one(&state.database)
 		.await?
-		.filter(|article| is_fresh(article, cutoff(settings.support_kb.fresh_since)))
 		.ok_or(SupportError::NotFound)?;
-	Ok(Json(article_view(articles_base(&settings.support.help_url, &settings.support_kb), found)))
+	let stale = !is_fresh(&found, cutoff(settings.support_kb.fresh_since));
+	Ok(Json(article_view(
+		articles_base(&settings.support.help_url, &settings.support_kb),
+		found,
+		stale,
+		None
+	)))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -463,6 +492,69 @@ pub(super) fn notes_doc(op: TransformOperation) -> TransformOperation {
 			 version has no changelog section: don't guess what changed."
 		)
 		.tag("support-agent")
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AgentProject {
+	id: Uuid,
+	slug: String,
+	name: String,
+	github_repo: Option<String>,
+	in_oneclient_bundles: bool
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AgentProjects {
+	projects: Vec<AgentProject>,
+	repos: Vec<String>
+}
+
+pub(super) fn projects_doc(op: TransformOperation) -> TransformOperation {
+	op.id("supportAgentProjects")
+		.summary("Projects and GitHub repos")
+		.description(
+			"The support projects that aren't archived, by name, and `repos`: every \
+			 GitHub repo the agent may search issues in and file to. That's \
+			 `support.github_repos` plus each project's `github_repo`, the same rule \
+			 the issue routes check."
+		)
+		.tag("support-agent")
+}
+
+pub(super) async fn projects(
+	State(state): State<ApiState>,
+	_caller: AgentCaller
+) -> SupportResult<Json<AgentProjects>> {
+	let settings = state.settings.get();
+	let rows = SupportProjects::find()
+		.order_by_asc(support_projects::Column::Name)
+		.all(&state.database)
+		.await?;
+	let mut repos: Vec<String> = Vec::new();
+	for repo in settings
+		.support
+		.github_repos
+		.iter()
+		.chain(rows.iter().filter_map(|row| row.github_repo.as_ref()))
+	{
+		let repo = repo.trim();
+		if !repo.is_empty() && !repos.iter().any(|seen| seen.eq_ignore_ascii_case(repo)) {
+			repos.push(repo.to_owned());
+		}
+	}
+	repos.sort_by_key(|repo| repo.to_ascii_lowercase());
+	let projects = rows
+		.into_iter()
+		.filter(|row| !row.archived)
+		.map(|row| AgentProject {
+			id: row.id,
+			slug: row.slug,
+			name: row.name,
+			github_repo: row.github_repo,
+			in_oneclient_bundles: row.in_oneclient_bundles
+		})
+		.collect();
+	Ok(Json(AgentProjects { projects, repos }))
 }
 
 fn names(project: &support_projects::Model, wanted: &str) -> bool {

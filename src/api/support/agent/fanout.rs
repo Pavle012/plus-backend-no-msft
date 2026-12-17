@@ -93,7 +93,8 @@ async fn breaker(state: &ApiState) -> SupportResult<()> {
 		.column(support_agent_turns::Column::Failed)
 		.filter(support_agent_turns::Column::EndedAt.is_not_null())
 		.filter(Expr::cust("NOT (outcome = 'error' AND NOT failed)"))
-		.filter(support_agent_turns::Column::ScreeningError.eq(false));
+		.filter(support_agent_turns::Column::ScreeningError.eq(false))
+		.filter(support_agent_turns::Column::SkipBreaker.eq(false));
 	if let Some(since) = enabled_since(db).await? {
 		select = select.filter(support_agent_turns::Column::EndedAt.gt(since));
 	}

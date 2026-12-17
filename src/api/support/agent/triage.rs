@@ -26,6 +26,20 @@ use crate::{
 };
 
 const SHORT_CHARS: usize = 20;
+const COMPLETE_WORDS: usize = 12;
+const LOG_LINES: usize = 6;
+const LOG_SIGNS: &[&str] = &[
+	"exception",
+	"caused by",
+	"stacktrace",
+	"crash report",
+	"\tat ",
+	"[main/",
+	"[render thread/",
+	"[server thread/",
+	"/error]",
+	"/warn]"
+];
 const RUN_WORDS: &[&str] = &[
 	"fixed", "fix", "still", "crash", "crashes", "crashed", "crashing", "error",
 	"errors", "broken", "broke", "again", "bug", "help"
@@ -120,11 +134,34 @@ pub(in crate::api) fn triage(content: &str, attachments: usize) -> Triage {
 	Triage::Classify
 }
 
+pub(in crate::api) fn complete(content: &str, attachments: usize) -> bool {
+	let content = content.trim();
+	let lower = content.to_lowercase();
+	attachments > 0
+		|| content.contains(['?', '\u{ff1f}'])
+		|| has_link(content)
+		|| content.lines().count() >= LOG_LINES
+		|| LOG_SIGNS.iter().any(|sign| lower.contains(sign))
+		|| words(content).len() > COMPLETE_WORDS
+}
+
 pub(in crate::api) fn quiet_window(agent: &SupportAgentSettings) -> TimeDelta {
 	i64::try_from(agent.quiet_window_secs)
 		.ok()
 		.and_then(TimeDelta::try_seconds)
-		.unwrap_or(TimeDelta::minutes(3))
+		.unwrap_or(TimeDelta::seconds(30))
+}
+
+pub(in crate::api) fn wait_after(
+	agent: &SupportAgentSettings,
+	content: &str,
+	attachments: usize
+) -> TimeDelta {
+	if complete(content, attachments) {
+		TimeDelta::zero()
+	} else {
+		quiet_window(agent)
+	}
 }
 
 pub(in crate::api) async fn covered_since(
@@ -168,7 +205,8 @@ pub(in crate::api) async fn attachment_counts(
 pub(in crate::api) struct Waiting {
 	pub(in crate::api) needs_turn: bool,
 	pub(in crate::api) whisper: bool,
-	pub(in crate::api) last_contact_at: Option<DateTime<FixedOffset>>
+	pub(in crate::api) last_contact_at: Option<DateTime<FixedOffset>>,
+	pub(in crate::api) last_complete: bool
 }
 
 impl Waiting {
@@ -179,7 +217,13 @@ impl Waiting {
 		if self.whisper {
 			return None;
 		}
-		self.last_contact_at.map(|at| at + quiet_window(agent))
+		self.last_contact_at.map(|at| {
+			if self.last_complete {
+				at
+			} else {
+				at + quiet_window(agent)
+			}
+		})
 	}
 }
 
@@ -213,9 +257,13 @@ pub(in crate::api) async fn waiting(
 			found.needs_turn = true;
 			continue;
 		}
-		found.last_contact_at = found.last_contact_at.max(Some(row.created_at));
 		let text = cipher.decrypt(&row.content)?;
-		if triage(&text, files.get(&row.id).copied().unwrap_or(0)) != Triage::Ack {
+		let attached = files.get(&row.id).copied().unwrap_or(0);
+		if found.last_contact_at.is_none_or(|last| row.created_at >= last) {
+			found.last_contact_at = Some(row.created_at);
+			found.last_complete = complete(&text, attached);
+		}
+		if triage(&text, attached) != Triage::Ack {
 			found.needs_turn = true;
 		}
 	}

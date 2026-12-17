@@ -30,7 +30,13 @@ pub(in crate::api) mod watchdog;
 
 pub(in crate::api) use turns::live;
 
-use std::{net::IpAddr, sync::Arc};
+use std::{
+	net::IpAddr,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, AtomicI64, Ordering}
+	}
+};
 
 use aide::{
 	axum::{
@@ -42,9 +48,11 @@ use aide::{
 	operation::OperationInput
 };
 use axum::{extract::FromRequestParts, http::request::Parts};
+use chrono::Utc;
 use entities::support_tickets;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::{
@@ -58,10 +66,56 @@ use crate::api::{
 	permissions::perm,
 	rate_limit::{ClientAddress, address_key},
 	settings::Settings,
-	support::{SupportError, SupportResult, settings::AgentMode}
+	support::{SupportError, SupportResult, alerts, settings::AgentMode}
 };
 
 pub(in crate::api) const RUN_HEADER: &str = "x-agent-run";
+const TOKEN_ALERT_GAP_SECS: i64 = 60;
+
+static TOKEN_ALERT_OPEN: AtomicBool = AtomicBool::new(true);
+static TOKEN_ALERT_AT: AtomicI64 = AtomicI64::new(0);
+
+fn token_refused(state: &ApiState, parts: &Parts, error: &SupportError) {
+	if !parts.headers.contains_key(RUN_HEADER) {
+		return;
+	}
+	let now = Utc::now().timestamp();
+	let last = TOKEN_ALERT_AT.load(Ordering::Relaxed);
+	if now - last < TOKEN_ALERT_GAP_SECS
+		|| TOKEN_ALERT_AT
+			.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+			.is_err()
+	{
+		return;
+	}
+	TOKEN_ALERT_OPEN.store(true, Ordering::Relaxed);
+	let state = state.clone();
+	let reason = error.to_string();
+	tokio::spawn(async move {
+		if let Err(error) = pacing::raise_once(
+			&state,
+			alerts::AGENT_TOKEN_REJECTED,
+			json!({ "reason": reason })
+		)
+		.await
+		{
+			tracing::warn!(%error, "couldn't raise the agent token alert");
+		}
+	});
+}
+
+fn token_accepted(state: &ApiState) {
+	if !TOKEN_ALERT_OPEN.swap(false, Ordering::Relaxed) {
+		return;
+	}
+	let state = state.clone();
+	tokio::spawn(async move {
+		if let Err(error) = pacing::settle(&state, alerts::AGENT_TOKEN_REJECTED).await {
+			TOKEN_ALERT_OPEN.store(true, Ordering::Relaxed);
+			tracing::warn!(%error, "couldn't settle the agent token alert");
+		}
+	});
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::api) struct AgentCaller {
@@ -116,7 +170,16 @@ impl AgentCaller {
 			token,
 			ip
 		};
-		let resolved = caller.token(state).await?;
+		let resolved = match caller.token(state).await {
+			Ok(resolved) => {
+				token_accepted(state);
+				resolved
+			}
+			Err(error) => {
+				token_refused(state, parts, &error);
+				return Err(error);
+			}
+		};
 		if require_on {
 			Self::require_agent_on(state)?;
 		}
@@ -318,6 +381,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/release-notes",
 			get_with(library::notes, library::notes_doc)
+		)
+		.api_route(
+			"/agent/support/projects",
+			get_with(library::projects, library::projects_doc)
 		)
 		.api_route(
 			"/agent/support/issues",

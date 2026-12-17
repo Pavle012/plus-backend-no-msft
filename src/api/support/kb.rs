@@ -1,6 +1,6 @@
 use std::{
 	cmp::Reverse,
-	collections::{BTreeMap, HashMap},
+	collections::{BTreeMap, HashMap, HashSet},
 	sync::atomic::{AtomicBool, Ordering},
 	time::Duration
 };
@@ -288,16 +288,6 @@ pub(in crate::api) fn article_url(help_url: &str, path: &str) -> Option<String> 
 	)
 }
 
-pub(in crate::api) fn score(
-	article: &support_kb_articles::Model,
-	query: &[String],
-	category: Option<&str>
-) -> u32 {
-	let sections: Vec<String> =
-		category.map(str::to_ascii_lowercase).into_iter().collect();
-	score_in(article, query, &sections)
-}
-
 fn score_in(
 	article: &support_kb_articles::Model,
 	query: &[String],
@@ -313,6 +303,63 @@ fn score_in(
 		}
 	}
 	if score > 0 && in_sections(article, sections) {
+		score += 1;
+	}
+	score
+}
+
+fn word_root(word: &str) -> String {
+	for suffix in ["ing", "ed"] {
+		if let Some(base) = word.strip_suffix(suffix)
+			&& base.chars().count() >= 3
+		{
+			return base.to_owned();
+		}
+	}
+	if let Some(base) = word.strip_suffix("es")
+		&& base.chars().count() >= 3
+		&& ["s", "x", "z", "ch", "sh"].iter().any(|end| base.ends_with(end))
+	{
+		return base.to_owned();
+	}
+	if let Some(base) = word.strip_suffix('s')
+		&& base.chars().count() >= 3
+		&& !base.ends_with('s')
+	{
+		return base.to_owned();
+	}
+	word.to_owned()
+}
+
+fn stems(text: &str) -> HashSet<String> {
+	text.split(|c: char| !c.is_alphanumeric())
+		.filter(|word| word.chars().count() >= 3)
+		.map(|word| word_root(&word.to_lowercase()))
+		.collect()
+}
+
+pub(in crate::api) fn agent_score(
+	article: &support_kb_articles::Model,
+	query: &[String],
+	category: Option<&str>
+) -> u32 {
+	let title = stems(&article.title);
+	let keywords: HashSet<String> =
+		article.keywords.iter().map(|word| word_root(word)).collect();
+	let body = stems(&article.body);
+	let mut score = 0;
+	for word in query.iter().map(|word| word_root(word)) {
+		if title.contains(&word) {
+			score += 3;
+		} else if keywords.contains(&word) {
+			score += 2;
+		} else if body.contains(&word) {
+			score += 1;
+		}
+	}
+	let sections: Vec<String> =
+		category.map(str::to_ascii_lowercase).into_iter().collect();
+	if score > 0 && in_sections(article, &sections) {
 		score += 1;
 	}
 	score

@@ -53,6 +53,7 @@ pub(in crate::api) const AGENT_AUTO_DOWNGRADE: &str = "agent_auto_downgrade";
 pub(in crate::api) const AGENT_PACING_STEP: &str = "agent_pacing_step";
 pub(in crate::api) const AGENT_KEY_SWITCH: &str = "agent_key_switch";
 pub(in crate::api) const AGENT_POOL_EXHAUSTED: &str = "agent_pool_exhausted";
+pub(in crate::api) const AGENT_TOKEN_REJECTED: &str = "agent_token_rejected";
 pub(in crate::api) const OVERFLOW_RECONFIRM: &str = "incident_overflow_reconfirm";
 pub(in crate::api) const RELEASE_CHECKS_FAILING: &str = "release_checks_failing";
 pub(in crate::api) const FIXED_VERSION_UNANSWERED: &str = "fixed_version_unanswered";
@@ -307,6 +308,10 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(AGENT_PACING_STEP, ..) => "Agent pacing stepped down for today.".to_owned(),
 		(AGENT_KEY_SWITCH, ..) => "The agent switched to another API key.".to_owned(),
 		(AGENT_POOL_EXHAUSTED, ..) => "Every agent API key is used up.".to_owned(),
+		(AGENT_TOKEN_REJECTED, ..) => "The backend refused the agent worker's API token. \
+		                                Give it the support_agent scope and the \
+		                                SUPPORT_AGENT permission."
+			.to_owned(),
 		(OVERFLOW_RECONFIRM, ..) =>
 			"Incident overflow needs to be confirmed again.".to_owned(),
 		(RELEASE_CHECKS_FAILING, ..) =>

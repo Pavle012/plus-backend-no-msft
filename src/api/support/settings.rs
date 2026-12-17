@@ -573,13 +573,13 @@ impl Default for SupportAgentSettings {
 	fn default() -> Self {
 		Self {
 			enabled: true,
-			mode: AgentMode::Off,
+			mode: AgentMode::Send,
 			category_modes: BTreeMap::new(),
 			project_modes: BTreeMap::new(),
 			caps: AgentCaps::default(),
 			budget: AgentBudget::default(),
 			pacing: AgentPacing::default(),
-			quiet_window_secs: 3 * MINUTE,
+			quiet_window_secs: 30,
 			watchdog_minutes: 10,
 			turn_lock_secs: 5 * MINUTE,
 			pause_minutes: 30,
@@ -1261,18 +1261,22 @@ mod tests {
 	}
 
 	#[test]
-	fn agent_defaults_are_valid_and_off() {
+	fn agent_defaults_are_valid_and_send() {
 		let agent = SupportAgentSettings::default();
 		assert!(agent.validate().is_ok());
 		assert!(agent.enabled);
-		assert!(!agent.any_on());
-		assert_eq!(agent.effective_mode(Some("crash"), &[]), AgentMode::Off);
+		assert!(agent.any_on());
+		assert_eq!(agent.effective_mode(Some("crash"), &[]), AgentMode::Send);
+		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Send);
 	}
 
 	#[test]
 	fn category_wins_over_default_and_project_is_stricter() {
 		let project = Uuid::from_u128(7);
-		let mut agent = SupportAgentSettings::default();
+		let mut agent = SupportAgentSettings {
+			mode: AgentMode::Off,
+			..Default::default()
+		};
 		agent
 			.category_modes
 			.insert("crash".to_owned(), AgentMode::Send);
@@ -1301,7 +1305,10 @@ mod tests {
 	fn turning_on_send_is_spotted_in_every_scope() {
 		let categories = vec!["crash".to_owned(), "bug".to_owned()];
 		let project = Uuid::from_u128(9);
-		let before = SupportAgentSettings::default();
+		let before = SupportAgentSettings {
+			mode: AgentMode::Off,
+			..Default::default()
+		};
 		let mut after = before.clone();
 		after.mode = AgentMode::Draft;
 		assert!(!before.turns_on_send(&after, &categories));

@@ -9,7 +9,7 @@ use axum::{
 		sse::{Event, KeepAlive, Sse}
 	}
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, TimeDelta};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAssignment, SupportAuthorKind},
@@ -34,7 +34,7 @@ use crate::api::{
 		SupportResult,
 		agent::{
 			AgentCaller,
-			triage::{Triage, attachment_counts, quiet_window, triage}
+			triage::{Triage, attachment_counts, quiet_window, triage, wait_after}
 		},
 		settings::AgentMode,
 		solve_check
@@ -234,7 +234,9 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `message_id`; read the content through the ticket route. A `message` also \
 			 carries `triage` (`run`, or `classify` for a short message the ACK/RUN \
 			 classifier should place) and `ready_at`, when the quiet window ends and a \
-			 turn may start. Plain acknowledgements send no event, except during a \
+			 turn may start. A message that already looks complete (a question mark, a \
+			 file, a link, a pasted log or more than 12 words) has no quiet window, so \
+			 its `ready_at` is when it was sent. Plain acknowledgements send no event, except during a \
 			 Solved check. A greeting-only ticket sends no `ticket_created` and no \
 			 `message` while it's held; its next contact message arrives as \
 			 `message`. `resync` means events were dropped, \
@@ -262,7 +264,10 @@ fn wanted(state: &ApiState, event: &AgentEvent) -> bool {
 		!= AgentMode::Off
 }
 
-async fn placed(state: &ApiState, message_id: i64) -> SupportResult<Option<Triage>> {
+async fn placed(
+	state: &ApiState,
+	message_id: i64
+) -> SupportResult<Option<(Triage, TimeDelta)>> {
 	let cipher = state.support_runtime.cipher()?;
 	let Some(message) = SupportMessages::find_by_id(message_id)
 		.one(&state.database)
@@ -272,9 +277,10 @@ async fn placed(state: &ApiState, message_id: i64) -> SupportResult<Option<Triag
 	};
 	let files = attachment_counts(&state.database, vec![message_id]).await?;
 	let text = cipher.decrypt(&message.content)?;
-	Ok(Some(triage(
-		&text,
-		files.get(&message_id).copied().unwrap_or(0)
+	let attached = files.get(&message_id).copied().unwrap_or(0);
+	Ok(Some((
+		triage(&text, attached),
+		wait_after(&state.settings.get().support_agent, &text, attached)
 	)))
 }
 
@@ -283,17 +289,20 @@ async fn shaped(state: &ApiState, event: AgentEvent) -> Option<Value> {
 	let Some((message_id, checking)) = event.triage else {
 		return Some(data);
 	};
-	let placed = match placed(state, message_id).await {
-		Ok(placed) => placed,
+	let (placed, quiet) = match placed(state, message_id).await {
+		Ok(Some((placed, quiet))) => (Some(placed), quiet),
+		Ok(None) => (None, quiet_window(&state.settings.get().support_agent)),
 		Err(error) => {
 			tracing::warn!(%error, message_id, "couldn't triage a message for the agent");
-			Some(Triage::Run)
+			(
+				Some(Triage::Run),
+				quiet_window(&state.settings.get().support_agent)
+			)
 		}
 	};
 	if placed == Some(Triage::Ack) && !checking {
 		return None;
 	}
-	let quiet = quiet_window(&state.settings.get().support_agent);
 	if let Value::Object(map) = &mut data {
 		map.insert("triage".to_owned(), json!(placed));
 		if let Some(at) = map.get("created_at").and_then(|at| {
