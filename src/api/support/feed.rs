@@ -46,7 +46,6 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
-	QueryTrait,
 	Set,
 	Statement,
 	sea_query::{Expr, OnConflict}
@@ -890,7 +889,7 @@ async fn raise_delivery_failed(
 	let alert = alerts::raise(
 		db,
 		alerts::DELIVERY_FAILED,
-		json!({ "ticket_id": ticket.id, "number": ticket.number, "slot": ticket.slot })
+		json!({ "ticket_id": ticket.id, "number": ticket.number })
 	)
 	.await?;
 	alerts::announce(&state.support_runtime, &alert);
@@ -918,11 +917,8 @@ async fn settle_delivery_alerts(state: &ApiState) -> Result<(), DbErr> {
 			Some(id) => match tickets::by_id(db, id).await? {
 				None => true,
 				Some(ticket) if ticket.status == SupportTicketStatus::Closed => true,
-				Some(ticket) => SupportDeliveries::find()
+				Some(_) => SupportDeliveries::find()
 					.filter(support_deliveries::Column::TicketId.eq(id))
-					.apply_if(ticket.slot, |query, slot| {
-						query.filter(support_deliveries::Column::Slot.eq(slot))
-					})
 					.filter(
 						support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver)
 					)

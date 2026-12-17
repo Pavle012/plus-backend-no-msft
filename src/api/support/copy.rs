@@ -31,9 +31,9 @@ pub(crate) const PANEL_FIELDS: &[(&str, &str)] = &[
 		"Any issues that happen inside the launcher/app of OneClient"
 	)
 ];
-pub(crate) const PANEL_FOOTER: &str = "Press the button and one of our support bots \
-                                       will DM you. Tell it what's wrong there, and \
-                                       that opens your ticket.";
+pub(crate) const PANEL_FOOTER: &str = "Press the button and our support bot will DM \
+                                       you. Tell it what's wrong there, and that \
+                                       opens your ticket.";
 pub(crate) const OPEN_A_TICKET: &str = "Open a ticket";
 pub(crate) const NOT_A_QUESTION: &str = "Not a question";
 pub(crate) const CANNOT_DM_PRESS: &str = "I couldn't DM you. Turn on Direct Messages \
@@ -43,9 +43,7 @@ pub(crate) const POINTER_REPLY: &str = "Need help with this? Open a ticket and t
                                         support team will take a look. Advice in chat \
                                         is often out of date or incorrect.";
 
-pub(crate) fn check_dms(slot: i16) -> String {
-	format!("Check your DMs. {} just messaged you.", bot_name(slot))
-}
+pub(crate) const CHECK_DMS: &str = "Check your DMs. Polyfrost Support just messaged you.";
 
 pub(crate) fn pointer_not_yours(name: &str) -> String {
 	format!(
@@ -77,7 +75,6 @@ pub(crate) fn alt_unsolved(limit: u32) -> String {
 }
 pub(crate) const ALT_PRESS: &str =
 	"Link your Minecraft account to open a ticket, then press Open a ticket again.";
-pub(crate) const WAITING_FOR_SLOT: &str = "Waiting for a free support bot on Discord.";
 pub(crate) const ACCEPTED_TYPES: &str = "Save logs as .log, .txt or .json and pictures \
                                          as .png, .jpg, .webp or .gif, then send them \
                                          again.";
@@ -109,9 +106,58 @@ pub(crate) const AUTOMATIC_REPLY: &str = "Automatic reply";
 pub(crate) const AUTO_REPLY_FOOTER: &str = "A person will still read this if you reply.";
 pub(crate) const POLYFROST_TEAM: &str = "Polyfrost team";
 
-pub(crate) fn bot_name(slot: i16) -> String { format!("Polyfrost Support {slot}") }
+pub(crate) const AI_ASSISTANT: &str = "AI assistant";
+pub(crate) const NEW_TICKET: &str = "New ticket";
+pub(crate) const NEW_TICKET_NEXT: &str =
+	"Got it. Send your next message here and it opens a new ticket.";
+pub(crate) const SWITCH_CLOSED: &str =
+	"That ticket is closed now. Pick another one, or press New ticket.";
+pub(crate) const STATUS_WAITING_FOR_SUPPORT: &str = "Waiting for support";
+pub(crate) const STATUS_WAITING_FOR_YOU: &str = "Waiting for you";
+pub(crate) const STATUS_ON_HOLD: &str = "On hold";
+pub(crate) const STATUS_SOLVED: &str = "Solved";
 
-pub(crate) fn short_bot_name(slot: i16) -> String { format!("Support {slot}") }
+pub(crate) fn ticket_tag(number: i64, category: Option<&str>) -> String {
+	match category {
+		Some(category) => format!("#{number} · {}", category_label(category)),
+		None => format!("#{number}")
+	}
+}
+
+pub(crate) fn card_ticket(number: i64, category: Option<&str>) -> String {
+	format!("Ticket {}", ticket_tag(number, category))
+}
+
+pub(crate) fn card_follow_up(footer: &str, previous: i64) -> String {
+	format!("{footer} · following up on #{previous}")
+}
+
+pub(crate) fn replying_in(number: i64, category: Option<&str>) -> String {
+	format!("Replying in: {}", ticket_tag(number, category))
+}
+
+pub(crate) fn switcher_text(open: usize) -> String {
+	format!(
+		"You have {open} tickets open here. Your messages go to the one picked below. \
+		 Pick another to switch."
+	)
+}
+
+pub(crate) fn switched(number: i64, category: Option<&str>) -> String {
+	format!(
+		"Now replying in {}. Your next messages go there.",
+		ticket_tag(number, category)
+	)
+}
+
+pub(crate) fn open_tickets_dm(numbers: &[i64]) -> String {
+	let list = join_numbers(numbers);
+	format!(
+		"You have {} open tickets, {list}. That's the most you can have open at once. \
+		 Pick one from the menu to add to it, or wait until one is solved.",
+		numbers.len()
+	)
+}
 
 pub(crate) fn candidate_detail(numbers: &[i64]) -> String {
 	let list = numbers
@@ -314,15 +360,12 @@ pub(crate) fn open_tickets_in_game(numbers: &[i64]) -> String {
 	)
 }
 
-pub(crate) fn open_tickets_press(tickets: &[(i64, i16)]) -> String {
-	let list = tickets
-		.iter()
-		.map(|(number, slot)| format!("#{number} with {}", short_bot_name(*slot)))
-		.collect::<Vec<_>>()
-		.join(", ");
+pub(crate) fn open_tickets_press(numbers: &[i64]) -> String {
 	format!(
-		"You already have {} open tickets. Reply to one of them: {list}.",
-		tickets.len()
+		"You already have {} open tickets, {}. Reply to one of them in your DM with \
+		 Polyfrost Support.",
+		numbers.len(),
+		join_numbers(numbers)
 	)
 }
 
@@ -355,20 +398,12 @@ pub(crate) fn reopened(number: i64) -> String {
 	format!("Ticket #{number} is open again.")
 }
 
-pub(crate) fn slot_switch(number: i64) -> String {
-	format!("This chat is now about ticket #{number}.")
+pub(crate) fn old_ticket_note(number: i64) -> String {
+	format!("About your old ticket #{number}:")
 }
 
 pub(crate) fn old_ticket(number: i64, content: &str) -> String {
 	format!("About your old ticket #{number}: {content}")
-}
-
-pub(crate) fn blocked_bot(number: i64, slot: i16) -> String {
-	format!(
-		"You have a reply on ticket #{number} from {}, but we can't message you there. \
-		 Unblock it to see the reply.",
-		bot_name(slot)
-	)
 }
 
 pub(crate) fn discord_linked(name: &str) -> String {
@@ -384,15 +419,6 @@ pub(crate) fn discord_unlinked_dm(name: &str, minecraft: &str) -> String {
 
 pub(crate) fn discord_unlinked_in_game(name: &str) -> String {
 	format!("You unlinked Discord @{name}. The team has been told.")
-}
-
-pub(crate) fn staff_author(name: &str) -> String { format!("{name} · {POLYFROST_TEAM}") }
-
-pub(crate) fn ticket_number_line(number: i64, previous: Option<i64>) -> String {
-	match previous {
-		Some(previous) => format!("-# Ticket #{number}, following up on #{previous}"),
-		None => format!("-# Ticket #{number}")
-	}
 }
 
 pub(crate) fn welcome_link_line() -> &'static str {
@@ -563,34 +589,15 @@ pub(crate) fn merged_in_game(number: i64) -> String {
 	)
 }
 
-pub(crate) fn merged_on_discord(number: i64, slot: Option<i16>) -> String {
-	match slot {
-		Some(slot) => format!(
-			"{}\n{MERGED_BODY} Reply in your DM with {} from now on.",
-			merged_heading(number),
-			bot_name(slot)
-		),
-		None => merged_in_game(number)
-	}
-}
-
-pub(crate) fn go_to_ticket(number: i64) -> String { format!("Go to #{number}") }
-
 pub(crate) fn moved_to_new_ticket(name: &str, count: usize, number: i64) -> String {
 	let messages = if count == 1 { "message" } else { "messages" };
 	format!("{name} moved {count} {messages} to a new ticket, #{number}")
 }
 
-pub(crate) fn moved_to_new_ticket_discord(
-	name: &str,
-	count: usize,
-	number: i64,
-	slot: i16
-) -> String {
+pub(crate) fn moved_to_new_ticket_discord(name: &str, count: usize, number: i64) -> String {
 	format!(
-		"{}. You'll get replies about it from {}.",
-		moved_to_new_ticket(name, count, number),
-		bot_name(slot)
+		"{}. Replies about it come here too.",
+		moved_to_new_ticket(name, count, number)
 	)
 }
 
@@ -803,9 +810,9 @@ mod tests {
 		assert_eq!(join_numbers(&[4821]), "#4821");
 		assert_eq!(join_numbers(&[4821, 4830, 4833]), "#4821, #4830 and #4833");
 		assert_eq!(
-			open_tickets_press(&[(4900, 1), (4903, 2), (4911, 3)]),
-			"You already have 3 open tickets. Reply to one of them: #4900 with Support \
-			 1, #4903 with Support 2, #4911 with Support 3."
+			open_tickets_press(&[4900, 4903, 4911]),
+			"You already have 3 open tickets, #4900, #4903 and #4911. Reply to one of \
+			 them in your DM with Polyfrost Support."
 		);
 	}
 

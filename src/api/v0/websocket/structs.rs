@@ -707,7 +707,6 @@ pub enum ClientBoundPacket {
 		ticket_id: Uuid,
 		status: SupportTicketStatus,
 		resolution: Option<SupportResolution>,
-		slot: Option<i16>,
 		unread: u64,
 		escalated_at: Option<DateTime<FixedOffset>>,
 	},

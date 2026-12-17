@@ -1130,7 +1130,7 @@ pub(super) async fn start(
 		state
 			.support_runtime
 			.stream()
-			.typing(route.slot, &route.discord_user_id);
+			.typing(&route.discord_user_id);
 	}
 	if let Some(user_id) = contact.user_id {
 		match User::find_by_id(user_id).one(&state.database).await {

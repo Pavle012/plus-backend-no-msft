@@ -289,7 +289,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				doc(
 					"supportBridgePointerConfig",
 					"What the chat pointer should score",
-					"Support 1 fetches this at start, on every reconnect and on \
+					"The support bot fetches this at start, on every reconnect and on \
 					 `PointerConfigChanged`. The backend still checks every hit."
 				)
 			)

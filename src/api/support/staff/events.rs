@@ -165,8 +165,8 @@ impl StaffEvents {
 				self.messages(&added.ticket, &added.lines);
 			}
 			Landing::FollowUp(follow_up) => {
-				for closed in follow_up.displaced.iter().chain(&follow_up.previous) {
-					self.ticket_updated(closed);
+				if let Some(previous) = &follow_up.previous {
+					self.ticket_updated(previous);
 				}
 				let opening = &follow_up.opening;
 				self.ticket_created(&opening.ticket);
@@ -180,9 +180,6 @@ impl StaffEvents {
 	}
 
 	pub(in crate::api::support) fn settled(&self, settled: &Settled) {
-		for closed in &settled.closed {
-			self.ticket_updated(closed);
-		}
 		for opened in &settled.opened {
 			self.ticket_created(&opened.ticket);
 			self.messages(&opened.ticket, &opened.rows);

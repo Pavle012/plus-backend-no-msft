@@ -19,7 +19,6 @@ use sea_orm::{
 	Set,
 	sea_query::{Expr, OnConflict}
 };
-use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::support::copy;
@@ -80,7 +79,6 @@ pub(super) async fn for_user(
 		id: Set(Uuid::now_v7()),
 		user_id: Set(Some(user.id)),
 		display_name: Set(display_name(user)),
-		discord_dm_channels: Set(json!({})),
 		created_at: Set(Utc::now().fixed_offset()),
 		..Default::default()
 	})
@@ -186,7 +184,6 @@ pub(super) async fn resolve_discord(
 		id: Set(Uuid::now_v7()),
 		discord_user_id: Set(Some(discord_user_id.to_owned())),
 		display_name: Set(name.unwrap_or(discord_user_id).to_owned()),
-		discord_dm_channels: Set(json!({})),
 		created_at: Set(Utc::now().fixed_offset()),
 		..Default::default()
 	})
@@ -233,35 +230,15 @@ pub(super) async fn record_discord_facts(
 pub(super) async fn record_dm_channel(
 	db: &impl ConnectionTrait,
 	contact: &support_contacts::Model,
-	slot: i16,
 	channel_id: &str
 ) -> Result<(), DbErr> {
-	let key = slot.to_string();
-	if contact
-		.discord_dm_channels
-		.get(&key)
-		.and_then(|value| value.as_str())
-		== Some(channel_id)
-	{
+	if contact.discord_dm_channel_id.as_deref() == Some(channel_id) {
 		return Ok(());
 	}
-	let mut channels = contact.discord_dm_channels.clone();
-	if !channels.is_object() {
-		channels = json!({});
-	}
-	channels[key] = channel_id.into();
 	let mut active: support_contacts::ActiveModel = contact.clone().into();
-	active.discord_dm_channels = Set(channels);
+	active.discord_dm_channel_id = Set(Some(channel_id.to_owned()));
 	active.update(db).await?;
 	Ok(())
-}
-
-pub(super) fn dm_channel(contact: &support_contacts::Model, slot: i16) -> Option<String> {
-	contact
-		.discord_dm_channels
-		.get(slot.to_string())
-		.and_then(|value| value.as_str())
-		.map(str::to_owned)
 }
 
 pub(super) enum Block {

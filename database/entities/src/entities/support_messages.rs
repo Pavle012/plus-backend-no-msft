@@ -36,8 +36,8 @@ pub struct Model {
 	pub queued_at: Option<DateTimeWithTimeZone>,
 	pub edited_at: Option<DateTimeWithTimeZone>,
 	pub deleted_at: Option<DateTimeWithTimeZone>,
-	pub discord_slot: Option<i16>,
-	pub article_id: Option<Uuid>
+	pub article_id: Option<Uuid>,
+	pub offers_fix: bool
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

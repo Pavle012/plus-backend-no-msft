@@ -84,8 +84,6 @@ pub(in crate::api) fn name(ticket: &support_tickets::Model) -> &str {
 	ticket.persona.as_deref().unwrap_or(copy::DEFAULT_PERSONA)
 }
 
-pub(in crate::api) fn header(persona: &str) -> String { format!("**{persona}**") }
-
 #[cfg(test)]
 mod tests {
 	use uuid::Uuid;

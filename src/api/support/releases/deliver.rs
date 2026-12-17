@@ -108,15 +108,14 @@ async fn deliver_with(
 	let on_discord = !late && discord::routes_to_discord(db, ticket.id).await?;
 	let mut discord_sent = false;
 	if on_discord
-		&& let (Some(slot), Some(discord_user_id)) =
-			(ticket.slot, contact.discord_user_id.as_deref())
+		&& let Some(discord_user_id) = contact.discord_user_id.as_deref()
 	{
 		let content = if ticket.status == SupportTicketStatus::Closed {
 			copy::old_ticket(ticket.number, text)
 		} else {
 			text.to_owned()
 		};
-		discord::say(db, cipher, slot, discord_user_id, Say {
+		discord::say(db, cipher, discord_user_id, Say {
 			message_id: Some(message.id),
 			..Say::text(Some(ticket.id), &content)
 		})

@@ -14,8 +14,8 @@ pub struct Model {
 	pub blocked_until: Option<DateTimeWithTimeZone>,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub block_reason: Option<String>,
-	#[sea_orm(column_type = "JsonBinary")]
-	pub discord_dm_channels: Json,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub discord_dm_channel_id: Option<String>,
 	pub agent_cutoff_until: Option<DateTimeWithTimeZone>,
 	#[sea_orm(column_type = "JsonBinary", nullable)]
 	pub link_notice: Option<Json>,
@@ -25,7 +25,10 @@ pub struct Model {
 	pub created_at: DateTimeWithTimeZone,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub discord_username: Option<String>,
-	pub guild_joined_at: Option<DateTimeWithTimeZone>
+	pub guild_joined_at: Option<DateTimeWithTimeZone>,
+	pub active_ticket_id: Option<Uuid>,
+	pub new_ticket_at: Option<DateTimeWithTimeZone>,
+	pub switcher_delivery_id: Option<Uuid>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

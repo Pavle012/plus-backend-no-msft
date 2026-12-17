@@ -111,6 +111,7 @@ pub struct SupportPacketMessage {
 	pub merged_into_id: Option<Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub article: Option<PlayerArticle>,
+	pub offers_fix: bool,
 	pub created_at: DateTime<FixedOffset>
 }
 
@@ -191,7 +192,6 @@ pub(super) fn ticket_updated(
 		ticket_id: ticket.id,
 		status: ticket.status,
 		resolution: ticket.resolution,
-		slot: ticket.slot,
 		unread,
 		escalated_at: ticket.escalated_at
 	}

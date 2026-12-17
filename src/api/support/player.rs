@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem, slice, sync::Arc};
+use std::{collections::HashMap, slice, sync::Arc};
 
 use aide::{
 	axum::{
@@ -73,11 +73,8 @@ use crate::{
 			SupportError,
 			SupportResult,
 			attachments,
-			bridge::{announce_settled, slot_moved},
-			choices,
 			contacts,
 			copy,
-			discord,
 			events,
 			incidents::IncidentChoice,
 			intake::{self, ClientTicket, ContactMessage, Context, Landing, TicketDetails},
@@ -194,7 +191,6 @@ pub(super) struct TicketSummary {
 	status: SupportTicketStatus,
 	resolution: Option<SupportResolution>,
 	resolution_label: Option<&'static str>,
-	slot: Option<i16>,
 	source: SupportChannel,
 	unread: u64,
 	rating: Option<i16>,
@@ -223,7 +219,6 @@ impl TicketSummary {
 			status: ticket.status,
 			resolution: ticket.resolution,
 			resolution_label: realtime::resolution_label(ticket.resolution),
-			slot: ticket.slot,
 			source: ticket.source,
 			unread,
 			rating: ticket.rating,
@@ -472,8 +467,9 @@ struct PlayerSettings {
 }
 
 fn discord_bot_url(state: &ApiState) -> Option<String> {
-	(1..=3)
-		.find_map(|slot| state.support_runtime.bot_user_id(slot))
+	state
+		.support_runtime
+		.bot_user_id()
 		.map(|bot| format!("https://discord.com/users/{bot}"))
 }
 
@@ -609,9 +605,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				open_in_discord,
 				doc(
 					"openSupportTicketInDiscord",
-					"The DM link for the ticket's support bot",
-					"`409 discord_not_linked` without a Discord link, `409 no_slot` \
-					 while the ticket waits for a slot."
+					"The DM link for the support bot",
+					"Also makes this the ticket the player's Discord messages go to. \
+					 `409 discord_not_linked` without a Discord link, `409 closed` for a \
+					 closed ticket."
 				)
 			)
 		)
@@ -1083,7 +1080,7 @@ async fn create_ticket(
 		)
 		.await;
 	}
-	let opened = match intake::open_from_client(&txn, &context, ClientTicket {
+	let opening = match intake::open_from_client(&txn, &context, ClientTicket {
 		details,
 		content: &body.content,
 		attachments: body.attachment_ids.len(),
@@ -1092,10 +1089,9 @@ async fn create_ticket(
 	})
 	.await?
 	{
-		Ok(opened) => opened,
+		Ok(opening) => opening,
 		Err(refusal) => return Err(refusal.into_game_error(settings))
 	};
-	let opening = opened.opening;
 	let attached = attach(
 		&txn,
 		&state,
@@ -1105,13 +1101,6 @@ async fn create_ticket(
 		&body.attachment_ids
 	)
 	.await?;
-	let settled = match choices::settle(&txn, &context, opened.orphaned_choices).await {
-		Ok(settled) => settled,
-		Err(error) => {
-			attachments::remove_objects(&state.s3_bucket, &attached.written).await;
-			return Err(error);
-		}
-	};
 	if let Err(error) = txn.commit().await {
 		attachments::remove_objects(&state.s3_bucket, &attached.written).await;
 		return Err(error.into());
@@ -1122,24 +1111,12 @@ async fn create_ticket(
 		.support_runtime
 		.staff_events()
 		.ticket_created(&opening.ticket);
-	state.support_runtime.staff_events().settled(&settled);
-	choices::delete_dropped(&state, &settled.dropped_keys).await;
-
-	if let Some(displaced) = &opened.displaced {
-		state
-			.support_runtime
-			.staff_events()
-			.ticket_updated(displaced);
-		announce_ticket(&state, &player.user, displaced).await;
-	}
-	announce_settled(&state, &player.user, &settled).await;
 	let mut rows = vec![opening.welcome.clone(), opening.first.clone()];
 	rows.extend(opening.greeting.clone());
 	rows.extend(attached.lines);
 	announce_messages(&state, &player.user, &opening.ticket, rows).await;
 	announce_ticket(&state, &player.user, &opening.ticket).await;
 	rules::spawn(&state, &opening.first);
-	rules::spawn_for_settled(&state, &settled);
 	let view = ticket_view(
 		&state.database,
 		cipher,
@@ -1305,7 +1282,6 @@ async fn post_message(
 		author_user_id: Some(player.user.id),
 		channel: player.client.channel(),
 		discord_message_id: None,
-		discord_slot: None,
 		idempotency_key: body.idempotency_key.clone(),
 		queued_at: None,
 		created_at: None
@@ -1315,11 +1291,6 @@ async fn post_message(
 		Landing::Refused(refusal) => return Err(refusal.into_game_error(settings)),
 		landing => landing
 	};
-	if let Landing::FollowUp(follow_up) = &landing
-		&& slot_moved(follow_up)
-	{
-		discord::slot_switch(&txn, cipher, &contact, &follow_up.opening.ticket).await?;
-	}
 	let mut cleanup = Vec::new();
 	let mut written = Vec::new();
 	if let Some(message) = landing.message().cloned() {
@@ -1336,29 +1307,14 @@ async fn post_message(
 		cleanup = attached.cleanup;
 		written = attached.written;
 	}
-	let orphans = match &mut landing {
-		Landing::FollowUp(follow_up) => mem::take(&mut follow_up.orphaned_choices),
-		_ => Vec::new()
-	};
-	let settled = match choices::settle(&txn, &context, orphans).await {
-		Ok(settled) => settled,
-		Err(error) => {
-			attachments::remove_objects(&state.s3_bucket, &written).await;
-			return Err(error);
-		}
-	};
 	if let Err(error) = txn.commit().await {
 		attachments::remove_objects(&state.s3_bucket, &written).await;
 		return Err(error.into());
 	}
 	attachments::purge_cleanup(&state, &cleanup).await;
-	choices::delete_dropped(&state, &settled.dropped_keys).await;
 	state.support_runtime.stream().wake();
 	state.support_runtime.staff_events().landing(&landing);
-	state.support_runtime.staff_events().settled(&settled);
-	announce_settled(&state, &player.user, &settled).await;
 	rules::spawn_for_landing(&state, &landing);
-	rules::spawn_for_settled(&state, &settled);
 	let posted = announce_landing(&state, &player.user, landing).await?;
 	Ok((StatusCode::CREATED, Json(posted)).into_response())
 }
@@ -1378,9 +1334,6 @@ pub(super) async fn announce_landed(
 		}
 		Landing::FollowUp(follow_up) => {
 			let opening = &follow_up.opening;
-			if let Some(displaced) = &follow_up.displaced {
-				announce_ticket(state, user, displaced).await;
-			}
 			if let Some(previous) = &follow_up.previous {
 				announce_ticket(state, user, previous).await;
 			}
@@ -1823,12 +1776,24 @@ async fn open_in_discord(
 			"Link Discord to open this ticket there."
 		));
 	}
-	let Some(slot) = ticket.slot else {
-		return Err(SupportError::conflict("no_slot", copy::WAITING_FOR_SLOT));
-	};
-	let url = match contacts::dm_channel(&ready.contact, slot) {
+	if ticket.status == SupportTicketStatus::Closed {
+		return Err(SupportError::conflict("closed", "This ticket is closed"));
+	}
+	SupportContacts::update_many()
+		.col_expr(
+			support_contacts::Column::ActiveTicketId,
+			Expr::value(ticket.id)
+		)
+		.col_expr(
+			support_contacts::Column::NewTicketAt,
+			Expr::value(Option::<DateTime<Utc>>::None)
+		)
+		.filter(support_contacts::Column::Id.eq(ready.contact.id))
+		.exec(&state.database)
+		.await?;
+	let url = match ready.contact.discord_dm_channel_id.as_deref() {
 		Some(channel) => format!("https://discord.com/channels/@me/{channel}"),
-		None => match state.support_runtime.bot_user_id(slot) {
+		None => match state.support_runtime.bot_user_id() {
 			Some(bot) => format!("https://discord.com/users/{bot}"),
 			None => return Err(SupportError::Unavailable)
 		}

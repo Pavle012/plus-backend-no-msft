@@ -12,7 +12,6 @@ use super::encrypted::seal_delivery_components;
 use crate::utils::encryption::MessageCipher;
 
 pub(super) struct Outgoing<'a> {
-	pub(super) slot: i16,
 	pub(super) discord_user_id: &'a str,
 	pub(super) ticket_id: Option<Uuid>,
 	pub(super) message_id: Option<i64>,
@@ -38,7 +37,6 @@ pub(super) async fn enqueue_message(
 	}
 	enqueue(
 		db,
-		outgoing.slot,
 		Some(outgoing.discord_user_id),
 		SupportDeliveryKind::Deliver,
 		payload,
@@ -50,7 +48,6 @@ pub(super) async fn enqueue_message(
 
 pub(super) async fn enqueue(
 	db: &impl ConnectionTrait,
-	slot: i16,
 	discord_user_id: Option<&str>,
 	kind: SupportDeliveryKind,
 	payload: Value,
@@ -61,7 +58,6 @@ pub(super) async fn enqueue(
 	enqueue_with_id(
 		db,
 		id,
-		slot,
 		discord_user_id,
 		kind,
 		payload,
@@ -76,7 +72,6 @@ pub(super) async fn enqueue(
 pub(super) async fn enqueue_with_id(
 	db: &impl ConnectionTrait,
 	id: Uuid,
-	slot: i16,
 	discord_user_id: Option<&str>,
 	kind: SupportDeliveryKind,
 	payload: Value,
@@ -86,7 +81,6 @@ pub(super) async fn enqueue_with_id(
 	let now = Utc::now().fixed_offset();
 	SupportDeliveries::insert(support_deliveries::ActiveModel {
 		id: Set(id),
-		slot: Set(slot),
 		discord_user_id: Set(discord_user_id.map(str::to_owned)),
 		kind: Set(kind),
 		payload: Set(payload),

@@ -74,7 +74,6 @@ use crate::{
 			rules,
 			screening,
 			settings::{SupportAgentSettings, SupportClockSettings},
-			slots,
 			solve_check::{self, By, Check, Choice},
 			staff::{exports, pause},
 			tickets
@@ -752,42 +751,25 @@ async fn choice_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 				.map(|joined| joined.with_timezone(&Utc))
 		})
 	};
-	let mut orphans = Vec::new();
-	let decided = choices::decide_as_new(
-		&txn,
-		&context,
-		choice,
-		SupportChoiceOutcome::TimeoutNew,
-		&mut orphans
-	)
-	.await?;
-	let settled = choices::settle(&txn, &context, orphans).await?;
+	let decided =
+		choices::decide_as_new(&txn, &context, choice, SupportChoiceOutcome::TimeoutNew)
+			.await?;
 	txn.commit().await?;
-	if let Decided::Refused(refused) = &decided {
-		choices::delete_dropped(state, &refused.dropped_keys).await;
-	}
-	choices::delete_dropped(state, &settled.dropped_keys).await;
-	let events = state.support_runtime.staff_events();
-	if let Decided::Opened(opened) = &decided {
-		if let Some(displaced) = &opened.displaced {
-			events.ticket_updated(displaced);
-		}
-		events.ticket_created(&opened.ticket);
-	}
-	events.settled(&settled);
-	if let Decided::Opened(opened) = &decided {
-		rules::spawn_for_rows(state, opened.ticket.id, &opened.rows);
-	}
-	rules::spawn_for_settled(state, &settled);
-	if let Some(user) = &who.user {
-		if let Decided::Opened(opened) = &decided {
-			if let Some(displaced) = &opened.displaced {
-				announce_ticket(state, user, displaced).await;
+	match &decided {
+		Decided::Refused(refused) =>
+			choices::delete_dropped(state, &refused.dropped_keys).await,
+		Decided::Opened(opened) => {
+			state
+				.support_runtime
+				.staff_events()
+				.ticket_created(&opened.ticket);
+			rules::spawn_for_rows(state, opened.ticket.id, &opened.rows);
+			if let Some(user) = &who.user {
+				announce_messages(state, user, &opened.ticket, opened.rows.clone())
+					.await;
+				announce_ticket(state, user, &opened.ticket).await;
 			}
-			announce_messages(state, user, &opened.ticket, opened.rows.clone()).await;
-			announce_ticket(state, user, &opened.ticket).await;
 		}
-		announce_settled(state, user, &settled).await;
 	}
 	Ok(true)
 }
@@ -842,8 +824,7 @@ async fn close_one(
 	};
 	let (closed, orphans) = tickets::close(&txn, ticket, None, "auto_close").await?;
 	let line = messages::system_line(&txn, cipher, closed.id, copy::CLOSED_LINE).await?;
-	let filled = slots::fill_freed(&txn, Some(cipher), who.contact.id).await?;
-	let enqueued = !orphans.is_empty() || !filled.is_empty();
+	let enqueued = !orphans.is_empty();
 	let context = Context {
 		cipher,
 		settings: &settings.support,
@@ -858,14 +839,8 @@ async fn close_one(
 	let events = state.support_runtime.staff_events();
 	events.settled(&settled);
 	rules::spawn_for_settled(state, &settled);
-	for ticket in &filled {
-		events.ticket_updated(ticket);
-	}
 	if let Some(user) = &who.user {
 		announce_settled(state, user, &settled).await;
-		for ticket in &filled {
-			announce_ticket(state, user, ticket).await;
-		}
 	}
 	let swept = Swept {
 		ticket: closed,

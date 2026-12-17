@@ -7,6 +7,7 @@ mod alerts;
 mod attachments;
 mod away;
 mod bridge;
+mod cards;
 mod choices;
 mod contacts;
 mod count_comment;
@@ -53,12 +54,12 @@ mod requests;
 mod reviews;
 mod rules;
 mod screening;
-mod slots;
 mod snooze;
 mod solve_check;
 mod staff;
 mod stream;
 mod sweepers;
+mod switcher;
 mod test_builds;
 mod tickets;
 mod versions;
@@ -119,7 +120,7 @@ struct RuntimeInner {
 	cipher: Option<MessageCipher>,
 	public_url: String,
 	microsoft_client_id: String,
-	bot_user_ids: [Option<String>; 3],
+	bot_user_id: Option<String>,
 	token_key: Vec<u8>,
 	links: link::LinkSessions,
 	discord_fetch: Client,
@@ -158,18 +159,9 @@ impl SupportRuntime {
 				"MESSAGE_ENCRYPTION_KEYS is unset, so support tickets are switched off"
 			);
 		}
-		let mut bot_user_ids = [None, None, None];
-		for (slot, id) in args
-			.support_bot_user_ids
-			.split(',')
-			.map(str::trim)
-			.take(3)
-			.enumerate()
-		{
-			if !id.is_empty() {
-				bot_user_ids[slot] = Some(id.to_owned());
-			}
-		}
+		let bot_user_id = Some(args.support_bot_user_id.trim())
+			.filter(|id| !id.is_empty())
+			.map(str::to_owned);
 		let mut mac = Hmac::<Sha256>::new_from_slice(args.link_hash_salt.as_bytes())
 			.expect("hmac accepts keys of any length");
 		mac.update(b"polyfrost-support-tokens");
@@ -179,7 +171,7 @@ impl SupportRuntime {
 				cipher,
 				public_url: args.support_public_url.trim_end_matches('/').to_owned(),
 				microsoft_client_id: args.support_microsoft_client_id.clone(),
-				bot_user_ids,
+				bot_user_id,
 				token_key: mac.finalize().into_bytes().to_vec(),
 				links: link::LinkSessions::new(),
 				discord_fetch: ClientBuilder::new()
@@ -220,11 +212,8 @@ impl SupportRuntime {
 		&self.inner.microsoft_client_id
 	}
 
-	pub(in crate::api) fn bot_user_id(&self, slot: i16) -> Option<&str> {
-		usize::try_from(slot - 1)
-			.ok()
-			.and_then(|index| self.inner.bot_user_ids.get(index))
-			.and_then(Option::as_deref)
+	pub(in crate::api) fn bot_user_id(&self) -> Option<&str> {
+		self.inner.bot_user_id.as_deref()
 	}
 
 	pub(in crate::api) fn token_key(&self) -> &[u8] { &self.inner.token_key }

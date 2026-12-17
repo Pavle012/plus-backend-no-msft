@@ -1,6 +1,5 @@
 use std::{
 	collections::{HashMap, HashSet},
-	mem,
 	time::Duration
 };
 
@@ -60,8 +59,8 @@ use crate::{
 			SupportError,
 			SupportPacketTestBuild,
 			SupportResult,
-			bridge::{BotReply, announce_settled, slot_moved},
-			choices::{self, Settled},
+			bridge::BotReply,
+			cards::{self, Card},
 			contacts,
 			copy,
 			deliveries::{self, SECONDARY, SUCCESS},
@@ -405,8 +404,7 @@ pub(super) struct Answered {
 }
 
 struct FollowedUp {
-	landing: Landing,
-	settled: Settled
+	landing: Landing
 }
 
 impl Answered {
@@ -456,13 +454,12 @@ async fn follow_up(
 		author_user_id: contact.user_id,
 		channel,
 		discord_message_id: None,
-		discord_slot: None,
 		idempotency_key: None,
 		queued_at: None,
 		created_at: None
 	})
 	.await?;
-	let mut landing = match landing {
+	let landing = match landing {
 		Landing::Refused(refusal) if channel == SupportChannel::Discord =>
 			return Err(SupportError::refused(
 				refusal.code(),
@@ -473,19 +470,7 @@ async fn follow_up(
 			return Err(refusal.into_game_error(&settings.support)),
 		landing => landing
 	};
-	let orphans = match &mut landing {
-		Landing::Refused(_) => Vec::new(),
-		Landing::FollowUp(follow_up) => {
-			if slot_moved(follow_up) {
-				discord::slot_switch(db, cipher, contact, &follow_up.opening.ticket)
-					.await?;
-			}
-			mem::take(&mut follow_up.orphaned_choices)
-		}
-		Landing::Added(_) => Vec::new()
-	};
-	let settled = choices::settle(db, &context, orphans).await?;
-	Ok(FollowedUp { landing, settled })
+	Ok(FollowedUp { landing })
 }
 
 pub(super) async fn answer(
@@ -692,13 +677,10 @@ pub(super) async fn after(state: &ApiState, answered: &Answered) {
 		Some(follow_up) => {
 			runtime.stream().wake();
 			runtime.staff_events().landing(&follow_up.landing);
-			runtime.staff_events().settled(&follow_up.settled);
 			if let Some(user) = &answered.user {
-				announce_settled(state, user, &follow_up.settled).await;
 				announce_landed(state, user, &follow_up.landing).await;
 			}
 			rules::spawn_for_landing(state, &follow_up.landing);
-			rules::spawn_for_settled(state, &follow_up.settled);
 		}
 		None => {
 			runtime.staff_events().ticket_updated(ticket);
@@ -819,7 +801,6 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 pub(super) async fn press(
 	state: &ApiState,
 	contact: &support_contacts::Model,
-	slot: i16,
 	build_id: Uuid,
 	outcome: SupportTestBuildOutcome
 ) -> SupportResult<BotReply> {
@@ -828,16 +809,13 @@ pub(super) async fn press(
 	let Some(build) = SupportTestBuilds::find_by_id(build_id).one(db).await? else {
 		return Ok(BotReply::text(OLDER_BUTTON));
 	};
-	let in_play = tickets::by_id(db, build.ticket_id)
+	let Some(ticket) = tickets::by_id(db, build.ticket_id)
 		.await?
-		.is_some_and(|ticket| {
-			ticket.contact_id == contact.id
-				&& (ticket.status == SupportTicketStatus::Closed
-					|| ticket.slot == Some(slot))
-		});
-	if !in_play {
+		.filter(|ticket| ticket.contact_id == contact.id)
+	else {
 		return Ok(BotReply::text(OLDER_BUTTON));
-	}
+	};
+	let card = Card::system().on_ticket(&ticket);
 	let txn = db.begin().await?;
 	let answered = match answer(
 		&txn,
@@ -866,12 +844,7 @@ pub(super) async fn press(
 				..Default::default()
 			}),
 		Err(SupportError::Conflict { message, .. }) =>
-			return Ok(BotReply {
-				content: Some(message),
-				components: Some(json!([])),
-				update: true,
-				..Default::default()
-			}),
+			return Ok(cards::replace(&card, &message, &json!([]))),
 		Err(SupportError::NotFound) => return Ok(BotReply::text(OLDER_BUTTON)),
 		Err(error) => return Err(error)
 	};
@@ -882,26 +855,19 @@ pub(super) async fn press(
 	if let Some(discord_user_id) = thanked {
 		let text = thanks(&answered.uploader, outcome);
 		let landed = answered.landed();
-		discord::say(
-			&txn,
-			cipher,
-			landed.slot.unwrap_or(slot),
-			discord_user_id,
-			Say::text(Some(landed.id), &text)
-		)
-		.await?;
+		discord::say(&txn, cipher, discord_user_id, Say::text(Some(landed.id), &text))
+			.await?;
 	}
 	txn.commit().await?;
 	if thanked.is_some() {
 		state.support_runtime.stream().wake();
 	}
 	after(state, &answered).await;
-	Ok(BotReply {
-		content: Some(question(&answered.build, &answered.uploader)),
-		components: Some(components(build_id, Some(outcome))),
-		update: true,
-		..Default::default()
-	})
+	Ok(cards::replace(
+		&card,
+		&question(&answered.build, &answered.uploader),
+		&components(build_id, Some(outcome))
+	))
 }
 
 pub(in crate::api) fn spawn_outcome_asker(state: ApiState) {
@@ -974,17 +940,12 @@ async fn ask_route(
 	if ticket.status != SupportTicketStatus::Closed {
 		return discord::route(db, ticket, contact).await;
 	}
-	let (Some(slot), Some(discord_user_id)) =
-		(ticket.slot, contact.discord_user_id.clone())
-	else {
+	let Some(discord_user_id) = contact.discord_user_id.clone() else {
 		return Ok(None);
 	};
 	Ok(discord::routes_to_discord(db, ticket.id)
 		.await?
-		.then_some(discord::Route {
-			slot,
-			discord_user_id
-		}))
+		.then_some(discord::Route { discord_user_id }))
 }
 
 async fn ask(
@@ -1021,14 +982,13 @@ async fn ask(
 			&& build.released_at.is_none()
 			&& build.expires_at > Utc::now()
 			&& !answered
-			&& contact.discord_user_id.is_some()
-			&& ticket.slot.is_some();
+			&& contact.discord_user_id.is_some();
 		if askable {
 			let Some(route) = ask_route(&txn, &ticket, &contact).await? else {
 				return Ok(false);
 			};
 			let text = question(&build, &uploader_name(&txn, &build).await?);
-			discord::say(&txn, cipher, route.slot, &route.discord_user_id, Say {
+			discord::say(&txn, cipher, &route.discord_user_id, Say {
 				components: components(build.id, None),
 				..Say::text(Some(ticket.id), &text)
 			})

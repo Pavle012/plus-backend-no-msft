@@ -365,11 +365,11 @@ pub(crate) struct ServeArgs {
 	)]
 	pub(crate) support_microsoft_client_id: String,
 	#[bpaf(
-		long("support-bot-user-ids"),
-		env("SUPPORT_BOT_USER_IDS"),
+		long("support-bot-user-id"),
+		env("SUPPORT_BOT_USER_ID"),
 		fallback(String::new())
 	)]
-	pub(crate) support_bot_user_ids: String,
+	pub(crate) support_bot_user_id: String,
 	#[bpaf(long("github-app-id"), env("GITHUB_APP_ID"), fallback(String::new()))]
 	pub(crate) github_app_id: String,
 	#[bpaf(

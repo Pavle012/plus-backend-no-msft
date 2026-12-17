@@ -21,7 +21,6 @@ pub struct Model {
 	pub created_at: DateTimeWithTimeZone,
 	pub edited_at: Option<DateTimeWithTimeZone>,
 	pub deleted_at: Option<DateTimeWithTimeZone>,
-	pub discord_slot: Option<i16>,
 	#[sea_orm(column_type = "JsonBinary", nullable)]
 	pub opening: Option<Json>,
 	pub opens_ticket: bool

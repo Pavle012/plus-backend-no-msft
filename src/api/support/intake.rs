@@ -22,7 +22,6 @@ use crate::{
 		agent::triage::{Triage, triage},
 		choices,
 		copy,
-		discord,
 		encrypted,
 		incidents::{self, IncidentChoice},
 		language,
@@ -41,7 +40,6 @@ pub(super) struct ContactMessage<'a> {
 	pub(super) author_user_id: Option<i32>,
 	pub(super) channel: SupportChannel,
 	pub(super) discord_message_id: Option<String>,
-	pub(super) discord_slot: Option<i16>,
 	pub(super) idempotency_key: Option<String>,
 	pub(super) queued_at: Option<DateTime<FixedOffset>>,
 	pub(super) created_at: Option<DateTime<FixedOffset>>
@@ -58,9 +56,7 @@ pub(super) struct Added {
 pub(super) struct FollowUp {
 	pub(super) previous: Option<support_tickets::Model>,
 	pub(super) opening: Opening,
-	pub(super) lines: Vec<support_messages::Model>,
-	pub(super) displaced: Option<support_tickets::Model>,
-	pub(super) orphaned_choices: Vec<Uuid>
+	pub(super) lines: Vec<support_messages::Model>
 }
 
 pub(super) enum Landing {
@@ -86,7 +82,6 @@ fn new_message<'a>(ticket_id: Uuid, message: &ContactMessage<'a>) -> NewMessage<
 		channel: Some(message.channel),
 		content: message.content,
 		discord_message_id: message.discord_message_id.clone(),
-		discord_slot: message.discord_slot,
 		idempotency_key: message.idempotency_key.clone(),
 		queued_at: message.queued_at,
 		created_at: message.created_at,
@@ -98,7 +93,6 @@ pub(super) async fn holds_for_choice(
 	db: &impl ConnectionTrait,
 	contact_id: Uuid,
 	ticket: &support_tickets::Model,
-	slot: i16,
 	content: &str,
 	attachments: usize
 ) -> Result<bool, DbErr> {
@@ -108,7 +102,7 @@ pub(super) async fn holds_for_choice(
 	if !messages::is_acknowledgement(content, attachments) {
 		return Ok(true);
 	}
-	Ok(choices::waiting_for(db, contact_id, slot)
+	Ok(choices::waiting_for(db, contact_id)
 		.await?
 		.is_some_and(|choice| choice.ticket_id == ticket.id))
 }
@@ -275,7 +269,6 @@ async fn follow_up(
 	if let Some(refusal) = refuse_follow_up(db, context).await? {
 		return Ok(Landing::Refused(refusal));
 	}
-	let taken = tickets::take_slot(db, context.contact.id, previous.slot).await?;
 	let ticket = tickets::insert(db, NewTicket {
 		contact_id: context.contact.id,
 		source: message.channel,
@@ -291,8 +284,7 @@ async fn follow_up(
 		client_info: None,
 		project_ids: previous.project_ids.clone(),
 		previous_ticket_id: Some(previous.id),
-		idempotency_key: None,
-		slot: taken.slot
+		idempotency_key: None
 	})
 	.await?;
 	let opening = tickets::write_opening(
@@ -306,7 +298,6 @@ async fn follow_up(
 			attachments: message.attachments,
 			author_user_id: message.author_user_id,
 			discord_message_id: message.discord_message_id,
-			discord_slot: message.discord_slot,
 			idempotency_key: message.idempotency_key,
 			channel: message.channel
 		}
@@ -318,9 +309,7 @@ async fn follow_up(
 	Ok(Landing::FollowUp(Box::new(FollowUp {
 		previous: Some(previous),
 		opening,
-		lines: Vec::new(),
-		displaced: taken.displaced,
-		orphaned_choices: taken.orphaned_choices
+		lines: Vec::new()
 	})))
 }
 
@@ -342,16 +331,14 @@ pub(super) async fn refuse_new(
 	.await
 }
 
-pub(super) async fn open_in_slot(
+pub(super) async fn open_new(
 	db: &impl ConnectionTrait,
 	context: &Context<'_>,
-	slot: i16,
 	message: ContactMessage<'_>
 ) -> Result<Landing, DbErr> {
 	if let Some(refusal) = refuse_new(db, context).await? {
 		return Ok(Landing::Refused(refusal));
 	}
-	let taken = tickets::take_slot(db, context.contact.id, Some(slot)).await?;
 	let ticket = tickets::insert(db, NewTicket {
 		contact_id: context.contact.id,
 		source: message.channel,
@@ -361,8 +348,7 @@ pub(super) async fn open_in_slot(
 		client_info: None,
 		project_ids: Vec::new(),
 		previous_ticket_id: None,
-		idempotency_key: None,
-		slot: taken.slot
+		idempotency_key: None
 	})
 	.await?;
 	let opening = tickets::write_opening(
@@ -376,7 +362,6 @@ pub(super) async fn open_in_slot(
 			attachments: message.attachments,
 			author_user_id: message.author_user_id,
 			discord_message_id: message.discord_message_id,
-			discord_slot: message.discord_slot,
 			idempotency_key: message.idempotency_key,
 			channel: message.channel
 		}
@@ -388,9 +373,7 @@ pub(super) async fn open_in_slot(
 	Ok(Landing::FollowUp(Box::new(FollowUp {
 		previous: None,
 		opening,
-		lines: Vec::new(),
-		displaced: taken.displaced,
-		orphaned_choices: taken.orphaned_choices
+		lines: Vec::new()
 	})))
 }
 
@@ -428,17 +411,11 @@ pub(super) struct ClientTicket<'a> {
 	pub(super) idempotency_key: Option<String>
 }
 
-pub(super) struct ClientOpened {
-	pub(super) opening: Opening,
-	pub(super) displaced: Option<support_tickets::Model>,
-	pub(super) orphaned_choices: Vec<Uuid>
-}
-
 pub(super) async fn open_from_client(
 	db: &impl ConnectionTrait,
 	context: &Context<'_>,
 	ticket: ClientTicket<'_>
-) -> Result<Result<ClientOpened, Refusal>, DbErr> {
+) -> Result<Result<Opening, Refusal>, DbErr> {
 	if let Some(refusal) = refuse_new(db, context).await? {
 		return Ok(Err(refusal));
 	}
@@ -446,7 +423,6 @@ pub(super) async fn open_from_client(
 	if let Some(key) = &ticket.idempotency_key {
 		tickets::release_idempotency_key(db, contact.id, key).await?;
 	}
-	let taken = tickets::take_slot(db, contact.id, None).await?;
 	let details = ticket.details;
 	let inserted = tickets::insert(db, NewTicket {
 		contact_id: contact.id,
@@ -457,8 +433,7 @@ pub(super) async fn open_from_client(
 		client_info: details.client_info,
 		project_ids: details.project_ids,
 		previous_ticket_id: None,
-		idempotency_key: ticket.idempotency_key.clone(),
-		slot: taken.slot
+		idempotency_key: ticket.idempotency_key.clone()
 	})
 	.await?;
 	let opening = tickets::write_opening(
@@ -472,30 +447,18 @@ pub(super) async fn open_from_client(
 			attachments: ticket.attachments,
 			author_user_id: context.user.map(|user| user.id),
 			discord_message_id: None,
-			discord_slot: None,
 			idempotency_key: ticket.idempotency_key,
 			channel: ticket.channel
 		}
 	)
 	.await?;
-	if let Some(slot) = opening.ticket.slot
-		&& tickets::last_closed_in_slot(db, contact.id, slot)
-			.await?
-			.is_some()
-	{
-		discord::slot_switch(db, context.cipher, contact, &opening.ticket).await?;
-	}
 	if let Some(user) = context.user {
 		messages::mark_read(db, opening.ticket.id, user.id, opening.first.id).await?;
 	}
 	if let Some(choice) = &details.incident_choice {
 		incidents::record_choice(db, opening.ticket.id, choice).await?;
 	}
-	Ok(Ok(ClientOpened {
-		opening,
-		displaced: taken.displaced,
-		orphaned_choices: taken.orphaned_choices
-	}))
+	Ok(Ok(opening))
 }
 
 impl Landing {

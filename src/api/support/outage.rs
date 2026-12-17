@@ -89,12 +89,16 @@ impl Outage {
 	}
 
 	pub(super) fn wrap(&self, reply: BotReply) -> BotReply {
+		if reply.flags.is_some() {
+			return reply;
+		}
 		BotReply {
 			content: Some(self.before(reply.content.as_deref().unwrap_or_default())),
 			components: Some(self.with_rows(reply.components.unwrap_or(json!([])))),
 			update: reply.update,
 			ephemeral: reply.ephemeral,
-			followup: reply.followup
+			followup: reply.followup,
+			flags: None
 		}
 	}
 }

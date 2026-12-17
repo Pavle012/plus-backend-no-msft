@@ -1039,8 +1039,6 @@ async fn gather(
 		.map(|choice| {
 			json!({
 				"ticket_number": number_of(choice.ticket_id),
-				"slot": choice.slot,
-				"source": choice.source,
 				"outcome": choice.outcome,
 				"result_ticket_number": choice.result_ticket_id.and_then(number_of),
 				"refusal": choice.refusal,

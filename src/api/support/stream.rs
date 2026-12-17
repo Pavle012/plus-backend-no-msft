@@ -28,7 +28,6 @@ use entities::{
 	},
 	support_attachments,
 	support_deliveries,
-	support_events,
 	support_messages,
 	support_tickets
 };
@@ -62,6 +61,7 @@ use crate::{
 			SupportResult,
 			attachments,
 			bridge::BridgeToken,
+			cards::{self, CARD, COMPONENTS_V2, Card},
 			choices,
 			contacts,
 			copy,
@@ -72,7 +72,8 @@ use crate::{
 			feed,
 			panel,
 			rules,
-			staff::replies::MESSAGE_DELETED
+			staff::replies::MESSAGE_DELETED,
+			switcher
 		}
 	},
 	utils::encryption::MessageCipher
@@ -108,7 +109,7 @@ pub(in crate::api) struct StreamHub {
 	wake: Notify,
 	generation: AtomicU64,
 	service: Mutex<Presence>,
-	bots: Mutex<[Presence; 3]>,
+	bot: Mutex<Presence>,
 	server_info: RwLock<Option<ServerInfo>>,
 	ephemeral: broadcast::Sender<Value>,
 	waiters: Mutex<HashMap<Uuid, oneshot::Sender<AckOutcome>>>
@@ -120,7 +121,7 @@ impl StreamHub {
 			wake: Notify::new(),
 			generation: AtomicU64::new(0),
 			service: Mutex::new(Presence::default()),
-			bots: Mutex::new([Presence::default(); 3]),
+			bot: Mutex::new(Presence::default()),
 			server_info: RwLock::new(None),
 			ephemeral: broadcast::channel(256).0,
 			waiters: Mutex::new(HashMap::new())
@@ -136,8 +137,8 @@ impl StreamHub {
 			.unwrap_or_default()
 	}
 
-	pub(in crate::api) fn bots(&self) -> [Presence; 3] {
-		self.bots.lock().map(|bots| *bots).unwrap_or_default()
+	pub(in crate::api) fn bot(&self) -> Presence {
+		self.bot.lock().map(|bot| *bot).unwrap_or_default()
 	}
 
 	pub(in crate::api) fn connected(&self) -> bool { self.service().connected }
@@ -146,11 +147,10 @@ impl StreamHub {
 		self.server_info.read().await.clone()
 	}
 
-	pub(in crate::api) fn typing(&self, slot: i16, discord_user_id: &str) {
+	pub(in crate::api) fn typing(&self, discord_user_id: &str) {
 		let _ = self.ephemeral.send(json!({
 			"type": "Typing",
 			"delivery_id": Uuid::now_v7(),
-			"slot": slot,
 			"discord_user_id": discord_user_id,
 		}));
 	}
@@ -193,12 +193,8 @@ impl StreamHub {
 		}
 	}
 
-	fn set_bot(&self, slot: i16, connected: bool) {
-		let Ok(index) = usize::try_from(slot - 1) else {
-			return;
-		};
-		if let Ok(mut bots) = self.bots.lock()
-			&& let Some(presence) = bots.get_mut(index)
+	fn set_bot(&self, connected: bool) {
+		if let Ok(mut presence) = self.bot.lock()
 			&& (presence.connected != connected || presence.since.is_none())
 		{
 			*presence = Presence {
@@ -273,7 +269,6 @@ impl ServerInfo {
 #[schemars(rename = "SupportBridgeEvent")]
 pub(in crate::api) enum ServiceEvent {
 	BotStatus {
-		slot: i16,
 		connected: bool
 	},
 	ServerInfo {
@@ -374,7 +369,7 @@ impl<E: Into<SupportError>> From<E> for SendError {
 	fn from(error: E) -> Self { Self::Support(error.into()) }
 }
 
-const DUE: &str = "SELECT d.id, d.slot, d.discord_user_id, d.kind::text AS kind, \
+const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
                    d.payload,
 	d.message_id, d.ticket_id, d.status::text AS status, d.attempts, d.last_error,
 	d.next_attempt_at, d.created_at, d.acked_at
@@ -383,7 +378,7 @@ const DUE: &str = "SELECT d.id, d.slot, d.discord_user_id, d.kind::text AS kind,
 	AND NOT (d.id = ANY($2::uuid[]))
 	AND NOT EXISTS (
 		SELECT 1 FROM support_deliveries o
-		WHERE o.status = 'pending' AND o.slot = d.slot
+		WHERE o.status = 'pending'
 		AND o.discord_user_id = d.discord_user_id
 		AND (o.created_at, o.id) < (d.created_at, d.id)
 	)
@@ -435,40 +430,39 @@ fn build_item(
 			None => String::new()
 		})
 	};
+	let card = || -> SupportResult<Value> {
+		Ok(cards::render(
+			&Card::from_value(payload.get(CARD)),
+			&content()?,
+			&open_delivery_components(cipher, payload.get("components"))?
+		))
+	};
 	Ok(match row.kind {
 		SupportDeliveryKind::Deliver => StreamItem {
 			kind: "DeliverMessage",
 			body: json!({
 				"delivery_id": row.id,
-				"slot": row.slot,
 				"discord_user_id": row.discord_user_id,
-				"content": content()?,
+				"flags": COMPONENTS_V2,
 				"attachments": payload.get("attachments").cloned().unwrap_or_else(|| json!([])),
-				"components": open_delivery_components(cipher, payload.get("components"))?,
+				"components": card()?,
 				"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
 			})
 		},
-		SupportDeliveryKind::Edit => {
-			let mut body = json!({
+		SupportDeliveryKind::Edit => StreamItem {
+			kind: "EditMessage",
+			body: json!({
 				"delivery_id": row.id,
-				"slot": row.slot,
 				"discord_user_id": row.discord_user_id,
 				"discord_message_id": payload.get("discord_message_id"),
-				"content": content()?,
-			});
-			if let Some(components) = payload.get("components") {
-				body["components"] = open_delivery_components(cipher, Some(components))?;
-			}
-			StreamItem {
-				kind: "EditMessage",
-				body
-			}
-		}
+				"flags": COMPONENTS_V2,
+				"components": card()?,
+			})
+		},
 		SupportDeliveryKind::Delete => StreamItem {
 			kind: "DeleteMessage",
 			body: json!({
 				"delivery_id": row.id,
-				"slot": row.slot,
 				"discord_user_id": row.discord_user_id,
 				"discord_message_id": payload.get("discord_message_id"),
 			})
@@ -477,7 +471,6 @@ fn build_item(
 			kind: "RefreshAttachment",
 			body: json!({
 				"delivery_id": row.id,
-				"slot": row.slot,
 				"dm_channel_id": payload.get("dm_channel_id"),
 				"discord_message_id": payload.get("discord_message_id"),
 			})
@@ -486,7 +479,6 @@ fn build_item(
 			kind: "PostPanel",
 			body: json!({
 				"delivery_id": row.id,
-				"slot": row.slot,
 				"channel_id": payload.get("channel_id"),
 				"embeds": payload.get("embeds").cloned().unwrap_or_else(|| json!([])),
 				"components": open_delivery_components(cipher, payload.get("components"))?,
@@ -508,7 +500,7 @@ async fn handle_text(
 			.map_err(|_| SupportError::invalid("unknown stream event"))?;
 		let hub = state.support_runtime.stream();
 		match event {
-			ServiceEvent::BotStatus { slot, connected } => hub.set_bot(slot, connected),
+			ServiceEvent::BotStatus { connected } => hub.set_bot(connected),
 			ServiceEvent::ServerInfo {
 				channels,
 				roles,
@@ -559,7 +551,6 @@ async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 	{
 		deliveries::enqueue(
 			&txn,
-			row.slot,
 			row.discord_user_id.as_deref(),
 			SupportDeliveryKind::Delete,
 			json!({ "discord_message_id": discord_message_id }),
@@ -622,7 +613,6 @@ async fn sent(
 	let kind = row.kind;
 	let ticket_id = row.ticket_id;
 	let message_id = row.message_id;
-	let slot = row.slot;
 	let discord_user_id = row.discord_user_id.clone();
 	let created_at = row.created_at;
 	let posted_panel = match kind {
@@ -633,6 +623,13 @@ async fn sent(
 	active.status = Set(SupportDeliveryStatus::Sent);
 	active.acked_at = Set(Some(now));
 	active.last_error = Set(None);
+	if payload.get(switcher::SWITCHER).and_then(Value::as_bool) == Some(true)
+		&& let Some(discord_message_id) = ack.discord_message_id.as_deref()
+	{
+		let mut kept = payload.clone();
+		kept["discord_message_id"] = json!(discord_message_id);
+		active.payload = Set(kept);
+	}
 	let stored = active.update(&txn).await?;
 
 	let mut retry_intake = None;
@@ -640,8 +637,7 @@ async fn sent(
 	match kind {
 		SupportDeliveryKind::Deliver => {
 			if let Some(discord_user_id) = discord_user_id.as_deref() {
-				panel::clear_greeting_after(&txn, slot, discord_user_id, id, created_at)
-					.await?;
+				panel::clear_greeting_after(&txn, discord_user_id, id, created_at).await?;
 			}
 			if let Some(ticket_id) = ticket_id {
 				let disclosed =
@@ -653,7 +649,6 @@ async fn sent(
 						Expr::value(Option::<DateTime<Utc>>::None)
 					)
 					.filter(support_tickets::Column::Id.eq(ticket_id))
-					.filter(support_tickets::Column::Slot.eq(slot))
 					.exec(&txn)
 					.await?;
 				if disclosed {
@@ -705,12 +700,17 @@ async fn sent(
 				{
 					deliveries::enqueue(
 						&txn,
-						slot,
 						discord_user_id.as_deref(),
 						SupportDeliveryKind::Edit,
 						json!({
 							"discord_message_id": discord_message_id,
 							"content": content,
+							"components": stored
+								.payload
+								.get("components")
+								.cloned()
+								.unwrap_or_else(|| json!([])),
+							"card": stored.payload.get(CARD).cloned().unwrap_or(Value::Null),
 						}),
 						ticket_id,
 						Some(message_id)
@@ -782,6 +782,13 @@ async fn sent(
 		| SupportDeliveryKind::Delete
 		| SupportDeliveryKind::Panel => {}
 	}
+	if kind == SupportDeliveryKind::Deliver
+		&& payload.get(switcher::SWITCHER).is_none()
+		&& let Some(ticket_id) = ticket_id
+	{
+		let welcome = payload.get("welcome_mode").is_some();
+		follow_up |= switcher::after_delivery(&txn, cipher, ticket_id, welcome).await?;
+	}
 	txn.commit().await?;
 	if follow_up {
 		state.support_runtime.stream().wake();
@@ -794,7 +801,7 @@ async fn sent(
 		let state = state.clone();
 		tokio::spawn(async move {
 			if let Err(error) =
-				finish_intake(&state, attachment_id, slot, &discord_user_id).await
+				finish_intake(&state, attachment_id, &discord_user_id).await
 			{
 				tracing::warn!(error = %error, "couldn't finish a Discord attachment intake");
 				let given_up = match state.support_runtime.cipher() {
@@ -803,7 +810,6 @@ async fn sent(
 							&state.database,
 							cipher,
 							attachment_id,
-							slot,
 							Some(&discord_user_id)
 						)
 						.await,
@@ -830,7 +836,6 @@ async fn fail(
 	let now = Utc::now();
 	let payload = row.payload.clone();
 	let kind = row.kind;
-	let slot = row.slot;
 	let ticket_id = row.ticket_id;
 	let discord_user_id = row.discord_user_id.clone();
 	let mut active: support_deliveries::ActiveModel = row.clone().into();
@@ -854,7 +859,7 @@ async fn fail(
 					ticket.id,
 					None,
 					"delivery_failed",
-					json!({ "delivery_id": row.id, "slot": slot, "error": error, "line": copy::COULDNT_DELIVER }),
+					json!({ "delivery_id": row.id, "error": error, "line": copy::COULDNT_DELIVER }),
 				)
 				.await?;
 				let contact = contacts::by_id(&txn, ticket.contact_id).await?;
@@ -871,41 +876,6 @@ async fn fail(
 						.exec(&txn)
 						.await?;
 				}
-				let via_slot = payload
-					.get("via_slot")
-					.and_then(Value::as_i64)
-					.and_then(|value| i16::try_from(value).ok());
-				if let (Some(via_slot), Some(discord_user_id)) =
-					(via_slot, discord_user_id.as_deref())
-					&& via_slot != slot
-				{
-					let told = SupportEvents::find()
-						.filter(support_events::Column::TicketId.eq(ticket.id))
-						.filter(support_events::Column::Kind.eq("blocked_bot_told"))
-						.count(&txn)
-						.await?;
-					if told == 0 {
-						discord::say(
-							&txn,
-							cipher,
-							via_slot,
-							discord_user_id,
-							Say::text(
-								Some(ticket.id),
-								&copy::blocked_bot(ticket.number, slot)
-							)
-						)
-						.await?;
-						events::write(
-							&txn,
-							ticket.id,
-							None,
-							"blocked_bot_told",
-							json!({ "slot": slot, "via_slot": via_slot })
-						)
-						.await?;
-					}
-				}
 			}
 		}
 		SupportDeliveryKind::Refresh => {
@@ -916,8 +886,7 @@ async fn fail(
 				.and_then(Value::as_str)
 				.and_then(|id| Uuid::parse_str(id).ok());
 			if let Some(intake) = intake {
-				give_up_intake(&txn, cipher, intake, slot, discord_user_id.as_deref())
-					.await?;
+				give_up_intake(&txn, cipher, intake, discord_user_id.as_deref()).await?;
 			}
 			if error == UNKNOWN_MESSAGE
 				&& let Some(channel_message) = channel_message
@@ -971,7 +940,6 @@ async fn give_up_intake(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	attachment_id: Uuid,
-	slot: i16,
 	discord_user_id: Option<&str>
 ) -> SupportResult<()> {
 	let Some(attachment) = SupportAttachments::find_by_id(attachment_id)
@@ -991,7 +959,6 @@ async fn give_up_intake(
 		discord::say(
 			db,
 			cipher,
-			slot,
 			discord_user_id,
 			Say::text(None, &copy::intake_failed(&file_name))
 		)
@@ -1003,7 +970,6 @@ async fn give_up_intake(
 async fn finish_intake(
 	state: &ApiState,
 	attachment_id: Uuid,
-	slot: i16,
 	discord_user_id: &str
 ) -> SupportResult<()> {
 	let cipher = state.support_runtime.cipher()?;
@@ -1025,7 +991,6 @@ async fn finish_intake(
 			&state.database,
 			cipher,
 			attachment_id,
-			slot,
 			Some(discord_user_id)
 		)
 		.await;
@@ -1051,7 +1016,6 @@ async fn finish_intake(
 				&state.database,
 				cipher,
 				attachment_id,
-				slot,
 				Some(discord_user_id)
 			)
 			.await;
@@ -1099,7 +1063,6 @@ async fn finish_intake(
 				discord::say(
 					&state.database,
 					cipher,
-					slot,
 					discord_user_id,
 					Say::text(None, &note)
 				)
@@ -1132,7 +1095,6 @@ async fn finish_intake(
 			discord::say(
 				&state.database,
 				cipher,
-				slot,
 				discord_user_id,
 				Say::text(None, &copy::wrong_types(&[name], 0))
 			)

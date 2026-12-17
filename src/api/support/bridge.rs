@@ -12,7 +12,7 @@ use aide::{
 };
 use axum::{
 	Json,
-	extract::{FromRequestParts, Query, State},
+	extract::{FromRequestParts, State},
 	http::{StatusCode, request::Parts},
 	routing::get
 };
@@ -24,13 +24,11 @@ use entities::{
 		SupportAttachmentStorage,
 		SupportAuthorKind,
 		SupportChannel,
-		SupportChoiceOutcome,
 		SupportTestBuildOutcome,
 		SupportTicketStatus
 	},
 	support_attachments,
 	support_contacts,
-	support_dm_choices,
 	support_messages,
 	support_queued_messages,
 	support_tickets,
@@ -41,7 +39,6 @@ use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
-	DatabaseTransaction,
 	DbBackend,
 	EntityTrait,
 	FromQueryResult,
@@ -73,18 +70,18 @@ use crate::api::{
 		discord::{self, DiscordSource, InboundAttachment, Intake},
 		events,
 		incidents::{self, Pressed},
-		intake::{self, ContactMessage, Context, FollowUp, Landing},
+		intake::{self, ContactMessage, Context, Landing},
 		language,
-		limits::{self, AltFacts, NewTicketCheck, Refusal},
+		limits::{self, AltFacts, Refusal},
 		link,
 		outcomes,
 		player::{announce_landed, announce_messages, announce_solved, announce_ticket},
 		queue,
 		realtime,
 		rules,
-		slots::SLOTS,
 		solve_check::{self, Choice},
 		stream,
+		switcher,
 		tickets
 	},
 	v0::websocket::structs::ClientBoundPacket
@@ -143,7 +140,9 @@ pub(super) struct BotReply {
 	#[serde(skip_serializing_if = "is_false")]
 	pub(super) ephemeral: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub(super) followup: Option<String>
+	pub(super) followup: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(super) flags: Option<u64>
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -159,7 +158,6 @@ impl BotReply {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct Inbound {
-	slot: i16,
 	discord_user_id: String,
 	name: String,
 	#[serde(default)]
@@ -186,7 +184,6 @@ struct InboundResult {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct Interaction {
-	slot: i16,
 	discord_user_id: String,
 	dm_channel_id: String,
 	discord_message_id: String,
@@ -206,20 +203,13 @@ struct InteractionResult {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DiscordEdit {
-	slot: i16,
 	discord_message_id: String,
 	content: String
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DiscordDelete {
-	slot: i16,
 	discord_message_id: String
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SlotQuery {
-	slot: i16
 }
 
 #[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
@@ -252,7 +242,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				inbound,
 				doc(
 					"supportBridgeInbound",
-					"A DM to one of the support bots",
+					"A DM to the support bot",
 					"`ticket_id` is null when the DM didn't reach a ticket; `reply` \
 					 then says why. A retry with a stored `discord_message_id` returns \
 					 the same result."
@@ -265,10 +255,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				interaction,
 				doc(
 					"supportBridgeInteraction",
-					"A button press in a support bot's DM",
+					"A button press in the support bot's DM",
 					"`reply.update` means edit the pressed message's components instead \
 					 of replying. `reply.followup` is a private line to send after that \
-					 edit. `values` carries a select menu's picked options."
+					 edit. `reply.flags` means `components` is a whole Components V2 \
+					 card. `values` carries a select menu's picked options."
 				)
 			)
 		)
@@ -289,7 +280,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				open_channels,
 				doc(
 					"supportBridgeOpenChannels",
-					"DM channels to replay after a bot reconnects",
+					"DM channels to replay after the bot reconnects",
 					""
 				)
 			)
@@ -305,8 +296,9 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					"A websocket for the Discord bot service. Only the newest \
 					 connection is served. The server sends JSON items with a `type`: \
 					 `DeliverMessage`, `EditMessage`, `DeleteMessage`, \
-					 `RefreshAttachment` and `PostPanel` carry a `delivery_id` and \
-					 `slot`, and each needs an ack. `Typing` and `PointerConfigChanged` \
+					 `RefreshAttachment` and `PostPanel` carry a `delivery_id`, and \
+					 each needs an ack. `DeliverMessage` and `EditMessage` carry a \
+					 whole Components V2 card in `components`, with its `flags`. `Typing` and `PointerConfigChanged` \
 					 need none. The service answers each delivery with a \
 					 `SupportBridgeAck`, `{delivery_id, discord_message_id?, error?, \
 					 attachments?}`. `error` is a short code: `rate_limited`, \
@@ -330,14 +322,6 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				operation
 			})
 		)
-}
-
-fn check_slot(slot: i16) -> SupportResult<()> {
-	if SLOTS.contains(&slot) {
-		Ok(())
-	} else {
-		Err(SupportError::invalid("slot must be 1, 2 or 3"))
-	}
 }
 
 async fn may_reply(state: &ApiState, discord_user_id: &str, interval_secs: u64) -> bool {
@@ -420,7 +404,6 @@ async fn inbound(
 	_token: BridgeToken,
 	Json(body): Json<Inbound>
 ) -> SupportResult<Json<InboundResult>> {
-	check_slot(body.slot)?;
 	state.support_runtime.cipher()?;
 	if let Some(ticket_id) =
 		already_stored(&state.database, &body.discord_message_id).await?
@@ -446,16 +429,8 @@ async fn inbound(
 		body.guild_joined_at
 	)
 	.await?;
-	contacts::record_dm_channel(&txn, &who.contact, body.slot, &body.dm_channel_id)
-		.await?;
-	if who
-		.contact
-		.panel_greeting
-		.as_ref()
-		.and_then(|greeting| greeting.get("slot"))
-		.and_then(Value::as_i64)
-		== Some(i64::from(body.slot))
-	{
+	contacts::record_dm_channel(&txn, &who.contact, &body.dm_channel_id).await?;
+	if who.contact.panel_greeting.is_some() {
 		SupportContacts::update_many()
 			.col_expr(
 				support_contacts::Column::PanelGreeting,
@@ -510,7 +485,6 @@ async fn inbound(
 	)
 	.await;
 	let source = DiscordSource {
-		slot: body.slot,
 		discord_user_id,
 		dm_channel_id: &body.dm_channel_id,
 		discord_message_id: &body.discord_message_id
@@ -572,16 +546,6 @@ pub(super) enum Queued {
 	Full { wait: Duration, oldest: i64 }
 }
 
-pub(super) fn slot_moved(follow_up: &FollowUp) -> bool {
-	let slot = follow_up.opening.ticket.slot;
-	slot.is_some()
-		&& (follow_up.displaced.is_some()
-			|| follow_up
-				.previous
-				.as_ref()
-				.is_some_and(|previous| previous.slot == slot))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn land_discord(
 	state: &ApiState,
@@ -623,19 +587,22 @@ pub(super) async fn land_discord(
 		author_user_id: user.map(|user| user.id),
 		channel: SupportChannel::Discord,
 		discord_message_id: Some(source.discord_message_id.to_owned()),
-		discord_slot: Some(source.slot),
 		idempotency_key: None,
 		queued_at,
 		created_at: None
 	};
 
-	discord::resend_missed(&txn, cipher, contact, source.slot).await?;
-	let in_slot = tickets::in_slot(&txn, contact.id, source.slot).await?;
-	let last_closed = match &in_slot {
-		Some(_) => None,
-		None => tickets::last_closed_in_slot(&txn, contact.id, source.slot).await?
+	discord::resend_missed(&txn, cipher, contact).await?;
+	let fresh = switcher::wants_new(contact);
+	let current = match fresh {
+		true => None,
+		false => switcher::current(&txn, contact).await?
 	};
-	let target = in_slot.as_ref().or(last_closed.as_ref()).map(|ticket| ticket.id);
+	let last_closed = match (&current, fresh) {
+		(None, false) => tickets::last_closed(&txn, contact.id).await?,
+		_ => None
+	};
+	let target = current.as_ref().or(last_closed.as_ref()).map(|ticket| ticket.id);
 	let waiting = SupportQueuedMessages::find()
 		.filter(support_queued_messages::Column::ContactId.eq(contact.id))
 		.filter(support_queued_messages::Column::DeletedAt.is_null())
@@ -644,20 +611,19 @@ pub(super) async fn land_discord(
 		.await?;
 	let rate = limits::message_rate(&txn, contact.id).await?;
 	if !waiting.is_empty() || rate.over(settings) {
-		let in_this_slot = |row: &&support_queued_messages::Model| {
-			row.channel == SupportChannel::Discord && row.discord_slot == Some(source.slot)
-		};
+		let on_discord =
+			|row: &&support_queued_messages::Model| row.channel == SupportChannel::Discord;
 		let pending_opening = waiting
 			.iter()
-			.filter(in_this_slot)
+			.filter(on_discord)
 			.any(|row| row.ticket_id.is_none());
 		let target = if pending_opening { None } else { target };
 		let opening_waits = pending_opening
 			|| waiting
 				.iter()
-				.filter(in_this_slot)
+				.filter(on_discord)
 				.any(|row| row.opens_ticket && row.ticket_id == target);
-		let landing_on = in_slot.as_ref().or(last_closed.as_ref());
+		let landing_on = current.as_ref().or(last_closed.as_ref());
 		let opens_ticket = !opening_waits
 			&& intake::opens_ticket(landing_on, content, message.attachments);
 		if opens_ticket
@@ -706,7 +672,6 @@ pub(super) async fn land_discord(
 				ticket_id: Set(target),
 				channel: Set(SupportChannel::Discord),
 				discord_message_id: Set(Some(source.discord_message_id.to_owned())),
-				discord_slot: Set(Some(source.slot)),
 				content: Set(cipher.encrypt(content)),
 				attachments: Set(queue::seal_entries(cipher, &entries)),
 				created_at: Set(Utc::now().fixed_offset()),
@@ -738,30 +703,15 @@ pub(super) async fn land_discord(
 		});
 	}
 
-	if let Some(ticket) = &in_slot
-		&& ticket.status == SupportTicketStatus::Resolved
-		&& let Some(panel) =
-			choices::live_panel(&txn, contact.id, source.slot, ticket.id).await?
-	{
-		return land_on_panel(state, txn, &context, panel, source, message, intake).await;
-	}
-
 	let mut held_ticket = None;
-	if let Some(ticket) = &in_slot
-		&& intake::holds_for_choice(
-			&txn,
-			contact.id,
-			ticket,
-			source.slot,
-			content,
-			message.attachments
-		)
-		.await?
+	if let Some(ticket) = &current
+		&& intake::holds_for_choice(&txn, contact.id, ticket, content, message.attachments)
+			.await?
 	{
 		held_ticket = Some(ticket.clone());
 	}
 	if let Some(ticket) = held_ticket {
-		let held = choices::hold(&txn, &context, &ticket, source.slot, message).await?;
+		let held = choices::hold(&txn, &context, &ticket, message).await?;
 		let stored = discord::store_files(
 			&txn,
 			&state.s3_bucket,
@@ -785,9 +735,9 @@ pub(super) async fn land_discord(
 		});
 	}
 
-	let mut landing = match in_slot.or(last_closed) {
+	let landing = match current.or(last_closed) {
 		Some(ticket) => intake::land(&txn, &context, ticket, message).await?,
-		None => intake::open_in_slot(&txn, &context, source.slot, message).await?
+		None => intake::open_new(&txn, &context, message).await?
 	};
 	if let Landing::Refused(refusal) = landing {
 		txn.commit().await?;
@@ -816,8 +766,7 @@ pub(super) async fn land_discord(
 		written = stored.written;
 	}
 	let finished = async {
-		let mut orphans = Vec::new();
-		let ticket_id = match &mut landing {
+		let ticket_id = match &landing {
 			Landing::Added(added) => {
 				if added.reopened {
 					discord::line(
@@ -833,11 +782,7 @@ pub(super) async fn land_discord(
 				added.ticket.id
 			}
 			Landing::FollowUp(follow_up) => {
-				orphans.append(&mut follow_up.orphaned_choices);
 				let opening = &follow_up.opening;
-				if slot_moved(follow_up) {
-					discord::slot_switch(&txn, cipher, contact, &opening.ticket).await?;
-				}
 				if discord::send_welcome(
 					&txn,
 					cipher,
@@ -875,12 +820,11 @@ pub(super) async fn land_discord(
 			Landing::Refused(_) =>
 				return Err(SupportError::internal("refusal already handled")),
 		};
-		let settled = choices::settle(&txn, &context, orphans).await?;
 		txn.commit().await?;
-		Ok::<_, SupportError>((ticket_id, settled))
+		Ok::<_, SupportError>(ticket_id)
 	}
 	.await;
-	let (ticket_id, settled) = match finished {
+	let ticket_id = match finished {
 		Ok(done) => done,
 		Err(error) => {
 			attachments::remove_objects(&state.s3_bucket, &written).await;
@@ -888,109 +832,15 @@ pub(super) async fn land_discord(
 		}
 	};
 	state.support_runtime.stream().wake();
-	choices::delete_dropped(state, &settled.dropped_keys).await;
 	state.support_runtime.staff_events().landing(&landing);
-	state.support_runtime.staff_events().settled(&settled);
 	if let Some(user) = user {
 		announce_landed(state, user, &landing).await;
-		announce_settled(state, user, &settled).await;
 	}
 	rules::spawn_for_landing(state, &landing);
-	rules::spawn_for_settled(state, &settled);
 	Ok(DiscordLanded {
 		ticket_id: Some(ticket_id),
 		refusal: None,
 		notes,
-		queued: None
-	})
-}
-
-async fn land_on_panel(
-	state: &ApiState,
-	txn: DatabaseTransaction,
-	context: &Context<'_>,
-	panel: support_dm_choices::Model,
-	source: &DiscordSource<'_>,
-	message: ContactMessage<'_>,
-	intake: Intake
-) -> SupportResult<DiscordLanded> {
-	if let Some(refusal) = limits::check_new_ticket(
-		&txn,
-		context.settings,
-		context.contact,
-		context.user,
-		NewTicketCheck {
-			follow_up: false,
-			open_cap: true,
-			alt: context.alt
-		}
-	)
-	.await?
-	{
-		choices::refuse_panel(&txn, panel, refusal.code()).await?;
-		txn.commit().await?;
-		return Ok(DiscordLanded {
-			ticket_id: None,
-			refusal: Some(refusal),
-			notes: Vec::new(),
-			queued: None
-		});
-	}
-	let held = choices::hold_for_panel(&txn, context, &panel, message).await?;
-	let stored = discord::store_files(
-		&txn,
-		&state.s3_bucket,
-		context.cipher,
-		context.settings,
-		&held,
-		source,
-		intake
-	)
-	.await?;
-	let finished = async {
-		let mut orphans = Vec::new();
-		let decided = choices::decide_as_new(
-			&txn,
-			context,
-			panel,
-			SupportChoiceOutcome::New,
-			&mut orphans
-		)
-		.await?;
-		let settled = choices::settle(&txn, context, orphans).await?;
-		txn.commit().await?;
-		Ok::<_, SupportError>((decided, settled))
-	}
-	.await;
-	let (decided, settled) = match finished {
-		Ok(done) => done,
-		Err(error) => {
-			attachments::remove_objects(&state.s3_bucket, &stored.written).await;
-			return Err(error);
-		}
-	};
-	state.support_runtime.stream().wake();
-	choices::delete_dropped(state, &settled.dropped_keys).await;
-	state.support_runtime.staff_events().settled(&settled);
-	rules::spawn_for_settled(state, &settled);
-	let ticket_id = match decided {
-		Decided::Opened(opened) => {
-			let ticket_id = opened.ticket.id;
-			announce_opened(state, context.user, *opened, None).await?;
-			Some(ticket_id)
-		}
-		Decided::Refused(refused) => {
-			choices::delete_dropped(state, &refused.dropped_keys).await;
-			None
-		}
-	};
-	if let Some(user) = context.user {
-		announce_settled(state, user, &settled).await;
-	}
-	Ok(DiscordLanded {
-		ticket_id,
-		refusal: None,
-		notes: stored.notes,
 		queued: None
 	})
 }
@@ -1013,9 +863,6 @@ pub(super) async fn announce_opened(
 		.ticket_created(&opened.ticket);
 	rules::spawn_for_rows(state, opened.ticket.id, &opened.rows);
 	if let Some(user) = user {
-		if let Some(displaced) = &opened.displaced {
-			announce_ticket(state, user, displaced).await;
-		}
 		announce_messages(state, user, &opened.ticket, opened.rows.clone()).await;
 		announce_ticket(state, user, &opened.ticket).await;
 	}
@@ -1027,9 +874,6 @@ pub(super) async fn announce_settled(
 	user: &user::Model,
 	settled: &Settled
 ) {
-	for closed in &settled.closed {
-		announce_ticket(state, user, closed).await;
-	}
 	for opened in &settled.opened {
 		announce_messages(state, user, &opened.ticket, opened.rows.clone()).await;
 		announce_ticket(state, user, &opened.ticket).await;
@@ -1066,10 +910,23 @@ enum Button {
 	TestBuild {
 		build_id: Uuid,
 		outcome: SupportTestBuildOutcome
-	}
+	},
+	Switch {
+		ticket_id: Uuid
+	},
+	NewTicket
 }
 
 fn parse_button(custom_id: &str, values: &[String]) -> Option<Button> {
+	match custom_id {
+		switcher::SWITCH_ID => {
+			return Some(Button::Switch {
+				ticket_id: Uuid::parse_str(values.first()?).ok()?
+			});
+		}
+		switcher::NEW_TICKET_ID => return Some(Button::NewTicket),
+		_ => {}
+	}
 	let mut parts = custom_id.splitn(3, ':');
 	let kind = parts.next()?;
 	let first = parts.next()?;
@@ -1116,10 +973,8 @@ fn parse_button(custom_id: &str, values: &[String]) -> Option<Button> {
 	})
 }
 
-fn in_play(ticket: &support_tickets::Model, contact_id: Uuid, slot: i16) -> bool {
-	ticket.contact_id == contact_id
-		&& ticket.slot == Some(slot)
-		&& ticket.status != SupportTicketStatus::Closed
+fn in_play(ticket: &support_tickets::Model, contact_id: Uuid) -> bool {
+	ticket.contact_id == contact_id && ticket.status != SupportTicketStatus::Closed
 }
 
 fn older() -> SupportResult<Json<InteractionResult>> {
@@ -1133,7 +988,6 @@ async fn interaction(
 	_token: BridgeToken,
 	Json(body): Json<Interaction>
 ) -> SupportResult<Json<InteractionResult>> {
-	check_slot(body.slot)?;
 	let cipher = state.support_runtime.cipher()?;
 	let _ = (&body.dm_channel_id, &body.discord_message_id);
 	contacts::record_discord_facts(
@@ -1161,12 +1015,7 @@ async fn interaction(
 				reply: Some(BotReply::text(copy::ALREADY_LINKED))
 			}));
 		}
-		let url = link::discord_link_url(
-			&state.support_runtime,
-			discord_user_id,
-			Some(body.slot)
-		)
-		.await;
+		let url = link::discord_link_url(&state.support_runtime, discord_user_id).await;
 		return Ok(Json(InteractionResult {
 			reply: Some(BotReply {
 				content: Some(copy::LINK_BUTTON_PROMPT.to_owned()),
@@ -1192,15 +1041,8 @@ async fn interaction(
 		mine
 	} = button
 	{
-		return match incidents::press(
-			&state,
-			contact.id,
-			body.slot,
-			ticket_id,
-			incident_id,
-			mine
-		)
-		.await?
+		return match incidents::press(&state, contact.id, ticket_id, incident_id, mine)
+			.await?
 		{
 			Pressed::Older => older(),
 			Pressed::Reply(text) => Ok(Json(InteractionResult {
@@ -1209,7 +1051,7 @@ async fn interaction(
 		};
 	}
 	if let Button::TestBuild { build_id, outcome } = button {
-		let reply = outcomes::press(&state, &contact, body.slot, build_id, outcome).await?;
+		let reply = outcomes::press(&state, &contact, build_id, outcome).await?;
 		return Ok(Json(InteractionResult { reply: Some(reply) }));
 	}
 	let context = Context {
@@ -1230,6 +1072,15 @@ async fn interaction(
 			})
 	};
 
+	if let Button::Switch { ticket_id } = button {
+		let reply = switcher::switch(&state, &contact, ticket_id).await?;
+		return Ok(Json(InteractionResult { reply: Some(reply) }));
+	}
+	if let Button::NewTicket = button {
+		let reply = switcher::new_ticket(&state, &context).await?;
+		return Ok(Json(InteractionResult { reply: Some(reply) }));
+	}
+
 	if let Button::Same { choice_id } | Button::New { choice_id } = &button {
 		let same = matches!(button, Button::Same { .. });
 		let txn = state.database.begin().await?;
@@ -1240,22 +1091,11 @@ async fn interaction(
 			contact: &locked,
 			..context
 		};
-		let mut orphans = Vec::new();
-		let pressed = choices::press(
-			&txn,
-			&context,
-			*choice_id,
-			&body.discord_user_id,
-			same,
-			&mut orphans
-		)
-		.await?;
-		let settled = choices::settle(&txn, &context, orphans).await?;
+		let pressed =
+			choices::press(&txn, &context, *choice_id, &body.discord_user_id, same)
+				.await?;
 		txn.commit().await?;
 		state.support_runtime.stream().wake();
-		choices::delete_dropped(&state, &settled.dropped_keys).await;
-		state.support_runtime.staff_events().settled(&settled);
-		rules::spawn_for_settled(&state, &settled);
 		let reply = match pressed {
 			Press::Answer(text) => Some(BotReply::text(text)),
 			Press::Same {
@@ -1299,9 +1139,6 @@ async fn interaction(
 					.ticket_created(&opened.ticket);
 				rules::spawn_for_rows(&state, opened.ticket.id, &opened.rows);
 				if let Some(user) = &user {
-					if let Some(displaced) = &opened.displaced {
-						announce_ticket(&state, user, displaced).await;
-					}
 					announce_messages(&state, user, &opened.ticket, opened.rows.clone())
 						.await;
 					announce_ticket(&state, user, &opened.ticket).await;
@@ -1313,9 +1150,6 @@ async fn interaction(
 				None
 			}
 		};
-		if let Some(user) = &user {
-			announce_settled(&state, user, &settled).await;
-		}
 		return Ok(Json(InteractionResult { reply }));
 	}
 
@@ -1328,7 +1162,7 @@ async fn interaction(
 	let Some(ticket) = tickets::by_id(&state.database, ticket_id).await? else {
 		return older();
 	};
-	if !in_play(&ticket, contact.id, body.slot) {
+	if !in_play(&ticket, contact.id) {
 		return older();
 	}
 	if let Some(updated) = language::apply_interaction_locale(
@@ -1351,7 +1185,7 @@ async fn interaction(
 		.lock_exclusive()
 		.one(&txn)
 		.await?
-		.filter(|ticket| in_play(ticket, contact.id, body.slot))
+		.filter(|ticket| in_play(ticket, contact.id))
 	else {
 		return older();
 	};
@@ -1457,7 +1291,9 @@ async fn interaction(
 		| Button::Same { .. }
 		| Button::New { .. }
 		| Button::Incident { .. }
-		| Button::TestBuild { .. } => older()
+		| Button::TestBuild { .. }
+		| Button::Switch { .. }
+		| Button::NewTicket => older()
 	}
 }
 
@@ -1490,7 +1326,6 @@ async fn edit(
 	_token: BridgeToken,
 	Json(body): Json<DiscordEdit>
 ) -> SupportResult<StatusCode> {
-	check_slot(body.slot)?;
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	if body.content.chars().count() > settings.support.limits.max_message_chars {
@@ -1569,7 +1404,6 @@ async fn delete(
 	_token: BridgeToken,
 	Json(body): Json<DiscordDelete>
 ) -> SupportResult<StatusCode> {
-	check_slot(body.slot)?;
 	let now = Utc::now().fixed_offset();
 	let txn = state.database.begin().await?;
 	let mut found = contact_message(&txn, &body.discord_message_id).await?;
@@ -1636,31 +1470,28 @@ async fn delete(
 }
 
 const OPEN_CHANNELS: &str = "SELECT c.discord_user_id AS discord_user_id,
-	c.discord_dm_channels ->> $1 AS dm_channel_id,
+	c.discord_dm_channel_id AS dm_channel_id,
 	(SELECT m.discord_message_id FROM support_messages m
 		JOIN support_tickets t2 ON t2.id = m.ticket_id
-		WHERE t2.contact_id = c.id AND m.discord_slot = $2
+		WHERE t2.contact_id = c.id
 		AND m.author_kind = 'contact' AND m.channel = 'discord'
 		AND m.discord_message_id IS NOT NULL
 		ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_discord_message_id
 	FROM support_contacts c
 	WHERE c.discord_user_id IS NOT NULL
-	AND c.discord_dm_channels ->> $1 IS NOT NULL
+	AND c.discord_dm_channel_id IS NOT NULL
 	AND EXISTS (
 		SELECT 1 FROM support_tickets t
-		WHERE t.contact_id = c.id AND t.slot = $2 AND t.status <> 'closed'
+		WHERE t.contact_id = c.id AND t.status <> 'closed'
 	)";
 
 async fn open_channels(
 	State(state): State<ApiState>,
-	_token: BridgeToken,
-	Query(query): Query<SlotQuery>
+	_token: BridgeToken
 ) -> SupportResult<Json<Vec<OpenChannel>>> {
-	check_slot(query.slot)?;
-	let rows = OpenChannel::find_by_statement(Statement::from_sql_and_values(
+	let rows = OpenChannel::find_by_statement(Statement::from_string(
 		DbBackend::Postgres,
-		OPEN_CHANNELS,
-		[query.slot.to_string().into(), query.slot.into()]
+		OPEN_CHANNELS
 	))
 	.all(&state.database)
 	.await?;

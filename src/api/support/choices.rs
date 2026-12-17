@@ -6,7 +6,6 @@ use entities::{
 		SupportAuthorKind,
 		SupportChannel,
 		SupportChoiceOutcome,
-		SupportChoiceSource,
 		SupportTicketStatus
 	},
 	support_attachments,
@@ -18,7 +17,6 @@ use entities::{
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
-	Condition,
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
@@ -30,13 +28,12 @@ use sea_orm::{
 use serde_json::json;
 use uuid::Uuid;
 
-const PANEL_WINDOW_HOURS: i64 = 24;
-
 use crate::api::{
 	ApiState,
 	support::{
 		SupportResult,
 		agent::{assign, handoff::GATHERING_EVENT, pacing},
+		cards::Card,
 		copy,
 		deliveries::{self, PRIMARY, SECONDARY},
 		discord::{self, Say},
@@ -55,8 +52,7 @@ use crate::api::{
 
 pub(super) struct Opened {
 	pub(super) ticket: support_tickets::Model,
-	pub(super) rows: Vec<support_messages::Model>,
-	pub(super) displaced: Option<support_tickets::Model>
+	pub(super) rows: Vec<support_messages::Model>
 }
 
 pub(super) struct Refused {
@@ -72,7 +68,6 @@ pub(super) enum Decided {
 #[derive(Default)]
 pub(super) struct Settled {
 	pub(super) opened: Vec<Opened>,
-	pub(super) closed: Vec<support_tickets::Model>,
 	pub(super) dropped_keys: Vec<String>
 }
 
@@ -84,12 +79,10 @@ pub(super) async fn delete_dropped(state: &ApiState, keys: &[String]) {
 
 pub(super) async fn waiting_for(
 	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16
+	contact_id: Uuid
 ) -> Result<Option<support_dm_choices::Model>, DbErr> {
 	SupportDmChoices::find()
 		.filter(support_dm_choices::Column::ContactId.eq(contact_id))
-		.filter(support_dm_choices::Column::Slot.eq(slot))
 		.filter(support_dm_choices::Column::Outcome.is_null())
 		.one(db)
 		.await
@@ -103,10 +96,9 @@ pub(super) async fn hold(
 	db: &impl ConnectionTrait,
 	context: &Context<'_>,
 	ticket: &support_tickets::Model,
-	slot: i16,
 	message: ContactMessage<'_>
 ) -> Result<Held, DbErr> {
-	let existing = waiting_for(db, context.contact.id, slot).await?;
+	let existing = waiting_for(db, context.contact.id).await?;
 	let asked = existing.is_none();
 	let choice = match existing {
 		Some(choice) => choice,
@@ -115,9 +107,7 @@ pub(super) async fn hold(
 				id: Set(Uuid::now_v7()),
 				ticket_id: Set(ticket.id),
 				contact_id: Set(context.contact.id),
-				slot: Set(slot),
 				created_at: Set(Utc::now().fixed_offset()),
-				source: Set(SupportChoiceSource::Dm),
 				..Default::default()
 			})
 			.exec_with_returning(db)
@@ -130,17 +120,17 @@ pub(super) async fn hold(
 		channel: Some(message.channel),
 		content: message.content,
 		discord_message_id: message.discord_message_id.clone(),
-		discord_slot: message.discord_slot,
 		awaiting_choice: true,
 		choice_id: Some(choice.id),
 		..Default::default()
 	})
 	.await?;
 	if asked && let Some(discord_user_id) = context.contact.discord_user_id.as_deref() {
-		discord::say(db, context.cipher, slot, discord_user_id, Say {
+		discord::say(db, context.cipher, discord_user_id, Say {
 			ticket_id: Some(ticket.id),
 			message_id: None,
 			content: &copy::choice_question(ticket.number, &ticket.subject),
+			card: Card::system(),
 			components: deliveries::rows(vec![
 				deliveries::button(
 					PRIMARY,
@@ -167,8 +157,7 @@ pub(super) async fn decide_as_new(
 	db: &impl ConnectionTrait,
 	context: &Context<'_>,
 	choice: support_dm_choices::Model,
-	outcome: SupportChoiceOutcome,
-	orphans: &mut Vec<Uuid>
+	outcome: SupportChoiceOutcome
 ) -> SupportResult<Decided> {
 	let refusal = limits::check_new_ticket(
 		db,
@@ -183,7 +172,6 @@ pub(super) async fn decide_as_new(
 	)
 	.await?;
 	if let Some(refusal) = refusal {
-		let slot = choice.slot;
 		let dropped_keys = tickets::awaiting_file_keys(db, choice.id).await?;
 		sweepers::queue_purges(db, &dropped_keys).await?;
 		follow_queued(db, &choice, None).await?;
@@ -202,14 +190,8 @@ pub(super) async fn decide_as_new(
 					refusal.game_text(context.settings),
 				_ => refusal.discord_text(context.settings)
 			};
-			discord::say(
-				db,
-				context.cipher,
-				slot,
-				discord_user_id,
-				Say::text(None, &text)
-			)
-			.await?;
+			discord::say(db, context.cipher, discord_user_id, Say::text(None, &text))
+				.await?;
 		}
 		return Ok(Decided::Refused(Box::new(Refused {
 			refusal,
@@ -236,13 +218,6 @@ pub(super) async fn decide_as_new(
 		None => 0
 	};
 
-	let taken = tickets::take_slot(db, context.contact.id, None).await?;
-	orphans.extend(
-		taken
-			.orphaned_choices
-			.into_iter()
-			.filter(|id| *id != choice.id)
-	);
 	let ticket = tickets::insert(db, NewTicket {
 		contact_id: context.contact.id,
 		source: SupportChannel::Discord,
@@ -252,8 +227,7 @@ pub(super) async fn decide_as_new(
 		client_info: None,
 		project_ids: Vec::new(),
 		previous_ticket_id: None,
-		idempotency_key: None,
-		slot: taken.slot
+		idempotency_key: None
 	})
 	.await?;
 	let plan = assign::plan_new(db, context.agent, &ticket).await?;
@@ -307,9 +281,6 @@ pub(super) async fn decide_as_new(
 	if let (Some(user), Some(last)) = (context.user, moved.last()) {
 		messages::mark_read(db, ticket.id, user.id, last.id).await?;
 	}
-	if taken.displaced.is_some() {
-		discord::slot_switch(db, context.cipher, context.contact, &ticket).await?;
-	}
 	if discord::send_welcome(
 		db,
 		context.cipher,
@@ -345,11 +316,7 @@ pub(super) async fn decide_as_new(
 	let mut rows = vec![welcome];
 	rows.extend(moved);
 	rows.extend(greeting);
-	Ok(Decided::Opened(Box::new(Opened {
-		ticket,
-		rows,
-		displaced: taken.displaced
-	})))
+	Ok(Decided::Opened(Box::new(Opened { ticket, rows })))
 }
 
 async fn follow_queued(
@@ -361,7 +328,6 @@ async fn follow_queued(
 		.filter(support_queued_messages::Column::ContactId.eq(choice.contact_id))
 		.filter(support_queued_messages::Column::TicketId.eq(choice.ticket_id))
 		.filter(support_queued_messages::Column::Channel.eq(SupportChannel::Discord))
-		.filter(support_queued_messages::Column::DiscordSlot.eq(choice.slot))
 		.filter(support_queued_messages::Column::DeletedAt.is_null());
 	match result_ticket_id {
 		Some(ticket_id) => update.col_expr(
@@ -395,21 +361,8 @@ pub(super) async fn settle(
 		if choice.contact_id != context.contact.id {
 			continue;
 		}
-		match decide_as_new(
-			db,
-			context,
-			choice,
-			SupportChoiceOutcome::ClosedNew,
-			&mut orphans
-		)
-		.await?
-		{
-			Decided::Opened(opened) => {
-				if let Some(displaced) = &opened.displaced {
-					settled.closed.push(displaced.clone());
-				}
-				settled.opened.push(*opened);
-			}
+		match decide_as_new(db, context, choice, SupportChoiceOutcome::ClosedNew).await? {
+			Decided::Opened(opened) => settled.opened.push(*opened),
 			Decided::Refused(refused) => settled.dropped_keys.extend(refused.dropped_keys)
 		}
 	}
@@ -431,8 +384,7 @@ pub(super) async fn press(
 	context: &Context<'_>,
 	choice_id: Uuid,
 	discord_user_id: &str,
-	same: bool,
-	orphans: &mut Vec<Uuid>
+	same: bool
 ) -> SupportResult<Press> {
 	let choice = SupportDmChoices::find_by_id(choice_id).one(db).await?;
 	let Some(choice) = choice.filter(|choice| {
@@ -448,8 +400,7 @@ pub(super) async fn press(
 	}
 	if !same {
 		return Ok(Press::New(
-			decide_as_new(db, context, choice, SupportChoiceOutcome::New, orphans)
-				.await?
+			decide_as_new(db, context, choice, SupportChoiceOutcome::New).await?
 		));
 	}
 	let Some(ticket) = tickets::by_id(db, choice.ticket_id).await? else {
@@ -616,111 +567,6 @@ pub(super) async fn expired(
 		.order_by_asc(support_dm_choices::Column::CreatedAt)
 		.all(db)
 		.await
-}
-
-fn unused_panel(contact_id: Uuid, slot: i16) -> Condition {
-	Condition::all()
-		.add(support_dm_choices::Column::ContactId.eq(contact_id))
-		.add(support_dm_choices::Column::Slot.eq(slot))
-		.add(support_dm_choices::Column::Source.eq(SupportChoiceSource::Panel))
-		.add(support_dm_choices::Column::ResultTicketId.is_null())
-		.add(support_dm_choices::Column::Refusal.is_null())
-}
-
-pub(super) async fn live_panel(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16,
-	ticket_id: Uuid
-) -> Result<Option<support_dm_choices::Model>, DbErr> {
-	let since = Utc::now() - TimeDelta::hours(PANEL_WINDOW_HOURS);
-	SupportDmChoices::find()
-		.filter(unused_panel(contact_id, slot))
-		.filter(support_dm_choices::Column::TicketId.eq(ticket_id))
-		.filter(support_dm_choices::Column::DecidedAt.gt(since.fixed_offset()))
-		.one(db)
-		.await
-}
-
-pub(super) async fn write_panel(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16,
-	ticket_id: Uuid
-) -> Result<(), DbErr> {
-	let now = Utc::now().fixed_offset();
-	match SupportDmChoices::find()
-		.filter(unused_panel(contact_id, slot))
-		.one(db)
-		.await?
-	{
-		Some(row) => {
-			let mut active: support_dm_choices::ActiveModel = row.into();
-			active.ticket_id = Set(ticket_id);
-			active.decided_at = Set(Some(now));
-			active.update(db).await?;
-		}
-		None => {
-			SupportDmChoices::insert(support_dm_choices::ActiveModel {
-				id: Set(Uuid::now_v7()),
-				ticket_id: Set(ticket_id),
-				contact_id: Set(contact_id),
-				slot: Set(slot),
-				created_at: Set(now),
-				outcome: Set(Some(SupportChoiceOutcome::New)),
-				decided_at: Set(Some(now)),
-				source: Set(SupportChoiceSource::Panel),
-				..Default::default()
-			})
-			.exec_without_returning(db)
-			.await?;
-		}
-	}
-	Ok(())
-}
-
-pub(super) async fn drop_panel(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16
-) -> Result<(), DbErr> {
-	SupportDmChoices::delete_many()
-		.filter(unused_panel(contact_id, slot))
-		.exec(db)
-		.await?;
-	Ok(())
-}
-
-pub(super) async fn refuse_panel(
-	db: &impl ConnectionTrait,
-	panel: support_dm_choices::Model,
-	code: &str
-) -> Result<(), DbErr> {
-	let mut active: support_dm_choices::ActiveModel = panel.into();
-	active.refusal = Set(Some(code.to_owned()));
-	active.update(db).await?;
-	Ok(())
-}
-
-pub(super) async fn hold_for_panel(
-	db: &impl ConnectionTrait,
-	context: &Context<'_>,
-	panel: &support_dm_choices::Model,
-	message: ContactMessage<'_>
-) -> Result<support_messages::Model, DbErr> {
-	messages::insert(db, context.cipher, NewMessage {
-		ticket_id: panel.ticket_id,
-		author_kind: Some(SupportAuthorKind::Contact),
-		author_user_id: message.author_user_id,
-		channel: Some(message.channel),
-		content: message.content,
-		discord_message_id: message.discord_message_id.clone(),
-		discord_slot: message.discord_slot,
-		awaiting_choice: true,
-		choice_id: Some(panel.id),
-		..Default::default()
-	})
-	.await
 }
 
 pub(super) async fn set_prompt(

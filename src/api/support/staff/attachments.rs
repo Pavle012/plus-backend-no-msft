@@ -11,7 +11,6 @@ use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAttachmentStorage, SupportDeliveryKind},
 	support_attachments,
-	support_contacts,
 	support_tickets
 };
 use s3::error::S3Error;
@@ -239,16 +238,6 @@ async fn mark_gone(
 	Ok(())
 }
 
-fn slot_of(
-	contact: &support_contacts::Model,
-	channel_id: &str,
-	fallback: Option<i16>
-) -> Option<i16> {
-	(1..=3)
-		.find(|slot| contacts::dm_channel(contact, *slot).as_deref() == Some(channel_id))
-		.or(fallback)
-}
-
 async fn refresh(
 	state: &ApiState,
 	ticket: &support_tickets::Model,
@@ -267,14 +256,11 @@ async fn refresh(
 	let contact = contacts::by_id(&state.database, ticket.contact_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
-	let slot =
-		slot_of(&contact, channel_id, ticket.slot).ok_or(SupportError::BotOffline)?;
 	let delivery_id = Uuid::now_v7();
 	let ack = hub.expect_ack(delivery_id);
 	deliveries::enqueue_with_id(
 		&state.database,
 		delivery_id,
-		slot,
 		contact.discord_user_id.as_deref(),
 		SupportDeliveryKind::Refresh,
 		json!({ "dm_channel_id": channel_id, "discord_message_id": discord_message_id }),

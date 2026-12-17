@@ -15,7 +15,6 @@ pub struct Model {
 	#[sea_orm(unique)]
 	pub number: i64,
 	pub contact_id: Uuid,
-	pub slot: Option<i16>,
 	pub status: SupportTicketStatus,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub category: Option<String>,

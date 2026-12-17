@@ -500,8 +500,7 @@ async fn views(
 			let ticket = tickets.get(&build.ticket_id);
 			let player = ticket.and_then(|ticket| players.get(&ticket.contact_id));
 			let ask_channel = ticket.filter(|_| build.sent_at.is_some()).map(|ticket| {
-				if ticket.slot.is_some()
-					&& player.is_some_and(|contact| contact.discord_user_id.is_some())
+				if player.is_some_and(|contact| contact.discord_user_id.is_some())
 				{
 					AskChannel::Discord
 				} else if ticket.source == SupportChannel::Ingame {

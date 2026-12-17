@@ -75,7 +75,9 @@ pub(super) struct AgentReply {
 	turn_id: Uuid,
 	content: String,
 	macro_id: Option<Uuid>,
-	article_id: Option<Uuid>
+	article_id: Option<Uuid>,
+	#[serde(default)]
+	offers_fix: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -105,7 +107,10 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 it's sent; `422 stale_article` when the article is older than the fresh \
 			 cutoff. Without `article_id`, a `macro_id` whose Knowledgebase link points \
 			 at a fresh article attaches that article. `{{player}}` in `content` becomes \
-			 the player's name."
+			 the player's name. `offers_fix` marks a reply that gives the player a fix \
+			 or a step that should solve the problem; on Discord it carries the It's \
+			 fixed and I fixed it myself buttons. Leave it false for questions and \
+			 requests."
 		)
 		.tag("support-agent")
 }
@@ -336,6 +341,7 @@ pub(super) async fn reply(
 		macro_id: body.macro_id,
 		article_id,
 		agent_run_id: Some(caller.run_id),
+		offers_fix: body.offers_fix,
 		..Default::default()
 	};
 
@@ -421,12 +427,13 @@ pub(super) async fn reply(
 			let sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
-				header: None,
+				card: None,
 				content,
 				macro_id: body.macro_id,
 				article_id,
 				agent_run_id: Some(caller.run_id),
-				keep_status: false
+				keep_status: false,
+				offers_fix: body.offers_fix
 			})
 			.await?;
 			txn.commit().await?;

@@ -221,9 +221,9 @@ async fn with_name(
 
 pub(super) fn server_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSupportDiscordServer")
-		.summary("The channels and roles Support 1 last reported")
+		.summary("The channels and roles the support bot last reported")
 		.description(
-			"For the channel and role pickers. `503 bot_offline` until Support 1 has \
+			"For the channel and role pickers. `503 bot_offline` until the support bot has \
 			 reported since the backend started. Requires `VIEW_SUPPORT` or \
 			 `MANAGE_SUPPORT`."
 		)
@@ -248,7 +248,7 @@ pub(super) fn get_panel_doc(op: TransformOperation) -> TransformOperation {
 		.summary("The #support panel")
 		.description(
 			"Before the first post it answers the default content with the other fields \
-			 null. `message_url` is null while Support 1 hasn't reported the server's \
+			 null. `message_url` is null while the support bot hasn't reported the server's \
 			 ID. Requires `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
 		)
 		.tag("support")
@@ -291,7 +291,7 @@ pub(super) fn post_panel_doc(op: TransformOperation) -> TransformOperation {
 	op.id("postSupportPanel")
 		.summary("Post the #support panel, or post it again")
 		.description(
-			"Support 1 posts the embed and its **Open a ticket** button, and a re-post \
+			"The support bot posts the embed and its **Open a ticket** button, and a re-post \
 			 removes the old message once the new one is up. The emoji goes before each \
 			 field name and on the button. `422 bad_panel` when the content is over \
 			 Discord's embed limits. Waits up to 10 seconds for the bot: `503 \
@@ -385,7 +385,7 @@ pub(super) fn put_pointer_doc(op: TransformOperation) -> TransformOperation {
 			"Replaces the mode, channels, skip roles, staff roles, log-upload bots and \
 			 cooldown. `422 bad_channel` names a channel that can't be used: the \
 			 panel's channel, or one @everyone can't view. Every changed key writes a \
-			 settings history row, and Support 1 is told to fetch the config again. \
+			 settings history row, and the support bot is told to fetch the config again. \
 			 Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")

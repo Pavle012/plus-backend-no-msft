@@ -33,7 +33,7 @@ use sea_orm::{
 	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::{
@@ -41,7 +41,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		bridge::{BotReply, BridgeToken, announce_opened, announce_settled},
+		bridge::{BotReply, BridgeToken, announce_opened},
 		choices::{self, Decided},
 		contacts::{self, DiscordContact},
 		copy,
@@ -54,11 +54,8 @@ use crate::api::{
 		outage,
 		panel,
 		pointer::{self, NewExample},
-		rules,
 		settings::SupportSettings,
-		slots,
-		stream::{AckOutcome, AckWaiter, FORBIDDEN},
-		tickets
+		stream::{AckOutcome, AckWaiter, FORBIDDEN}
 	}
 };
 
@@ -147,7 +144,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			op.id("supportBridgeServerInteraction")
 				.summary("A button press in the Polyfrost server")
 				.description(
-					"Support 1's server buttons: the panel's **Open a ticket** \
+					"The support bot's server buttons: the panel's **Open a ticket** \
 					 (`panel_open`), a pointer reply's **Open a ticket** \
 					 (`pointer_open:{pointer_id}:{author_id}`) and **Not a question** \
 					 (`pointer_no:{pointer_id}:{author_id}`), and **Link Minecraft \
@@ -256,7 +253,7 @@ async fn link_press(
 			copy::ALREADY_LINKED
 		)));
 	}
-	let url = link::discord_link_url(&state.support_runtime, discord_user_id, None).await;
+	let url = link::discord_link_url(&state.support_runtime, discord_user_id).await;
 	Ok(ServerInteractionResult::say(BotReply {
 		content: Some(copy::LINK_BUTTON_PROMPT.to_owned()),
 		components: Some(json!([{
@@ -287,14 +284,12 @@ fn refusal_reply(
 
 async fn first_delivery(
 	db: &impl ConnectionTrait,
-	slot: i16,
 	discord_user_id: &str,
 	since: DateTime<FixedOffset>
 ) -> Result<Option<Uuid>, DbErr> {
 	SupportDeliveries::find()
 		.select_only()
 		.column(support_deliveries::Column::Id)
-		.filter(support_deliveries::Column::Slot.eq(slot))
 		.filter(support_deliveries::Column::DiscordUserId.eq(discord_user_id))
 		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
 		.filter(support_deliveries::Column::CreatedAt.gte(since))
@@ -315,14 +310,12 @@ async fn delivered(waiter: Option<AckWaiter<'_>>) -> bool {
 	)
 }
 
-fn dm_answer(slot: i16, reached: bool) -> Json<ServerInteractionResult> {
-	ServerInteractionResult::say(BotReply::text(
-		if reached {
-			copy::check_dms(slot)
-		} else {
-			copy::CANNOT_DM_PRESS.to_owned()
-		}
-	))
+fn dm_answer(reached: bool) -> Json<ServerInteractionResult> {
+	ServerInteractionResult::say(BotReply::text(if reached {
+		copy::CHECK_DMS
+	} else {
+		copy::CANNOT_DM_PRESS
+	}))
 }
 
 async fn open(
@@ -351,41 +344,24 @@ async fn open(
 				.map(|joined| joined.with_timezone(&Utc))
 		})
 	};
-	let occupied = slots::occupied(&txn, contact.id).await?;
-	let pick = slots::choose(&occupied, None);
-	let follow_up = match pick.slot {
-		Some(slot) if pick.displaced.is_none() =>
-			tickets::last_closed_in_slot(&txn, contact.id, slot)
-				.await?
-				.is_some(),
-		_ => false
-	};
 	let refusal = limits::check_new_ticket(
 		&txn,
 		settings,
 		&contact,
 		user.as_ref(),
 		NewTicketCheck {
-			follow_up,
+			follow_up: false,
 			open_cap: true,
 			alt: Some(alt)
 		}
 	)
 	.await?;
-	let slot = match (refusal, pick.slot) {
-		(Some(refusal), _) => {
-			txn.commit().await?;
-			return Ok(refusal_reply(&refusal, settings, discord_user_id));
-		}
-		(None, None) => {
-			txn.commit().await?;
-			let open = Refusal::OpenTickets(occupied.into_values().collect());
-			return Ok(refusal_reply(&open, settings, discord_user_id));
-		}
-		(None, Some(slot)) => slot
-	};
+	if let Some(refusal) = refusal {
+		txn.commit().await?;
+		return Ok(refusal_reply(&refusal, settings, discord_user_id));
+	}
 
-	if let Some(choice) = choices::waiting_for(&txn, contact.id, slot).await? {
+	if let Some(choice) = choices::waiting_for(&txn, contact.id).await? {
 		let context = Context {
 			cipher,
 			settings,
@@ -395,31 +371,18 @@ async fn open(
 			alt: Some(alt)
 		};
 		let since = Utc::now().fixed_offset();
-		let mut orphans = Vec::new();
-		let decided = choices::decide_as_new(
-			&txn,
-			&context,
-			choice,
-			SupportChoiceOutcome::New,
-			&mut orphans
-		)
-		.await?;
-		let settled = choices::settle(&txn, &context, orphans).await?;
-		let first = first_delivery(&txn, slot, discord_user_id, since).await?;
+		let decided =
+			choices::decide_as_new(&txn, &context, choice, SupportChoiceOutcome::New)
+				.await?;
+		let first = first_delivery(&txn, discord_user_id, since).await?;
 		let waiter = first.map(|id| hub.expect_ack(id));
 		txn.commit().await?;
 		hub.wake();
-		choices::delete_dropped(state, &settled.dropped_keys).await;
-		state.support_runtime.staff_events().settled(&settled);
-		rules::spawn_for_settled(state, &settled);
-		if let Some(user) = &user {
-			announce_settled(state, user, &settled).await;
-		}
 		return match decided {
 			Decided::Opened(opened) => {
 				announce_opened(state, user.as_ref(), *opened, body.locale.as_deref())
 					.await?;
-				Ok(dm_answer(slot, delivered(waiter).await))
+				Ok(dm_answer(delivered(waiter).await))
 			}
 			Decided::Refused(refused) => {
 				choices::delete_dropped(state, &refused.dropped_keys).await;
@@ -428,12 +391,7 @@ async fn open(
 		};
 	}
 
-	let greeted = contact
-		.panel_greeting
-		.as_ref()
-		.and_then(|greeting| greeting.get("slot"))
-		.and_then(Value::as_i64)
-		== Some(i64::from(slot));
+	let greeted = contact.panel_greeting.is_some();
 	let mut greeting = None;
 	if !greeted {
 		let outage = outage::current(&txn).await?;
@@ -441,7 +399,7 @@ async fn open(
 			Some(outage) => outage.before(copy::PANEL_GREETING),
 			None => copy::PANEL_GREETING.to_owned()
 		};
-		let delivery_id = discord::say(&txn, cipher, slot, discord_user_id, Say {
+		let delivery_id = discord::say(&txn, cipher, discord_user_id, Say {
 			components: outage
 				.map(|outage| outage.with_rows(json!([])))
 				.unwrap_or_else(|| json!([])),
@@ -452,7 +410,6 @@ async fn open(
 			.col_expr(
 				support_contacts::Column::PanelGreeting,
 				Expr::value(json!({
-					"slot": slot,
 					"delivery_id": delivery_id,
 					"source": source,
 					"at": Utc::now(),
@@ -463,17 +420,18 @@ async fn open(
 			.await?;
 		greeting = Some(delivery_id);
 	}
-	if let Some(displaced) = &pick.displaced {
-		choices::write_panel(&txn, contact.id, slot, displaced.id).await?;
-	}
+	SupportContacts::update_many()
+		.col_expr(
+			support_contacts::Column::NewTicketAt,
+			Expr::value(Utc::now().fixed_offset())
+		)
+		.filter(support_contacts::Column::Id.eq(contact.id))
+		.exec(&txn)
+		.await?;
 	let waiter = greeting.map(|id| hub.expect_ack(id));
 	txn.commit().await?;
 	hub.wake();
-	let reached = delivered(waiter).await;
-	if !reached {
-		choices::drop_panel(&state.database, contact.id, slot).await?;
-	}
-	Ok(dm_answer(slot, reached))
+	Ok(dm_answer(delivered(waiter).await))
 }
 
 async fn not_a_question(

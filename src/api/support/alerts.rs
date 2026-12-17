@@ -75,7 +75,6 @@ const ISSUE_CANDIDATE_LINKS: usize = 5;
 const ISSUE_CANDIDATE_WINDOW: TimeDelta = TimeDelta::hours(24);
 const ISSUE_SOURCE: &str = "issue";
 const DOWN_AFTER: TimeDelta = TimeDelta::minutes(2);
-const SLOTS: [i16; 3] = [1, 2, 3];
 pub(super) const FEED_UPSERT: &str = "feed_upsert";
 pub(super) const FEED_REMOVE: &str = "feed_remove";
 
@@ -349,27 +348,26 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Target {
 	Service,
-	Bot(i16)
+	Bot
 }
 
 impl Target {
 	fn all() -> impl Iterator<Item = Self> {
-		[Self::Service].into_iter().chain(SLOTS.map(Self::Bot))
+		[Self::Service, Self::Bot].into_iter()
 	}
 
 	fn kind(self) -> &'static str {
 		match self {
 			Self::Service => BOT_SERVICE_DOWN,
-			Self::Bot(_) => BOT_GATEWAY_DOWN
+			Self::Bot => BOT_GATEWAY_DOWN
 		}
 	}
 
 	fn data(self, since: DateTime<Utc>) -> Value {
 		match self {
 			Self::Service => json!({ "down_since": since }),
-			Self::Bot(slot) => json!({
-				"slot": slot,
-				"bot": bot_name(slot),
+			Self::Bot => json!({
+				"bot": BOT_NAME,
 				"down_since": since,
 			})
 		}
@@ -378,19 +376,13 @@ impl Target {
 	fn of(alert: &support_alerts::Model) -> Option<Self> {
 		match alert.kind.as_str() {
 			BOT_SERVICE_DOWN => Some(Self::Service),
-			BOT_GATEWAY_DOWN => alert
-				.data
-				.get("slot")
-				.and_then(Value::as_i64)
-				.and_then(|slot| i16::try_from(slot).ok())
-				.filter(|slot| SLOTS.contains(slot))
-				.map(Self::Bot),
+			BOT_GATEWAY_DOWN => Some(Self::Bot),
 			_ => None
 		}
 	}
 }
 
-fn bot_name(slot: i16) -> String { format!("Polyfrost Support {slot}") }
+const BOT_NAME: &str = "Polyfrost Support";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Health {
@@ -402,25 +394,19 @@ enum Health {
 fn health(
 	target: Target,
 	service: Presence,
-	bots: &[Presence; 3],
+	bot: Presence,
 	known_bot: bool,
 	started: DateTime<Utc>
 ) -> Health {
 	if !service.connected {
 		return match target {
 			Target::Service => Health::Down(service.since.unwrap_or(started)),
-			Target::Bot(_) => Health::Unknown
+			Target::Bot => Health::Unknown
 		};
 	}
-	let Target::Bot(slot) = target else {
+	if target == Target::Service {
 		return Health::Up;
-	};
-	let Some(bot) = usize::try_from(slot - 1)
-		.ok()
-		.and_then(|index| bots.get(index))
-	else {
-		return Health::Unknown;
-	};
+	}
 	match (bot.connected, bot.since) {
 		(true, _) => Health::Up,
 		(false, Some(since)) => Health::Down(since),
@@ -507,14 +493,14 @@ pub(in crate::api) fn spawn_alert_watcher(state: ApiState) {
 			let Some(open) = open.as_mut() else { continue };
 			let hub = runtime.stream();
 			let service = hub.service();
-			let bots = hub.bots();
+			let bot = hub.bot();
 			let now = Utc::now();
 			for target in Target::all() {
 				let known_bot = match target {
-					Target::Bot(slot) => runtime.bot_user_id(slot).is_some(),
+					Target::Bot => runtime.bot_user_id().is_some(),
 					Target::Service => false
 				};
-				let health = health(target, service, &bots, known_bot, started);
+				let health = health(target, service, bot, known_bot, started);
 				if let Err(error) = apply(&state, open, target, health, now).await {
 					tracing::warn!(%error, kind = target.kind(), "unable to update a support alert");
 				}
@@ -539,13 +525,13 @@ mod tests {
 
 	#[test]
 	fn the_service_alert_waits_two_minutes() {
-		let bots = [presence(true, Some(5)); 3];
+		let bot = presence(true, Some(5));
 		let started = Utc::now() - TimeDelta::minutes(10);
 		let now = Utc::now();
 		let short = health(
 			Target::Service,
 			presence(false, Some(1)),
-			&bots,
+			bot,
 			false,
 			started
 		);
@@ -553,7 +539,7 @@ mod tests {
 		let long = health(
 			Target::Service,
 			presence(false, Some(3)),
-			&bots,
+			bot,
 			false,
 			started
 		);
@@ -561,7 +547,7 @@ mod tests {
 		let never = health(
 			Target::Service,
 			presence(false, None),
-			&bots,
+			bot,
 			false,
 			started
 		);
@@ -570,7 +556,7 @@ mod tests {
 			health(
 				Target::Service,
 				presence(true, Some(3)),
-				&bots,
+				bot,
 				false,
 				started
 			),
@@ -582,31 +568,24 @@ mod tests {
 	fn bot_alerts_need_a_connected_service() {
 		let started = Utc::now() - TimeDelta::minutes(10);
 		let now = Utc::now();
-		let bots = [
-			presence(false, Some(3)),
-			presence(true, Some(3)),
-			presence(false, None)
-		];
+		let down = presence(false, Some(3));
+		let up = presence(true, Some(3));
+		let never = presence(false, None);
 		let service = presence(true, Some(5));
 		assert!(
-			should_raise(health(Target::Bot(1), service, &bots, true, started), now)
-				.is_some()
+			should_raise(health(Target::Bot, service, down, true, started), now).is_some()
 		);
-		assert_eq!(
-			health(Target::Bot(2), service, &bots, true, started),
-			Health::Up
-		);
+		assert_eq!(health(Target::Bot, service, up, true, started), Health::Up);
 		assert!(
-			should_raise(health(Target::Bot(3), service, &bots, true, started), now)
-				.is_some()
+			should_raise(health(Target::Bot, service, never, true, started), now).is_some()
 		);
 		assert_eq!(
-			health(Target::Bot(3), service, &bots, false, started),
+			health(Target::Bot, service, never, false, started),
 			Health::Unknown
 		);
 		let offline = presence(false, Some(5));
 		assert_eq!(
-			health(Target::Bot(1), offline, &bots, true, started),
+			health(Target::Bot, offline, down, true, started),
 			Health::Unknown
 		);
 	}

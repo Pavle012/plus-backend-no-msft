@@ -9,6 +9,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_attachments,
+	support_contacts,
 	support_dm_choices,
 	support_messages,
 	support_screenings,
@@ -48,7 +49,6 @@ use crate::{
 		projects,
 		screening,
 		settings::{AgentMode, SupportAgentSettings, SupportSettings},
-		slots,
 		solve_check,
 		sweepers
 	},
@@ -70,8 +70,7 @@ pub(super) struct NewTicket {
 	pub(super) client_info: Option<Value>,
 	pub(super) project_ids: Vec<Uuid>,
 	pub(super) previous_ticket_id: Option<Uuid>,
-	pub(super) idempotency_key: Option<String>,
-	pub(super) slot: Option<i16>
+	pub(super) idempotency_key: Option<String>
 }
 
 pub(super) async fn insert(
@@ -79,10 +78,9 @@ pub(super) async fn insert(
 	ticket: NewTicket
 ) -> Result<support_tickets::Model, DbErr> {
 	let now = Utc::now().fixed_offset();
-	SupportTickets::insert(support_tickets::ActiveModel {
+	let inserted = SupportTickets::insert(support_tickets::ActiveModel {
 		id: Set(Uuid::now_v7()),
 		contact_id: Set(ticket.contact_id),
-		slot: Set(ticket.slot),
 		status: Set(SupportTicketStatus::Open),
 		category: Set(ticket.category),
 		subject: Set(ticket.subject),
@@ -101,7 +99,20 @@ pub(super) async fn insert(
 		..Default::default()
 	})
 	.exec_with_returning(db)
-	.await
+	.await?;
+	SupportContacts::update_many()
+		.col_expr(
+			support_contacts::Column::ActiveTicketId,
+			Expr::value(Option::<Uuid>::None)
+		)
+		.col_expr(
+			support_contacts::Column::NewTicketAt,
+			Expr::value(Option::<DateTime<Utc>>::None)
+		)
+		.filter(support_contacts::Column::Id.eq(inserted.contact_id))
+		.exec(db)
+		.await?;
+	Ok(inserted)
 }
 
 pub(super) async fn by_id(
@@ -165,70 +176,16 @@ pub(super) async fn created_since(
 		.await
 }
 
-pub(super) async fn in_slot(
+pub(super) async fn last_closed(
 	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16
+	contact_id: Uuid
 ) -> Result<Option<support_tickets::Model>, DbErr> {
 	SupportTickets::find()
 		.filter(support_tickets::Column::ContactId.eq(contact_id))
-		.filter(support_tickets::Column::Slot.eq(slot))
-		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
-		.one(db)
-		.await
-}
-
-pub(super) async fn last_closed_in_slot(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16
-) -> Result<Option<support_tickets::Model>, DbErr> {
-	SupportTickets::find()
-		.filter(support_tickets::Column::ContactId.eq(contact_id))
-		.filter(support_tickets::Column::Slot.eq(slot))
 		.filter(support_tickets::Column::Status.eq(SupportTicketStatus::Closed))
 		.order_by_desc(support_tickets::Column::ClosedAt)
 		.one(db)
 		.await
-}
-
-pub(super) struct SlotTaken {
-	pub(super) slot: Option<i16>,
-	pub(super) displaced: Option<support_tickets::Model>,
-	pub(super) orphaned_choices: Vec<Uuid>
-}
-
-pub(super) const SPLIT: &str = "split";
-
-pub(super) async fn take_slot(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	preferred: Option<i16>
-) -> Result<SlotTaken, DbErr> {
-	take_slot_by(db, contact_id, preferred, None).await
-}
-
-pub(super) async fn take_slot_by(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	preferred: Option<i16>,
-	by: Option<&str>
-) -> Result<SlotTaken, DbErr> {
-	let pick = slots::pick(db, contact_id, preferred).await?;
-	let mut orphaned_choices = Vec::new();
-	let displaced = match pick.displaced {
-		Some(ticket) => {
-			let (closed, choices) = close_by(db, ticket, None, "slot_taken", by).await?;
-			orphaned_choices = choices;
-			Some(closed)
-		}
-		None => None
-	};
-	Ok(SlotTaken {
-		slot: pick.slot,
-		displaced,
-		orphaned_choices
-	})
 }
 
 pub(super) async fn waiting_choices(
@@ -248,16 +205,6 @@ pub(super) async fn close(
 	actor: Option<i32>,
 	reason: &str
 ) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
-	close_by(db, ticket, actor, reason, None).await
-}
-
-async fn close_by(
-	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model,
-	actor: Option<i32>,
-	reason: &str,
-	by: Option<&str>
-) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
 	let choices = waiting_choices(db, ticket.id)
 		.await?
 		.into_iter()
@@ -275,12 +222,14 @@ async fn close_by(
 	active.solve_check = Set(None);
 	active.info_gathering_since = Set(None);
 	let closed = active.update(db).await?;
-	let mut data =
-		json!({ "from": previous, "to": SupportTicketStatus::Closed, "reason": reason });
-	if let Some(by) = by {
-		data["by"] = by.into();
-	}
-	events::write(db, closed.id, actor, "status", data).await?;
+	events::write(
+		db,
+		closed.id,
+		actor,
+		"status",
+		json!({ "from": previous, "to": SupportTicketStatus::Closed, "reason": reason })
+	)
+	.await?;
 	Ok((closed, choices))
 }
 
@@ -573,7 +522,6 @@ async fn drop_over_daily(
 	discord::say(
 		db,
 		release.cipher,
-		choice.slot,
 		&discord_user_id,
 		Say::text(Some(ticket_id), &notes.join("\n\n"))
 	)
@@ -767,7 +715,6 @@ pub(super) struct FirstMessage<'a> {
 	pub(super) attachments: usize,
 	pub(super) author_user_id: Option<i32>,
 	pub(super) discord_message_id: Option<String>,
-	pub(super) discord_slot: Option<i16>,
 	pub(super) idempotency_key: Option<String>,
 	pub(super) channel: SupportChannel
 }
@@ -868,7 +815,6 @@ pub(super) async fn write_opening(
 		channel: Some(first.channel),
 		content: first.content,
 		discord_message_id: first.discord_message_id,
-		discord_slot: first.discord_slot,
 		idempotency_key: first.idempotency_key,
 		..Default::default()
 	})

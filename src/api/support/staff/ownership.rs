@@ -494,7 +494,7 @@ pub(super) async fn hand_back(
 			let mut extra = json!({});
 			extra[DISCLOSES] = true.into();
 			Some(
-				discord::say(&txn, cipher, route.slot, &route.discord_user_id, Say {
+				discord::say(&txn, cipher, &route.discord_user_id, Say {
 					message_id: Some(line.id),
 					extra,
 					..Say::text(Some(ticket.id), &text)

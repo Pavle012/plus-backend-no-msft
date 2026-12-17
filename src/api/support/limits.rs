@@ -55,12 +55,7 @@ impl Refusal {
 	pub(super) fn discord_text(&self, settings: &SupportSettings) -> String {
 		match self {
 			Self::Blocked(block) => block.message(&settings.privacy_contact),
-			Self::OpenTickets(open) => copy::open_tickets_press(
-				&open
-					.iter()
-					.filter_map(|ticket| ticket.slot.map(|slot| (ticket.number, slot)))
-					.collect::<Vec<_>>()
-			),
+			Self::OpenTickets(open) => copy::open_tickets_dm(&numbers(open)),
 			Self::NewTicketsPerDay { count, retry_at } =>
 				copy::new_tickets_per_day(*count, &copy::discord_time(*retry_at)),
 			Self::Cooldown { retry_at } => copy::cooldown(&copy::discord_time(*retry_at)),
@@ -72,6 +67,7 @@ impl Refusal {
 	pub(super) fn press_text(&self, settings: &SupportSettings) -> String {
 		match self {
 			Self::AltAccount | Self::AltUnsolved => copy::ALT_PRESS.to_owned(),
+			Self::OpenTickets(open) => copy::open_tickets_press(&numbers(open)),
 			other => other.discord_text(settings)
 		}
 	}
@@ -79,9 +75,7 @@ impl Refusal {
 	pub(super) fn game_text(&self, settings: &SupportSettings) -> String {
 		match self {
 			Self::Blocked(block) => block.message(&settings.privacy_contact),
-			Self::OpenTickets(open) => copy::open_tickets_in_game(
-				&open.iter().map(|ticket| ticket.number).collect::<Vec<_>>()
-			),
+			Self::OpenTickets(open) => copy::open_tickets_in_game(&numbers(open)),
 			Self::NewTicketsPerDay { count, retry_at } =>
 				copy::new_tickets_per_day(*count, &copy::plain_time(*retry_at)),
 			Self::Cooldown { retry_at } => copy::cooldown(&copy::plain_time(*retry_at)),
@@ -100,6 +94,10 @@ impl Refusal {
 			_ => SupportError::refused(code, message, retry_after)
 		}
 	}
+}
+
+fn numbers(tickets: &[support_tickets::Model]) -> Vec<i64> {
+	tickets.iter().map(|ticket| ticket.number).collect()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -191,11 +189,7 @@ async fn cooldown_until(
 		.query_one(Statement::from_sql_and_values(
 			DbBackend::Postgres,
 			LAST_CLOSE,
-			[
-				contact_id.into(),
-				at.fixed_offset().into(),
-				tickets::SPLIT.into()
-			]
+			[contact_id.into(), at.fixed_offset().into()]
 		))
 		.await?;
 	let closed_at = match row {
@@ -210,11 +204,6 @@ async fn cooldown_until(
 
 const LAST_CLOSE: &str = "SELECT t.closed_at FROM support_tickets t
 	WHERE t.contact_id = $1 AND t.closed_at IS NOT NULL AND t.closed_at <= $2
-	AND NOT EXISTS (
-		SELECT 1 FROM support_events e
-		WHERE e.ticket_id = t.id AND e.kind = 'status'
-		AND e.data ->> 'reason' = 'slot_taken' AND e.data ->> 'by' = $3
-	)
 	ORDER BY t.closed_at DESC LIMIT 1";
 
 pub(super) async fn replay(

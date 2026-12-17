@@ -419,7 +419,6 @@ async fn tell_discord(
 	discord::say(
 		db,
 		cipher,
-		route.slot,
 		&route.discord_user_id,
 		Say::text(Some(ticket.id), &content)
 	)
@@ -1095,7 +1094,6 @@ async fn fulfil(
 		author_user_id: Some(player.user.id),
 		channel: player.client.channel(),
 		discord_message_id: None,
-		discord_slot: None,
 		idempotency_key: None,
 		queued_at: None,
 		created_at: None

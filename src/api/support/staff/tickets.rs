@@ -81,7 +81,6 @@ use crate::{
 			requests,
 			rules,
 			screening::REFUSED,
-			slots,
 			snooze::{self, SnoozeRelease},
 			staff::{
 				TicketPath,
@@ -1343,7 +1342,6 @@ pub(super) async fn put(
 	let mut lines = Vec::new();
 	let mut released = Vec::new();
 	let mut orphans = Vec::new();
-	let mut filled = Vec::new();
 	match target {
 		None =>
 			if let Some(resolution) = body.resolution {
@@ -1413,7 +1411,6 @@ pub(super) async fn put(
 				active.resolved_at = Set(Some(now));
 			}
 			ticket = active.update(&txn).await?;
-			filled = slots::fill_freed(&txn, Some(cipher), contact.id).await?;
 			lines.push(
 				messages::system_line(&txn, cipher, ticket.id, copy::CLOSED_LINE).await?
 			);
@@ -1479,9 +1476,6 @@ pub(super) async fn put(
 		.staff_events()
 		.messages(&ticket, released.iter().chain(&lines));
 	runtime.staff_events().settled(&settled);
-	for filled_ticket in &filled {
-		runtime.staff_events().ticket_updated(filled_ticket);
-	}
 	rules::spawn_for_settled(&state, &settled);
 	rules::spawn_for_rows(&state, ticket.id, &released);
 	if let Some(user) = &user {
@@ -1489,9 +1483,6 @@ pub(super) async fn put(
 		rows.extend(lines);
 		announce_messages(&state, user, &ticket, rows).await;
 		announce_ticket(&state, user, &ticket).await;
-		for filled_ticket in &filled {
-			announce_ticket(&state, user, filled_ticket).await;
-		}
 		announce_settled(&state, user, &settled).await;
 	}
 	let summary = summaries(

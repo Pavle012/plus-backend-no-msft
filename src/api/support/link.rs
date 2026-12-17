@@ -1,4 +1,4 @@
-use std::{collections::HashSet, mem, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use aide::{
 	axum::{
@@ -28,6 +28,7 @@ use entities::{
 	support_contacts,
 	support_dm_choices,
 	support_events,
+	support_messages,
 	support_queued_messages,
 	support_regression_cases,
 	support_test_build_installs,
@@ -54,7 +55,7 @@ use sea_orm::{
 	sea_query::{Expr, OnConflict}
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -68,25 +69,20 @@ use crate::{
 			SupportResult,
 			SupportRuntime,
 			alerts,
-			bridge::announce_settled,
 			choices,
 			contacts,
 			copy::{self, LinkPageText},
 			deliveries::{self, Outgoing},
 			events,
-			intake::Context,
 			outcomes,
-			player::{SupportClient, SupportPlayer, announce_ticket},
+			player::{SupportClient, SupportPlayer},
 			realtime::{self, LinkNoticeKind, SupportPacketNotice},
-			rules,
 			settings::SupportSettings,
-			slots,
 			tickets::{self, Release}
 		},
 		v0::websocket::structs::ClientBoundPacket
 	},
-	database::DatabaseUserExt,
-	utils::encryption::MessageCipher
+	database::DatabaseUserExt
 };
 
 const STATE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -102,8 +98,7 @@ const NOT_ME_PAGE: &str = include_str!("pages/not_me.html");
 #[derive(Clone, Debug)]
 pub(in crate::api) enum LinkOrigin {
 	Discord {
-		discord_user_id: String,
-		slot: Option<i16>
+		discord_user_id: String
 	},
 	Game {
 		user_id: i32,
@@ -218,14 +213,12 @@ fn link_url(runtime: &SupportRuntime, link_state: &str) -> String {
 
 pub(in crate::api) async fn discord_link_url(
 	runtime: &SupportRuntime,
-	discord_user_id: &str,
-	slot: Option<i16>
+	discord_user_id: &str
 ) -> String {
 	let link_state = runtime
 		.links()
 		.issue(LinkOrigin::Discord {
-			discord_user_id: discord_user_id.to_owned(),
-			slot
+			discord_user_id: discord_user_id.to_owned()
 		})
 		.await;
 	link_url(runtime, &link_state)
@@ -233,7 +226,7 @@ pub(in crate::api) async fn discord_link_url(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::api) enum DiscordLinkSource {
-	DmButton { slot: Option<i16> },
+	DmButton,
 	Game,
 	AccountSettings,
 	Admin,
@@ -301,8 +294,6 @@ pub(in crate::api) async fn check_discord_link(
 }
 
 struct MergeOutcome {
-	slot_changes: Vec<support_tickets::Model>,
-	orphaned_choices: Vec<Uuid>,
 	contact: support_contacts::Model
 }
 
@@ -322,67 +313,21 @@ async fn merge_discord_contact(
 		Some(orphan) => contacts::lock(db, orphan.id).await?,
 		None => None
 	};
-	let mut slot_changes = Vec::new();
-	let mut orphaned_choices = Vec::new();
 	let mut discord_facts = None;
 
 	if let Some(orphan) = orphan {
 		discord_facts = Some((orphan.discord_username.clone(), orphan.guild_joined_at));
-		let live_of = |contact_id: Uuid| {
-			SupportTickets::find()
-				.filter(support_tickets::Column::ContactId.eq(contact_id))
-				.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
-				.all(db)
-		};
-		let discord_tickets = live_of(orphan.id).await?;
-		let user_tickets = live_of(contact.id).await?;
-
-		let mut solved: Vec<&support_tickets::Model> = discord_tickets
-			.iter()
-			.chain(user_tickets.iter())
-			.filter(|ticket| ticket.status == SupportTicketStatus::Resolved)
-			.collect();
-		solved.sort_by_key(|ticket| (ticket.resolved_at, ticket.created_at));
-		let excess = (discord_tickets.len() + user_tickets.len())
-			.saturating_sub(slots::SLOTS.len());
-		let closing: Vec<Uuid> =
-			solved.iter().take(excess).map(|ticket| ticket.id).collect();
-
-		for ticket in discord_tickets
-			.iter()
-			.chain(user_tickets.iter())
-			.filter(|ticket| closing.contains(&ticket.id))
-		{
-			let (_, choices) =
-				tickets::close(db, ticket.clone(), None, "link_overflow").await?;
-			orphaned_choices.extend(choices);
-		}
-
-		let user_live: Vec<&support_tickets::Model> = user_tickets
-			.iter()
-			.filter(|ticket| !closing.contains(&ticket.id))
-			.collect();
-		SupportTickets::update_many()
-			.col_expr(
-				support_tickets::Column::Slot,
-				Expr::value(Option::<i16>::None)
-			)
-			.filter(
-				support_tickets::Column::Id
-					.is_in(user_live.iter().map(|ticket| ticket.id).collect::<Vec<_>>())
-			)
-			.exec(db)
+		let discord_tickets = SupportTickets::find()
+			.filter(support_tickets::Column::ContactId.eq(orphan.id))
+			.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
+			.all(db)
 			.await?;
-
 		SupportTickets::update_many()
 			.col_expr(support_tickets::Column::ContactId, Expr::value(contact.id))
 			.filter(support_tickets::Column::ContactId.eq(orphan.id))
 			.exec(db)
 			.await?;
-		for ticket in discord_tickets
-			.iter()
-			.filter(|ticket| !closing.contains(&ticket.id))
-		{
+		for ticket in &discord_tickets {
 			events::write(
 				db,
 				ticket.id,
@@ -396,48 +341,20 @@ async fn merge_discord_contact(
 			)
 			.await?;
 		}
-
-		let mut taken: Vec<i16> = discord_tickets
-			.iter()
-			.filter(|ticket| !closing.contains(&ticket.id))
-			.filter_map(|ticket| ticket.slot)
-			.collect();
-		let mut waiting = user_live;
-		waiting.sort_by_key(|ticket| ticket.created_at);
-		for ticket in waiting {
-			let next = slots::SLOTS
-				.iter()
-				.copied()
-				.find(|slot| !taken.contains(slot));
-			if let Some(slot) = next {
-				taken.push(slot);
-			}
-			let mut active: support_tickets::ActiveModel = ticket.clone().into();
-			active.slot = Set(next);
-			let updated = active.update(db).await?;
-			if ticket.slot != next {
-				events::write(
-					db,
-					updated.id,
-					None,
-					"link",
-					json!({ "action": "slot", "from": ticket.slot, "to": next })
-				)
+		if choices::waiting_for(db, contact.id).await?.is_some()
+			&& let Some(choice) = choices::waiting_for(db, orphan.id).await?
+		{
+			SupportMessages::update_many()
+				.col_expr(support_messages::Column::AwaitingChoice, Expr::value(false))
+				.filter(support_messages::Column::ChoiceId.eq(choice.id))
+				.exec(db)
 				.await?;
-				slot_changes.push(updated);
-			}
-		}
-		for ticket in &slot_changes {
-			for choice in tickets::waiting_choices(db, ticket.id).await? {
-				match ticket.slot {
-					Some(slot) => {
-						let mut active: support_dm_choices::ActiveModel = choice.into();
-						active.slot = Set(slot);
-						active.update(db).await?;
-					}
-					None => orphaned_choices.push(choice.id)
-				}
-			}
+			let ticket_id = choice.ticket_id;
+			let mut active: support_dm_choices::ActiveModel = choice.into();
+			active.outcome = Set(Some(SupportChoiceOutcome::Same));
+			active.decided_at = Set(Some(Utc::now().fixed_offset()));
+			active.result_ticket_id = Set(Some(ticket_id));
+			active.update(db).await?;
 		}
 
 		SupportQueuedMessages::update_many()
@@ -479,13 +396,14 @@ async fn merge_discord_contact(
 			.exec(db)
 			.await?;
 
-		let mut channels = match &contact.discord_dm_channels {
-			Value::Object(channels) => channels.clone(),
-			_ => Default::default()
-		};
-		if let Value::Object(source) = &orphan.discord_dm_channels {
-			channels.extend(source.clone());
-		}
+		let dm_channel = orphan
+			.discord_dm_channel_id
+			.clone()
+			.or(contact.discord_dm_channel_id.clone());
+		let switcher = orphan
+			.switcher_delivery_id
+			.or(contact.switcher_delivery_id);
+		let new_ticket_at = orphan.new_ticket_at.max(contact.new_ticket_at);
 		let panel_greeting = orphan
 			.panel_greeting
 			.clone()
@@ -505,7 +423,9 @@ async fn merge_discord_contact(
 		};
 		SupportContacts::delete_by_id(orphan.id).exec(db).await?;
 		let mut active: support_contacts::ActiveModel = contact.into();
-		active.discord_dm_channels = Set(Value::Object(channels));
+		active.discord_dm_channel_id = Set(dm_channel);
+		active.switcher_delivery_id = Set(switcher);
+		active.new_ticket_at = Set(new_ticket_at);
 		active.panel_greeting = Set(panel_greeting);
 		if let Some((until, reason)) = orphan_block {
 			active.blocked_until = Set(Some(until));
@@ -527,39 +447,7 @@ async fn merge_discord_contact(
 		"at": Utc::now().fixed_offset(),
 	})));
 	let contact = active.update(db).await?;
-	Ok(MergeOutcome {
-		slot_changes,
-		orphaned_choices,
-		contact
-	})
-}
-
-async fn slot_switch_lines(
-	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	contact: &support_contacts::Model,
-	changes: &[support_tickets::Model]
-) -> Result<(), DbErr> {
-	let Some(discord_user_id) = contact.discord_user_id.as_deref() else {
-		return Ok(());
-	};
-	for ticket in changes {
-		let Some(slot) = ticket.slot else { continue };
-		if contacts::dm_channel(contact, slot).is_none() {
-			continue;
-		}
-		deliveries::enqueue_message(db, cipher, Outgoing {
-			slot,
-			discord_user_id,
-			ticket_id: Some(ticket.id),
-			message_id: None,
-			content: &copy::slot_switch(ticket.number),
-			components: json!([]),
-			extra: json!({})
-		})
-		.await?;
-	}
-	Ok(())
+	Ok(MergeOutcome { contact })
 }
 
 async fn attach_in_txn(
@@ -569,19 +457,14 @@ async fn attach_in_txn(
 	discord: &DiscordIdentity,
 	source: DiscordLinkSource
 ) -> SupportResult<MergeOutcome> {
-	let mut outcome = merge_discord_contact(db, user, discord).await?;
-	let filled = slots::fill_freed(db, runtime.cipher().ok(), outcome.contact.id).await?;
+	let outcome = merge_discord_contact(db, user, discord).await?;
 	let Ok(cipher) = runtime.cipher() else {
-		outcome.slot_changes.extend(filled);
 		return Ok(outcome);
 	};
-	slot_switch_lines(db, cipher, &outcome.contact, &outcome.slot_changes).await?;
-	outcome.slot_changes.extend(filled);
-	if let DiscordLinkSource::DmButton { slot: Some(slot) } = source
+	if source == DiscordLinkSource::DmButton
 		&& let Some(link) = contacts::discord_link_of(db, user.id).await?
 	{
 		deliveries::enqueue_message(db, cipher, Outgoing {
-			slot,
 			discord_user_id: &discord.id,
 			ticket_id: None,
 			message_id: None,
@@ -605,12 +488,6 @@ async fn announce_link(state: &ApiState, user: &user::Model, outcome: MergeOutco
 		}
 	})
 	.await;
-	for ticket in &outcome.slot_changes {
-		realtime::to_player(state, user.minecraft_uuid, || {
-			realtime::ticket_updated(ticket, 0)
-		})
-		.await;
-	}
 }
 
 pub(in crate::api) async fn link_discord(
@@ -654,38 +531,14 @@ pub(in crate::api) async fn link_discord(
 		}
 		Err(error) => return Err(error.into())
 	}
-	let mut outcome =
+	let outcome =
 		attach_in_txn(&txn, &state.support_runtime, user, discord, source).await?;
-	let mut settled = None;
-	if let Ok(cipher) = state.support_runtime.cipher() {
-		let all = state.settings.get();
-		let context = Context {
-			cipher,
-			settings: &all.support,
-			agent: &all.support_agent,
-			contact: &outcome.contact,
-			user: Some(user),
-			alt: None
-		};
-		let orphans = mem::take(&mut outcome.orphaned_choices);
-		settled = Some(choices::settle(&txn, &context, orphans).await?);
-	}
 	txn.commit().await?;
 	// The link already stands, so a failed grant is only logged.
 	if let Err(error) = grant_link_unlocks(state, LinkProvider::Discord, &[user.id]).await {
 		tracing::warn!(%error, "couldn't grant cosmetics unlocked by linking Discord");
 	}
 	state.support_runtime.stream().wake();
-	let events = state.support_runtime.staff_events();
-	for ticket in &outcome.slot_changes {
-		events.ticket_updated(ticket);
-	}
-	if let Some(settled) = &settled {
-		events.settled(settled);
-		choices::delete_dropped(state, &settled.dropped_keys).await;
-		rules::spawn_for_settled(state, settled);
-		announce_settled(state, user, settled).await;
-	}
 	announce_link(state, user, outcome).await;
 	Ok(())
 }
@@ -767,9 +620,7 @@ async fn announce_unlink(state: &ApiState, user: &user::Model, detached: &Detach
 	if let Some(alert) = &detached.alert {
 		alerts::announce(runtime, alert);
 	}
-	let mut changed = detached.ticket_ids.clone();
-	changed.extend(detached.filled.iter().map(|ticket| ticket.id));
-	changed.extend(detached.discord_filled.iter().map(|ticket| ticket.id));
+	let changed = detached.ticket_ids.clone();
 	if !changed.is_empty() {
 		match SupportTickets::find()
 			.filter(support_tickets::Column::Id.is_in(changed))
@@ -784,9 +635,6 @@ async fn announce_unlink(state: &ApiState, user: &user::Model, detached: &Detach
 				tracing::warn!(error = %error, "couldn't load detached support tickets"),
 		}
 	}
-	for ticket in &detached.filled {
-		announce_ticket(state, user, ticket).await;
-	}
 	let notice = notice_for(state, &detached.contact, user).await;
 	realtime::to_player(state, user.minecraft_uuid, || {
 		ClientBoundPacket::SupportLinkNoticeUpdated {
@@ -799,9 +647,7 @@ async fn announce_unlink(state: &ApiState, user: &user::Model, detached: &Detach
 struct Detached {
 	contact: support_contacts::Model,
 	ticket_ids: Vec<Uuid>,
-	alert: Option<support_alerts::Model>,
-	filled: Vec<support_tickets::Model>,
-	discord_filled: Vec<support_tickets::Model>
+	alert: Option<support_alerts::Model>
 }
 
 async fn from_discord(
@@ -885,16 +731,11 @@ async fn discord_only_contact(
 		}
 		None => None
 	};
-	let mut channels = Map::new();
-	if let Some(Value::Object(own)) = existing
-		.as_ref()
-		.map(|contact| &contact.discord_dm_channels)
-	{
-		channels.extend(own.clone());
-	}
-	if let Value::Object(linked) = &from.discord_dm_channels {
-		channels.extend(linked.clone());
-	}
+	let dm_channel = from.discord_dm_channel_id.clone().or_else(|| {
+		existing
+			.as_ref()
+			.and_then(|contact| contact.discord_dm_channel_id.clone())
+	});
 	let (blocked_until, block_reason) = match (
 		existing.as_ref().and_then(|contact| contact.blocked_until),
 		from.blocked_until
@@ -929,7 +770,7 @@ async fn discord_only_contact(
 	match existing {
 		Some(existing) => {
 			let mut active: support_contacts::ActiveModel = existing.into();
-			active.discord_dm_channels = Set(Value::Object(channels));
+			active.discord_dm_channel_id = Set(dm_channel);
 			active.blocked_until = Set(blocked_until);
 			active.block_reason = Set(block_reason);
 			active.panel_greeting = Set(panel_greeting);
@@ -942,7 +783,7 @@ async fn discord_only_contact(
 				id: Set(Uuid::now_v7()),
 				discord_user_id: Set(Some(discord_user_id.to_owned())),
 				display_name: Set(name.to_owned()),
-				discord_dm_channels: Set(Value::Object(channels)),
+				discord_dm_channel_id: Set(dm_channel),
 				blocked_until: Set(blocked_until),
 				block_reason: Set(block_reason),
 				panel_greeting: Set(panel_greeting),
@@ -977,7 +818,10 @@ async fn detach_in_txn(
 	active.discord_user_id = Set(None);
 	active.discord_username = Set(None);
 	active.guild_joined_at = Set(None);
-	active.discord_dm_channels = Set(json!({}));
+	active.discord_dm_channel_id = Set(None);
+	active.active_ticket_id = Set(None);
+	active.new_ticket_at = Set(None);
+	active.switcher_delivery_id = Set(None);
 	active.panel_greeting = Set(None);
 	active.link_notice = Set(Some(json!({
 		"kind": LinkNoticeKind::Unlinked,
@@ -991,23 +835,9 @@ async fn detach_in_txn(
 		discord_only_contact(db, &discord_user_id, &discord_name, &linked).await?;
 	let orphan_id = discord_contact.id;
 
-	let held = slots::occupied(db, orphan_id).await?;
+	let orphan_waiting = choices::waiting_for(db, orphan_id).await?.is_some();
 	for ticket in &mut detach {
-		let Some(slot) = ticket.slot.filter(|slot| held.contains_key(slot)) else {
-			continue;
-		};
-		let mut active: support_tickets::ActiveModel = ticket.clone().into();
-		active.slot = Set(None);
-		*ticket = active.update(db).await?;
-		events::write(
-			db,
-			ticket.id,
-			None,
-			"link",
-			json!({ "action": "slot", "from": slot, "to": Option::<i16>::None })
-		)
-		.await?;
-		if !tickets::waiting_choices(db, ticket.id).await?.is_empty() {
+		if orphan_waiting && !tickets::waiting_choices(db, ticket.id).await?.is_empty() {
 			*ticket = tickets::reopen(
 				db,
 				ticket.clone(),
@@ -1090,14 +920,9 @@ async fn detach_in_txn(
 	let cipher = runtime.cipher().ok();
 	if source == DiscordLinkSource::NotMe
 		&& let Some(cipher) = cipher
-		&& let Some(slot) = detach.iter().find_map(|ticket| ticket.slot).or_else(|| {
-			slots::SLOTS
-				.iter()
-				.copied()
-				.find(|slot| contacts::dm_channel(&discord_contact, *slot).is_some())
-		}) {
+		&& discord_contact.discord_dm_channel_id.is_some()
+	{
 		deliveries::enqueue_message(db, cipher, Outgoing {
-			slot,
 			discord_user_id: &discord_user_id,
 			ticket_id: None,
 			message_id: None,
@@ -1130,14 +955,10 @@ async fn detach_in_txn(
 	} else {
 		None
 	};
-	let filled = slots::fill_freed(db, cipher, contact.id).await?;
-	let discord_filled = slots::fill_freed(db, cipher, orphan_id).await?;
 	Ok(Detached {
 		contact,
 		ticket_ids,
-		alert,
-		filled,
-		discord_filled
+		alert
 	})
 }
 
@@ -1909,12 +1730,9 @@ async fn press_link(
 			})
 			.await;
 		}
-		LinkOrigin::Discord { slot, .. } => {
+		LinkOrigin::Discord { .. } => {
 			session.finished = true;
-			match link_discord(&state, &user, &discord, DiscordLinkSource::DmButton {
-				slot
-			})
-			.await
+			match link_discord(&state, &user, &discord, DiscordLinkSource::DmButton).await
 			{
 				Ok(()) => session.linked = true,
 				Err(SupportError::Conflict { .. }) => {

@@ -201,12 +201,13 @@ async fn release(
 	let sent = deliver_held(db, cipher, ticket, message.clone(), Reply {
 		author_kind: SupportAuthorKind::Agent,
 		author_user_id: None,
-		header: None,
+		card: None,
 		content: &content,
 		macro_id: message.macro_id,
 		article_id: None,
 		agent_run_id: message.agent_run_id,
-		keep_status: false
+		keep_status: false,
+		offers_fix: message.offers_fix
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();

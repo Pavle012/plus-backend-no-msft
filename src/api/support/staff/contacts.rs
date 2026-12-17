@@ -106,11 +106,10 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Send the Link Minecraft account button")
 		.description(
 			"Sends the Discord-only contact the Link Minecraft account button in the DM \
-			 with the ticket's support bot. Staff can't link accounts directly. `409 \
+			 with the support bot. Staff can't link accounts directly. `409 \
 			 already_linked` when the contact is already linked to a Minecraft account, \
-			 `409 no_discord` when the contact has no Discord account, `409 closed` on \
-			 a closed ticket and `409 no_slot` when the ticket has no support bot. \
-			 Requires `MANAGE_SUPPORT`."
+			 `409 no_discord` when the contact has no Discord account and `409 closed` \
+			 on a closed ticket. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -329,15 +328,9 @@ pub(super) async fn link_button(
 	if ticket.status == SupportTicketStatus::Closed {
 		return Err(SupportError::conflict("closed", "This ticket is closed"));
 	}
-	let Some(slot) = ticket.slot else {
-		return Err(SupportError::conflict(
-			"no_slot",
-			"This ticket has no support bot on Discord right now."
-		));
-	};
 	let content = copy::welcome_link_line();
 	let line = messages::system_line(&txn, cipher, ticket.id, content).await?;
-	let delivery_id = discord::say(&txn, cipher, slot, &discord_user_id, Say {
+	let delivery_id = discord::say(&txn, cipher, &discord_user_id, Say {
 		message_id: Some(line.id),
 		components: json!([discord::link_row(&discord_user_id)]),
 		..Say::text(Some(ticket.id), content)
@@ -348,7 +341,7 @@ pub(super) async fn link_button(
 		ticket.id,
 		Some(staff.user.id),
 		"link_button",
-		json!({ "slot": slot, "delivery_id": delivery_id, "message_id": line.id })
+		json!({ "delivery_id": delivery_id, "message_id": line.id })
 	)
 	.await?;
 	txn.commit().await?;

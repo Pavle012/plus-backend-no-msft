@@ -24,6 +24,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			cards::Card,
 			contacts,
 			discord,
 			events,
@@ -141,7 +142,7 @@ pub(in crate::api) async fn hand_off(
 		.await?
 		> 0;
 	let language = ticket.language.as_deref();
-	let (text, line) = if spoke {
+	let (text, line, card) = if spoke {
 		let content = wait::with_wait(localized::handoff_agent(language), language);
 		let line = messages::insert(db, cipher, NewMessage {
 			ticket_id: ticket.id,
@@ -151,16 +152,14 @@ pub(in crate::api) async fn hand_off(
 			..Default::default()
 		})
 		.await?;
-		(
-			format!("{}\n{content}", persona::header(persona::name(&ticket))),
-			line
-		)
+		(content, line, Card::agent(persona::name(&ticket), None))
 	} else {
 		let content = wait::with_wait(localized::handoff_system(language), language);
 		let line = messages::system_line(db, cipher, ticket.id, &content).await?;
-		(content, line)
+		(content, line, Card::system())
 	};
-	let queued = discord::line(db, cipher, &contact, &ticket, &text, json!([])).await?;
+	let queued =
+		discord::line_as(db, cipher, &contact, &ticket, &text, json!([]), card).await?;
 	let mut data = json!({
 		"reason": handoff.reason,
 		"run_id": handoff.run_id,

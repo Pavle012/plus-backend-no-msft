@@ -410,31 +410,6 @@ pub enum SupportChoiceOutcome {
 #[sea_orm(
 	rs_type = "String",
 	db_type = "Enum",
-	enum_name = "support_choice_source"
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SupportChoiceSource {
-	#[sea_orm(string_value = "dm")]
-	Dm,
-	#[sea_orm(string_value = "panel")]
-	Panel,
-}
-#[derive(
-	Debug,
-	Clone,
-	PartialEq,
-	Eq,
-	EnumIter,
-	DeriveActiveEnum,
-	Copy,
-	schemars :: JsonSchema,
-	serde :: Deserialize,
-	serde :: Serialize,
-	Hash,
-)]
-#[sea_orm(
-	rs_type = "String",
-	db_type = "Enum",
 	enum_name = "support_delivery_kind"
 )]
 #[serde(rename_all = "snake_case")]

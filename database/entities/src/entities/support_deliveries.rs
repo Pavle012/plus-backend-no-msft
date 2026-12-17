@@ -7,7 +7,6 @@ use super::sea_orm_active_enums::{SupportDeliveryKind, SupportDeliveryStatus};
 pub struct Model {
 	#[sea_orm(primary_key, auto_increment = false)]
 	pub id: Uuid,
-	pub slot: i16,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub discord_user_id: Option<String>,
 	pub kind: SupportDeliveryKind,

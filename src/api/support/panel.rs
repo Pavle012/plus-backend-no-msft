@@ -40,7 +40,6 @@ use crate::api::{
 };
 
 pub(super) const OPEN_ID: &str = "panel_open";
-pub(super) const PANEL_SLOT: i16 = 1;
 const COLOR: u32 = 0x2639DD;
 const ACK_WAIT: Duration = Duration::from_secs(10);
 const TITLE_MAX: usize = 256;
@@ -227,7 +226,6 @@ pub(super) async fn post(
 	deliveries::enqueue_with_id(
 		&txn,
 		delivery_id,
-		PANEL_SLOT,
 		None,
 		SupportDeliveryKind::Panel,
 		payload,
@@ -294,7 +292,6 @@ pub(super) async fn record_post(state: &ApiState, payload: &Value, message_id: &
 
 pub(super) async fn clear_greeting_after(
 	db: &impl ConnectionTrait,
-	slot: i16,
 	discord_user_id: &str,
 	delivery_id: Uuid,
 	created_at: DateTime<FixedOffset>
@@ -306,10 +303,9 @@ pub(super) async fn clear_greeting_after(
 		)
 		.filter(support_contacts::Column::DiscordUserId.eq(discord_user_id))
 		.filter(Expr::cust_with_values(
-			"panel_greeting ->> 'slot' = $1 AND panel_greeting ->> 'delivery_id' <> $2 \
-			 AND (panel_greeting ->> 'at')::timestamptz <= $3",
+			"panel_greeting ->> 'delivery_id' <> $1 \
+			 AND (panel_greeting ->> 'at')::timestamptz <= $2",
 			[
-				DbValue::from(slot.to_string()),
 				DbValue::from(delivery_id.to_string()),
 				DbValue::from(created_at)
 			]

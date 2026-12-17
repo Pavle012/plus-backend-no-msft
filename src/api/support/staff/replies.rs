@@ -44,6 +44,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			cards::{CARD, Card},
 			contacts,
 			copy,
 			deliveries,
@@ -86,19 +87,16 @@ use crate::{
 
 pub(in crate::api) const MESSAGE_DELETED: &str = "message_deleted";
 
-pub(in crate::api) fn staff_header(name: &str) -> String {
-	format!("**{}**", copy::staff_author(name))
-}
-
 pub(in crate::api) struct Reply<'a> {
 	pub(in crate::api) author_kind: SupportAuthorKind,
 	pub(in crate::api) author_user_id: Option<i32>,
-	pub(in crate::api) header: Option<String>,
+	pub(in crate::api) card: Option<Card>,
 	pub(in crate::api) content: &'a str,
 	pub(in crate::api) macro_id: Option<Uuid>,
 	pub(in crate::api) article_id: Option<Uuid>,
 	pub(in crate::api) agent_run_id: Option<Uuid>,
-	pub(in crate::api) keep_status: bool
+	pub(in crate::api) keep_status: bool,
+	pub(in crate::api) offers_fix: bool
 }
 
 pub(in crate::api) struct SentReply {
@@ -119,9 +117,12 @@ pub(in crate::api) fn next_status(
 	}
 }
 
-fn solved_buttons(ticket: &support_tickets::Model, author: SupportAuthorKind) -> Value {
-	let team = matches!(author, SupportAuthorKind::Staff | SupportAuthorKind::Agent);
-	if team && realtime::status_unsolved(ticket.status) {
+fn solved_buttons(ticket: &support_tickets::Model, message: &support_messages::Model) -> Value {
+	let team = matches!(
+		message.author_kind,
+		SupportAuthorKind::Staff | SupportAuthorKind::Agent
+	);
+	if team && message.offers_fix && realtime::status_unsolved(ticket.status) {
 		json!([discord::solved_row(ticket.id)])
 	} else {
 		json!([])
@@ -170,6 +171,7 @@ pub(in crate::api) async fn send_reply(
 		macro_id: reply.macro_id,
 		article_id,
 		agent_run_id: reply.agent_run_id,
+		offers_fix: reply.offers_fix,
 		..Default::default()
 	})
 	.await?;
@@ -214,29 +216,31 @@ async fn deliver_reply(
 	} else {
 		(message, reply.content.to_owned())
 	};
-	let header = match &reply.header {
-		Some(header) => Some(header.clone()),
-		None if agent => Some(persona::header(persona::name(&ticket))),
-		None => None
+	let card = match reply.card.clone() {
+		Some(card) => card,
+		None if agent => Card::agent(
+			persona::name(&ticket),
+			disclose.then(|| {
+				localized::answering(ticket.language.as_deref(), persona::name(&ticket))
+			})
+		),
+		None => Card::system()
 	};
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
-			let text = match header {
-				Some(header) => format!("{header}\n{content}"),
-				None => content
-			};
-			let components = solved_buttons(&ticket, reply.author_kind);
+			let text = if disclose { reply.content } else { content.as_str() };
+			let components = solved_buttons(&ticket, &message);
 			let solved = components.as_array().is_some_and(|rows| !rows.is_empty());
 			let mut extra = json!({});
 			extra[discord::SOLVED_BUTTONS] = json!(solved);
-			let delivery =
-				discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
-					message_id: Some(message.id),
-					components,
-					extra,
-					..Say::text(Some(ticket.id), &text)
-				})
-				.await?;
+			let delivery = discord::say(db, cipher, &route.discord_user_id, Say {
+				message_id: Some(message.id),
+				components,
+				card,
+				extra,
+				..Say::text(Some(ticket.id), text)
+			})
+			.await?;
 			if solved {
 				discord::drop_older_solved_buttons(db, ticket.id, delivery).await?;
 			}
@@ -339,7 +343,9 @@ pub(super) struct PostStaffMessage {
 	#[serde(default)]
 	as_helper: bool,
 	#[serde(default)]
-	triage: bool
+	triage: bool,
+	#[serde(default)]
+	offers_fix: bool
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -368,7 +374,11 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 project; `409 closed` on a closed ticket. Notes, whispers and helper \
 			 replies need `MANAGE_SUPPORT` or `SUPPORT_DEV` on the ticket; other public \
 			 replies need `MANAGE_SUPPORT`. A macro's actions apply only on a reply \
-			 that isn't a helper reply and comes from `MANAGE_SUPPORT`."
+			 that isn't a helper reply and comes from `MANAGE_SUPPORT`. `offers_fix` \
+			 marks a public reply that offers a fix (the panel's \"Send and ask if \
+			 fixed\"): on Discord it carries the It's fixed and I fixed it myself \
+			 buttons, and the buttons leave older fix offers on the ticket. Ignored on \
+			 notes and whispers."
 		)
 		.tag("support")
 }
@@ -515,12 +525,13 @@ pub(super) async fn post_message(
 	let mut sent = send_reply(&txn, cipher, ticket, Reply {
 		author_kind: SupportAuthorKind::Staff,
 		author_user_id: Some(staff.user.id),
-		header: Some(staff_header(&name)),
+		card: Some(Card::staff(&name)),
 		content: &body.content,
 		macro_id: body.macro_id,
 		article_id: body.article_id,
 		agent_run_id: None,
-		keep_status: false
+		keep_status: false,
+		offers_fix: body.offers_fix
 	})
 	.await?;
 	let applied = macros::on_staff_send(
@@ -643,6 +654,17 @@ async fn original_delivery(
 		.await?)
 }
 
+fn live_components(delivery: &support_deliveries::Model) -> Value {
+	if delivery.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
+		return json!([]);
+	}
+	delivery
+		.payload
+		.get("components")
+		.cloned()
+		.unwrap_or_else(|| json!([]))
+}
+
 fn discord_text(
 	cipher: &MessageCipher,
 	delivery: &support_deliveries::Model,
@@ -739,6 +761,8 @@ async fn push_discord_change(
 			json!({
 				"discord_message_id": discord_message_id,
 				"content": cipher.encrypt(&discord_text(cipher, &delivery, before, after)?),
+				"components": live_components(&delivery),
+				"card": delivery.payload.get(CARD).cloned().unwrap_or(Value::Null),
 			})
 		),
 		Change::Delete => (
@@ -748,7 +772,6 @@ async fn push_discord_change(
 	};
 	deliveries::enqueue(
 		db,
-		delivery.slot,
 		delivery.discord_user_id.as_deref(),
 		kind,
 		payload,

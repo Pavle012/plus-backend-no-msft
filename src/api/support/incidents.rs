@@ -308,7 +308,7 @@ async fn join_with(
 			),
 			_ => (incident.public_message.clone(), json!([]))
 		};
-		discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+		discord::say(db, cipher, &route.discord_user_id, Say {
 			message_id: Some(message.id),
 			components,
 			..Say::text(Some(ticket.id), &content)
@@ -644,7 +644,7 @@ pub(in crate::api) async fn offer_banner(
 	let Some(incident) = banner_for(db, ticket, text).await? else {
 		return Ok(false);
 	};
-	discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+	discord::say(db, cipher, &route.discord_user_id, Say {
 		components: banner_components(ticket.id, incident.id),
 		..Say::text(Some(ticket.id), &banner_text(&incident))
 	})
@@ -817,7 +817,6 @@ pub(in crate::api) enum Pressed {
 pub(in crate::api) async fn press(
 	state: &ApiState,
 	contact_id: Uuid,
-	slot: i16,
 	ticket_id: Uuid,
 	incident_id: Uuid,
 	mine: bool
@@ -829,9 +828,7 @@ pub(in crate::api) async fn press(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(Pressed::Older);
 	};
-	if ticket.contact_id != contact_id
-		|| ticket.slot != Some(slot)
-		|| ticket.status == SupportTicketStatus::Closed
+	if ticket.contact_id != contact_id || ticket.status == SupportTicketStatus::Closed
 	{
 		return Ok(Pressed::Older);
 	}

@@ -1,6 +1,6 @@
 use sea_orm::entity::prelude::*;
 
-use super::sea_orm_active_enums::{SupportChoiceOutcome, SupportChoiceSource};
+use super::sea_orm_active_enums::SupportChoiceOutcome;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "support_dm_choices")]
@@ -9,7 +9,6 @@ pub struct Model {
 	pub id: Uuid,
 	pub ticket_id: Uuid,
 	pub contact_id: Uuid,
-	pub slot: i16,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub prompt_discord_message_id: Option<String>,
 	pub created_at: DateTimeWithTimeZone,
@@ -17,8 +16,7 @@ pub struct Model {
 	pub result_ticket_id: Option<Uuid>,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub refusal: Option<String>,
-	pub decided_at: Option<DateTimeWithTimeZone>,
-	pub source: SupportChoiceSource
+	pub decided_at: Option<DateTimeWithTimeZone>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

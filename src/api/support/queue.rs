@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::Utc;
 use entities::{
 	prelude::*,
-	sea_orm_active_enums::{SupportChannel, SupportChoiceOutcome, SupportTicketStatus},
+	sea_orm_active_enums::SupportChannel,
 	support_messages,
 	support_queued_messages,
 	support_tickets
@@ -31,8 +31,7 @@ use crate::{
 		support::{
 			SupportResult,
 			attachments::{self, Claimed, StoredFile},
-			bridge::{announce_opened, announce_settled, slot_moved},
-			choices::{self, Decided},
+			choices,
 			contacts,
 			copy,
 			discord::{self, DiscordSource, Fetched, InboundAttachment, Intake, Say},
@@ -47,7 +46,7 @@ use crate::{
 				Landing,
 				TicketDetails
 			},
-			limits::{self, AltFacts, NewTicketCheck, Refusal},
+			limits::{self, AltFacts, Refusal},
 			messages,
 			player::{announce_landed, announce_messages},
 			realtime,
@@ -164,11 +163,6 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			Destination::Ticket(ticket) => Some(ticket),
 			_ => None
 		};
-		let slot = match &destination {
-			Destination::Ticket(ticket) => ticket.slot,
-			Destination::Slot(slot) => Some(*slot),
-			Destination::Client(_) => None
-		};
 		let content = cipher.decrypt(&row.content)?;
 		let alt = (row.channel == SupportChannel::Discord).then(|| AltFacts {
 			guild_joined_at: contact
@@ -189,7 +183,6 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			author_user_id: user.as_ref().map(|user| user.id),
 			channel: row.channel,
 			discord_message_id: row.discord_message_id.clone(),
-			discord_slot: row.discord_slot,
 			idempotency_key: row.idempotency_key.clone(),
 			queued_at: Some(row.created_at),
 			created_at: None
@@ -197,108 +190,14 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 		let discord_user_id = contact.discord_user_id.clone();
 		let target = Target {
 			row: &row,
-			slot,
 			discord_user_id: discord_user_id.as_deref()
 		};
 		if let Some(ticket) = ticket
 			&& row.channel == SupportChannel::Discord
-			&& let Some(slot) = slot
-			&& ticket.status == SupportTicketStatus::Resolved
-			&& let Some(panel) =
-				choices::live_panel(&txn, contact.id, slot, ticket.id).await?
+			&& intake::holds_for_choice(&txn, contact.id, ticket, &content, files.count())
+				.await?
 		{
-			if let Some(refusal) = limits::check_new_ticket(
-				&txn,
-				&settings.support,
-				&contact,
-				user.as_ref(),
-				NewTicketCheck {
-					follow_up: false,
-					open_cap: true,
-					alt
-				}
-			)
-			.await?
-			{
-				choices::refuse_panel(&txn, panel, refusal.code()).await?;
-				if let Some(discord_user_id) = discord_user_id.as_deref() {
-					discord::say(
-						&txn,
-						cipher,
-						slot,
-						discord_user_id,
-						refusal_say(
-							&refusal,
-							&refusal.discord_text(&settings.support),
-							discord_user_id
-						)
-					)
-					.await?;
-				}
-				sweepers::queue_purges(&txn, &keys).await?;
-				txn.commit().await?;
-				purge_files(state, &keys).await;
-				state.support_runtime.stream().wake();
-				continue;
-			}
-			let mut held =
-				choices::hold_for_panel(&txn, &context, &panel, message).await?;
-			carry_queued(&txn, &mut held, &row).await?;
-			let attached = attach_files(
-				&txn,
-				state,
-				cipher,
-				&settings.support,
-				&target,
-				&held,
-				files
-			)
-			.await?;
-			let mut orphans = Vec::new();
-			let decided = choices::decide_as_new(
-				&txn,
-				&context,
-				panel,
-				SupportChoiceOutcome::New,
-				&mut orphans
-			)
-			.await?;
-			if let Decided::Opened(opened) = &decided {
-				retarget_queued(&txn, contact.id, ticket.id, opened.ticket.id).await?;
-			}
-			let settled = choices::settle(&txn, &context, orphans).await?;
-			sweepers::queue_purges(&txn, &attached.cleanup).await?;
-			txn.commit().await?;
-			purge_files(state, &attached.cleanup).await;
-			state.support_runtime.stream().wake();
-			choices::delete_dropped(state, &settled.dropped_keys).await;
-			state.support_runtime.staff_events().settled(&settled);
-			rules::spawn_for_settled(state, &settled);
-			match decided {
-				Decided::Opened(opened) =>
-					announce_opened(state, user.as_ref(), *opened, None).await?,
-				Decided::Refused(refused) =>
-					choices::delete_dropped(state, &refused.dropped_keys).await,
-			}
-			if let Some(user) = &user {
-				announce_settled(state, user, &settled).await;
-			}
-			continue;
-		}
-		if let Some(ticket) = ticket
-			&& row.channel == SupportChannel::Discord
-			&& let Some(slot) = slot
-			&& intake::holds_for_choice(
-				&txn,
-				contact.id,
-				ticket,
-				slot,
-				&content,
-				files.count()
-			)
-			.await?
-		{
-			let mut held = choices::hold(&txn, &context, ticket, slot, message).await?;
+			let mut held = choices::hold(&txn, &context, ticket, message).await?;
 			carry_queued(&txn, &mut held.message, &row).await?;
 			let attached = attach_files(
 				&txn,
@@ -317,12 +216,10 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			continue;
 		}
 		let original = ticket.cloned();
-		let from_client = matches!(destination, Destination::Client(_));
 		let mut landing = match destination {
 			Destination::Ticket(ticket) =>
 				intake::land(&txn, &context, ticket, message).await?,
-			Destination::Slot(slot) =>
-				intake::open_in_slot(&txn, &context, slot, message).await?,
+			Destination::NewDiscord => intake::open_new(&txn, &context, message).await?,
 			Destination::Client(details) => {
 				let opened = intake::open_from_client(&txn, &context, ClientTicket {
 					details,
@@ -333,12 +230,10 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 				})
 				.await?;
 				match opened {
-					Ok(opened) => Landing::FollowUp(Box::new(FollowUp {
+					Ok(opening) => Landing::FollowUp(Box::new(FollowUp {
 						previous: None,
-						opening: opened.opening,
-						lines: Vec::new(),
-						displaced: opened.displaced,
-						orphaned_choices: opened.orphaned_choices
+						opening,
+						lines: Vec::new()
 					})),
 					Err(refusal) => Landing::Refused(refusal)
 				}
@@ -348,13 +243,10 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			let mut line = None;
 			let mut refused = None;
 			if row.channel == SupportChannel::Discord {
-				if let (Some(slot), Some(discord_user_id)) =
-					(slot, discord_user_id.as_deref())
-				{
+				if let Some(discord_user_id) = discord_user_id.as_deref() {
 					discord::say(
 						&txn,
 						cipher,
-						slot,
 						discord_user_id,
 						refusal_say(
 							refusal,
@@ -417,8 +309,7 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			}
 			Landing::Refused(_) => {}
 		}
-		let mut orphans = Vec::new();
-		match &mut landing {
+		match &landing {
 			Landing::Added(added) if added.reopened => {
 				discord::line(
 					&txn,
@@ -431,11 +322,7 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 				.await?;
 			}
 			Landing::FollowUp(follow_up) => {
-				orphans.append(&mut follow_up.orphaned_choices);
 				let opening = &follow_up.opening;
-				if !from_client && slot_moved(follow_up) {
-					discord::slot_switch(&txn, cipher, &contact, &opening.ticket).await?;
-				}
 				if discord::send_welcome(
 					&txn,
 					cipher,
@@ -486,20 +373,15 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			landing.add_lines(attached.lines);
 			cleanup = attached.cleanup;
 		}
-		let settled = choices::settle(&txn, &context, orphans).await?;
 		sweepers::queue_purges(&txn, &cleanup).await?;
 		txn.commit().await?;
 		purge_files(state, &cleanup).await;
-		choices::delete_dropped(state, &settled.dropped_keys).await;
 		state.support_runtime.stream().wake();
 		state.support_runtime.staff_events().landing(&landing);
-		state.support_runtime.staff_events().settled(&settled);
 		if let Some(user) = &user {
 			announce_landed(state, user, &landing).await;
-			announce_settled(state, user, &settled).await;
 		}
 		rules::spawn_for_landing(state, &landing);
-		rules::spawn_for_settled(state, &settled);
 	}
 }
 
@@ -521,7 +403,7 @@ fn refusal_say<'a>(
 
 enum Destination {
 	Ticket(support_tickets::Model),
-	Slot(i16),
+	NewDiscord,
 	Client(TicketDetails)
 }
 
@@ -542,7 +424,7 @@ async fn destination(
 			None => None
 		});
 	}
-	Ok(row.discord_slot.map(Destination::Slot))
+	Ok(Some(Destination::NewDiscord))
 }
 
 async fn bind_to_opened(
@@ -550,14 +432,13 @@ async fn bind_to_opened(
 	row: &support_queued_messages::Model,
 	ticket_id: Uuid
 ) -> Result<(), DbErr> {
-	let Some(slot) = row.discord_slot else {
+	if row.channel != SupportChannel::Discord {
 		return Ok(());
-	};
+	}
 	SupportQueuedMessages::update_many()
 		.col_expr(support_queued_messages::Column::TicketId, Expr::value(ticket_id))
 		.filter(support_queued_messages::Column::ContactId.eq(row.contact_id))
 		.filter(support_queued_messages::Column::Channel.eq(SupportChannel::Discord))
-		.filter(support_queued_messages::Column::DiscordSlot.eq(slot))
 		.filter(support_queued_messages::Column::TicketId.is_null())
 		.filter(support_queued_messages::Column::OpensTicket.eq(false))
 		.filter(support_queued_messages::Column::Id.gt(row.id))
@@ -598,7 +479,6 @@ async fn retarget_queued(
 
 struct Target<'a> {
 	row: &'a support_queued_messages::Model,
-	slot: Option<i16>,
 	discord_user_id: Option<&'a str>
 }
 
@@ -628,14 +508,8 @@ async fn attach_files(
 	.await?;
 	claimed.wrong_type = files.wrong_type;
 	claimed.missing = files.missing;
-	if let (
-		Some(dm_channel_id),
-		Some(slot),
-		Some(discord_user_id),
-		Some(discord_message_id)
-	) = (
+	if let (Some(dm_channel_id), Some(discord_user_id), Some(discord_message_id)) = (
 		files.discord_channel.as_deref(),
-		target.slot,
 		target.discord_user_id,
 		discord_message_id
 	) && !files.discord.is_empty()
@@ -659,7 +533,6 @@ async fn attach_files(
 			settings,
 			message,
 			&DiscordSource {
-				slot,
 				discord_user_id,
 				dm_channel_id,
 				discord_message_id
@@ -677,13 +550,11 @@ async fn attach_files(
 		let notes =
 			discord_notes(settings, &claimed, kept, &files.too_big, files.too_many);
 		if !notes.is_empty()
-			&& let (Some(slot), Some(discord_user_id)) =
-				(target.slot, target.discord_user_id)
+			&& let Some(discord_user_id) = target.discord_user_id
 		{
 			discord::say(
 				db,
 				cipher,
-				slot,
 				discord_user_id,
 				Say::text(Some(message.ticket_id), &notes.join("\n\n"))
 			)
