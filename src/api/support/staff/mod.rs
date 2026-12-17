@@ -7,6 +7,7 @@ mod escalation;
 pub(in crate::api) mod events;
 pub(in crate::api::support) mod exports;
 mod handover;
+mod images;
 mod incidents;
 pub(in crate::api::support) mod issue_admin;
 pub(in crate::api::support) mod issues;
@@ -37,6 +38,7 @@ use aide::axum::{
 	ApiRouter,
 	routing::{delete_with, get_with, post_with, put_with}
 };
+use axum::extract::DefaultBodyLimit;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -419,4 +421,12 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				.delete_with(server::delete_example, server::delete_example_doc)
 		)
 		.merge(issue_admin::router())
+		.merge(
+			ApiRouter::new()
+				.api_route(
+					"/admin/support/tickets/{id}/images",
+					post_with(images::upload, images::upload_doc)
+				)
+				.layer(DefaultBodyLimit::max(images::BODY_LIMIT))
+		)
 }

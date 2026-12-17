@@ -1,5 +1,6 @@
 use entities::support_tickets;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::api::support::{bridge::BotReply, copy};
 
@@ -47,6 +48,12 @@ impl Author {
 	}
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CardFile {
+	pub(super) id: Uuid,
+	pub(super) name: String
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Card {
 	pub(super) author: Option<Author>,
@@ -56,7 +63,8 @@ pub(super) struct Card {
 	pub(super) note: Option<String>,
 	pub(super) number: Option<i64>,
 	pub(super) category: Option<String>,
-	pub(super) previous: Option<i64>
+	pub(super) previous: Option<i64>,
+	pub(super) files: Vec<CardFile>
 }
 
 impl Card {
@@ -128,6 +136,13 @@ impl Card {
 		if let Some(previous) = self.previous {
 			card["previous"] = json!(previous);
 		}
+		if !self.files.is_empty() {
+			card["files"] = self
+				.files
+				.iter()
+				.map(|file| json!({ "id": file.id, "name": file.name }))
+				.collect();
+		}
 		card
 	}
 
@@ -146,7 +161,22 @@ impl Card {
 			note: text("note"),
 			number: value.get("number").and_then(Value::as_i64),
 			category: text("category"),
-			previous: value.get("previous").and_then(Value::as_i64)
+			previous: value.get("previous").and_then(Value::as_i64),
+			files: value
+				.get("files")
+				.and_then(Value::as_array)
+				.map(|files| {
+					files
+						.iter()
+						.filter_map(|file| {
+							Some(CardFile {
+								id: file.get("id")?.as_str()?.parse().ok()?,
+								name: file.get("name")?.as_str()?.to_owned()
+							})
+						})
+						.collect()
+				})
+				.unwrap_or_default()
 		}
 	}
 
@@ -224,6 +254,16 @@ pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
 	}
 	if !body.is_empty() {
 		inner.push(text(&body));
+	}
+	if !card.files.is_empty() {
+		let items: Vec<Value> = card
+			.files
+			.iter()
+			.map(|file| {
+				json!({ "media": { "url": format!("attachment://{}", file.name) } })
+			})
+			.collect();
+		inner.push(json!({ "type": 12, "items": items }));
 	}
 	let rows: Vec<Value> = rows.as_array().cloned().unwrap_or_default();
 	let fixed = 1 + inner.iter().map(count).sum::<usize>()

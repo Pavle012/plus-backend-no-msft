@@ -68,7 +68,7 @@ fn gone_message(storage: SupportAttachmentStorage) -> &'static str {
 	}
 }
 
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(in crate::api::support) fn image_type(bytes: &[u8]) -> Option<&'static str> {
 	if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
 		Some("image/png")
 	} else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {

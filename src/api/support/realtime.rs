@@ -8,6 +8,7 @@ use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
 		SupportAttachmentKind,
+		SupportAttachmentStorage,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportRequestKind,
@@ -70,18 +71,25 @@ pub struct PlayerAttachment {
 	pub file_name: String,
 	pub content_type: String,
 	pub size_bytes: i64,
-	pub gone: bool
+	pub gone: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub url: Option<String>
 }
 
 impl From<&support_attachments::Model> for PlayerAttachment {
 	fn from(value: &support_attachments::Model) -> Self {
+		let viewable = value.gone_at.is_none()
+			&& value.storage == SupportAttachmentStorage::Stored
+			&& value.s3_key.is_some()
+			&& value.content_type.starts_with("image/");
 		Self {
 			id: value.id,
 			kind: value.kind,
 			file_name: value.file_name.clone(),
 			content_type: value.content_type.clone(),
 			size_bytes: value.size_bytes,
-			gone: value.gone_at.is_some()
+			gone: value.gone_at.is_some(),
+			url: viewable.then(|| format!("/v1/support/attachments/{}/content", value.id))
 		}
 	}
 }

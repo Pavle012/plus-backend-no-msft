@@ -352,7 +352,10 @@ pub(super) async fn views(
 				content,
 				deleted,
 				edited_at: row.edited_at,
-				attachments: attachments.remove(&row.id).unwrap_or_default(),
+				attachments: attachments
+					.remove(&row.id)
+					.filter(|_| !deleted || row.author_kind == SupportAuthorKind::Contact)
+					.unwrap_or_default(),
 				idempotency_key: row.idempotency_key,
 				merged_into_id: merged_into.get(&row.id).copied(),
 				article: row

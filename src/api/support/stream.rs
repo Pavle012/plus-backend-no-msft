@@ -80,6 +80,7 @@ use crate::{
 };
 
 const POLL: Duration = Duration::from_secs(1);
+const FILE_LINK_SECS: u32 = 15 * 60;
 const BATCH: u64 = 100;
 const MAX_ATTEMPTS: i32 = 10;
 const MAX_BACKOFF_SECS: i64 = 300;
@@ -399,7 +400,7 @@ async fn send_due(
 		.await?;
 	let cipher = state.support_runtime.cipher()?;
 	for row in rows {
-		let item = match build_item(cipher, &row) {
+		let item = match build_item(state, cipher, &row).await {
 			Ok(item) => item,
 			Err(error) => {
 				tracing::warn!(delivery_id = %row.id, error = %error, "dropping an unreadable support delivery");
@@ -419,7 +420,38 @@ async fn send_due(
 	Ok(())
 }
 
-fn build_item(
+async fn card_files(state: &ApiState, card: &mut Card) -> SupportResult<Vec<Value>> {
+	if card.files.is_empty() {
+		return Ok(Vec::new());
+	}
+	let ids: Vec<Uuid> = card.files.iter().map(|file| file.id).collect();
+	let keys: HashMap<Uuid, String> = SupportAttachments::find()
+		.filter(support_attachments::Column::Id.is_in(ids))
+		.filter(support_attachments::Column::GoneAt.is_null())
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.filter_map(|row| Some((row.id, row.s3_key?)))
+		.collect();
+	let mut files = Vec::new();
+	let mut kept = Vec::new();
+	for file in std::mem::take(&mut card.files) {
+		let Some(key) = keys.get(&file.id) else {
+			continue;
+		};
+		let url = state
+			.s3_bucket
+			.presign_get(key, FILE_LINK_SECS, None)
+			.await?;
+		files.push(json!({ "filename": file.name, "url": url }));
+		kept.push(file);
+	}
+	card.files = kept;
+	Ok(files)
+}
+
+async fn build_item(
+	state: &ApiState,
 	cipher: &MessageCipher,
 	row: &support_deliveries::Model
 ) -> SupportResult<StreamItem> {
@@ -430,25 +462,31 @@ fn build_item(
 			None => String::new()
 		})
 	};
-	let card = || -> SupportResult<Value> {
+	let render = |card: &Card| -> SupportResult<Value> {
 		Ok(cards::render(
-			&Card::from_value(payload.get(CARD)),
+			card,
 			&content()?,
 			&open_delivery_components(cipher, payload.get("components"))?
 		))
 	};
+	let card = || render(&Card::from_value(payload.get(CARD)));
 	Ok(match row.kind {
-		SupportDeliveryKind::Deliver => StreamItem {
-			kind: "DeliverMessage",
-			body: json!({
-				"delivery_id": row.id,
-				"discord_user_id": row.discord_user_id,
-				"flags": COMPONENTS_V2,
-				"attachments": payload.get("attachments").cloned().unwrap_or_else(|| json!([])),
-				"components": card()?,
-				"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
-			})
-		},
+		SupportDeliveryKind::Deliver => {
+			let mut card = Card::from_value(payload.get(CARD));
+			let files = card_files(state, &mut card).await?;
+			StreamItem {
+				kind: "DeliverMessage",
+				body: json!({
+					"delivery_id": row.id,
+					"discord_user_id": row.discord_user_id,
+					"flags": COMPONENTS_V2,
+					"attachments": payload.get("attachments").cloned().unwrap_or_else(|| json!([])),
+					"files": files,
+					"components": render(&card)?,
+					"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
+				})
+			}
+		}
 		SupportDeliveryKind::Edit => StreamItem {
 			kind: "EditMessage",
 			body: json!({

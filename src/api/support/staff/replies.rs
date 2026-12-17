@@ -76,7 +76,8 @@ use crate::{
 					owner_of,
 					ownership_of
 				},
-				views::{StaffMessage, staff_message}
+				images,
+				views::{StaffAttachment, StaffMessage, staff_message}
 			},
 			tickets
 		},
@@ -150,19 +151,26 @@ pub(in crate::api) async fn send_reply(
 	ticket: support_tickets::Model,
 	reply: Reply<'_>
 ) -> SupportResult<SentReply> {
+	let message = insert_reply(db, cipher, &ticket, &reply).await?;
+	deliver_held(db, cipher, ticket, message, reply).await
+}
+
+async fn insert_reply(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model,
+	reply: &Reply<'_>
+) -> SupportResult<support_messages::Model> {
 	if ticket.status == SupportTicketStatus::Closed {
 		return Err(SupportError::conflict("closed", "This ticket is closed"));
 	}
-	let contact = contacts::by_id(db, ticket.contact_id)
-		.await?
-		.ok_or(SupportError::NotFound)?;
 	let article_id = match (reply.article_id, reply.macro_id) {
 		(Some(id), _) => Some(id),
 		(None, Some(macro_id)) if reply.author_kind != SupportAuthorKind::Agent =>
 			macro_article(db, macro_id).await?,
 		(None, _) => None
 	};
-	let message = messages::insert(db, cipher, NewMessage {
+	Ok(messages::insert(db, cipher, NewMessage {
 		ticket_id: ticket.id,
 		author_kind: Some(reply.author_kind),
 		author_user_id: reply.author_user_id,
@@ -174,8 +182,7 @@ pub(in crate::api) async fn send_reply(
 		offers_fix: reply.offers_fix,
 		..Default::default()
 	})
-	.await?;
-	deliver_reply(db, cipher, ticket, contact, message, reply).await
+	.await?)
 }
 
 pub(in crate::api) async fn deliver_held(
@@ -345,7 +352,9 @@ pub(super) struct PostStaffMessage {
 	#[serde(default)]
 	triage: bool,
 	#[serde(default)]
-	offers_fix: bool
+	offers_fix: bool,
+	#[serde(default)]
+	image_ids: Vec<Uuid>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -356,6 +365,7 @@ pub(super) struct EditStaffMessage {
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct PostedStaffMessage {
 	message: StaffMessage,
+	attachments: Vec<StaffAttachment>,
 	claimed: bool
 }
 
@@ -378,7 +388,13 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 marks a public reply that offers a fix (the panel's \"Send and ask if \
 			 fixed\"): on Discord it carries the It's fixed and I fixed it myself \
 			 buttons, and the buttons leave older fix offers on the ticket. Ignored on \
-			 notes and whispers."
+			 notes and whispers. `image_ids` takes up to 4 images uploaded to this \
+			 ticket through `POST /admin/support/tickets/{id}/images`; `content` may \
+			 be empty when there are images. A reply's images go to the player in \
+			 game and on Discord; a note's or whisper's stay with the team. \
+			 `attachments` lists the images now on the message. `422 \
+			 too_many_images` over 4, `422 image_missing` when an image expired, was \
+			 already used or belongs to another ticket."
 		)
 		.tag("support")
 }
@@ -448,7 +464,10 @@ pub(super) async fn post_message(
 ) -> SupportResult<(StatusCode, Json<PostedStaffMessage>)> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	check_content(&body.content, settings.support.limits.max_message_chars)?;
+	let image_ids = images::check_ids(&body.image_ids)?;
+	if image_ids.is_empty() || !body.content.trim().is_empty() {
+		check_content(&body.content, settings.support.limits.max_message_chars)?;
+	}
 	let internal = body.internal || body.to_agent;
 	let macro_triage = match body.macro_id {
 		Some(id) =>
@@ -485,6 +504,8 @@ pub(super) async fn post_message(
 			..Default::default()
 		})
 		.await?;
+		let added =
+			images::attach(&txn, &state.s3_bucket, &ticket, &message, &image_ids).await?;
 		txn.commit().await?;
 		state
 			.support_runtime
@@ -496,6 +517,7 @@ pub(super) async fn post_message(
 			StatusCode::CREATED,
 			Json(PostedStaffMessage {
 				message,
+				attachments: added.iter().map(StaffAttachment::from).collect(),
 				claimed: false
 			})
 		));
@@ -522,7 +544,7 @@ pub(super) async fn post_message(
 		ticket
 	};
 	let name = contacts::display_name(&staff.user);
-	let mut sent = send_reply(&txn, cipher, ticket, Reply {
+	let mut reply = Reply {
 		author_kind: SupportAuthorKind::Staff,
 		author_user_id: Some(staff.user.id),
 		card: Some(Card::staff(&name)),
@@ -532,8 +554,14 @@ pub(super) async fn post_message(
 		agent_run_id: None,
 		keep_status: false,
 		offers_fix: body.offers_fix
-	})
-	.await?;
+	};
+	let message = insert_reply(&txn, cipher, &ticket, &reply).await?;
+	let added =
+		images::attach(&txn, &state.s3_bucket, &ticket, &message, &image_ids).await?;
+	if let Some(card) = reply.card.as_mut() {
+		card.files = images::card_files(&added);
+	}
+	let mut sent = deliver_held(&txn, cipher, ticket, message, reply).await?;
 	let applied = macros::on_staff_send(
 		&txn,
 		cipher,
@@ -574,6 +602,7 @@ pub(super) async fn post_message(
 		StatusCode::CREATED,
 		Json(PostedStaffMessage {
 			message,
+			attachments: added.iter().map(StaffAttachment::from).collect(),
 			claimed: claims
 		})
 	))
