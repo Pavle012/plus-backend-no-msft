@@ -394,12 +394,17 @@ async fn open_dm(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn claim(
 	State(state): State<ApiState>,
-	ChatPlayer { player, actual_id }: ChatPlayer,
+	ChatPlayer {
+		player,
+		actual_id,
+		impersonation,
+	}: ChatPlayer,
 	Path(id): Path<i32>,
 ) -> Result<Json<GroupSummary>, GroupError> {
 	let is_target = state.special_chat_targets.contains(&player.minecraft_uuid);
 	// A delegate converts on staff's behalf; players themselves can't.
-	if !is_target && actual_id == player.id {
+	let delegated = impersonation.is_none() && actual_id != player.id;
+	if !is_target && !delegated {
 		return Err(GroupError::NotSpecialChatAccount);
 	}
 
