@@ -46,7 +46,6 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
-	QueryTrait,
 	Select,
 	Set,
 	Statement,

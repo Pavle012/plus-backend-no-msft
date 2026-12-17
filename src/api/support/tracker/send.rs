@@ -46,6 +46,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		cards::Card,
 		contacts,
 		copy,
 		escalation,
@@ -54,7 +55,8 @@ use crate::api::{
 		releases,
 		staff::{
 			access::{StaffGate, SupportStaff, owner_of},
-			replies::{Reply, after_reply, send_reply, staff_header},
+			public_name,
+			replies::{Reply, after_reply, send_reply},
 			test_builds::{
 				BuildUpload,
 				TestBuildView,
@@ -852,15 +854,17 @@ async fn ask(
 		return Ok(Some(reason));
 	}
 	let name = contacts::display_name(&staff.user);
+	let shown = public_name::shown_name(&txn, &staff.user).await?;
 	let sent = send_reply(&txn, cipher, ticket, Reply {
 		author_kind: SupportAuthorKind::Staff,
 		author_user_id: Some(staff.user.id),
-		header: Some(staff_header(&name)),
+		card: Some(Card::staff(&shown)),
 		content: text,
 		macro_id: None,
 		article_id: None,
 		agent_run_id: None,
-		keep_status: false
+		keep_status: false,
+		offers_fix: false
 	})
 	.await?;
 	txn.commit().await?;
