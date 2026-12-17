@@ -1,5 +1,5 @@
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{BTreeSet, HashMap, HashSet},
 	time::Duration,
 };
 
@@ -21,17 +21,20 @@ use uuid::Uuid;
 
 use super::{
 	PartyError, invites, join,
-	live::Forward,
+	live::{Forward, VoicePick},
 	models::{
 		MemberState, Party, PartyLeftReason, PartyMember, PartySettings, PartyVoice,
-		PlayEndReason, VoiceTransport,
+		PlayEndReason, VoiceProviderId,
 	},
 	play,
 };
 use crate::api::{
 	ApiState,
 	eos::spawn_with_retries,
-	v0::websocket::{send_to_owner, structs::ClientBoundPacket},
+	state::ConnectionId,
+	v0::websocket::{
+		send_to_other_connections, send_to_owner, structs::ClientBoundPacket,
+	},
 };
 
 pub(super) const MAX_PARTY_SIZE: usize = 8;
@@ -168,14 +171,94 @@ pub(super) async fn connected(state: &ApiState, player: Uuid) -> bool {
 		.contains_key(&player)
 }
 
-fn transport_for<'a>(
+fn offered(state: &ApiState, provider: VoiceProviderId) -> bool {
+	match provider {
+		VoiceProviderId::EosRtc => state.eos.is_some(),
+		VoiceProviderId::EosP2p => true,
+		VoiceProviderId::Discord => false,
+	}
+}
+
+fn pick_provider(
 	state: &ApiState,
-	states: impl IntoIterator<Item = &'a MemberState>,
-) -> VoiceTransport {
-	if state.eos.is_some() && !states.into_iter().any(MemberState::blocks_rtc) {
-		VoiceTransport::Rtc
-	} else {
-		VoiceTransport::P2p
+	leader: Option<Uuid>,
+	voice_order: &[Uuid],
+	states: &HashMap<Uuid, MemberState>,
+) -> VoicePick {
+	let mut shared = VoiceProviderId::DEFAULT_ORDER
+		.into_iter()
+		.filter(|provider| offered(state, *provider))
+		.collect::<Vec<_>>();
+	let mut blocked = BTreeSet::new();
+
+	for player in voice_order {
+		let Some(member) = states.get(player).filter(|member| member.voice.in_voice)
+		else {
+			continue;
+		};
+		let common = shared
+			.iter()
+			.copied()
+			.filter(|provider| member.voice.providers.contains(provider))
+			.collect::<Vec<_>>();
+		if common.is_empty() {
+			blocked.insert(*player);
+		} else {
+			shared = common;
+		}
+	}
+	for (player, member) in states {
+		if !member.voice.in_voice
+			&& !shared
+				.iter()
+				.any(|provider| member.voice.providers.contains(provider))
+		{
+			blocked.insert(*player);
+		}
+	}
+
+	let preference = leader
+		.and_then(|leader| states.get(&leader))
+		.map(|leader| leader.voice.preference.as_slice())
+		.unwrap_or_default();
+	let provider = preference
+		.iter()
+		.find(|provider| shared.contains(provider))
+		.or(shared.first())
+		.copied()
+		.unwrap_or(VoiceProviderId::EosP2p);
+
+	VoicePick { provider, blocked }
+}
+
+async fn reject_blocked_voice(
+	state: &ApiState,
+	pick: &VoicePick,
+	states: &mut HashMap<Uuid, MemberState>,
+) {
+	for player in &pick.blocked {
+		let Some(member) = states
+			.get_mut(player)
+			.filter(|member| member.voice.in_voice)
+		else {
+			continue;
+		};
+		member.voice.in_voice = false;
+		member.voice.transport = None;
+
+		let Some(connection) = state.party.reject_voice(*player).await else {
+			continue;
+		};
+		if let Some(open) = state.realtime.connections.read().await.get(&connection) {
+			let _ = open.tx.send(ClientBoundPacket::Error {
+				error: PartyError::CantJoinVoice.into(),
+				request_id: None,
+			});
+		}
+		send_to_other_connections(state, *player, connection, || {
+			ClientBoundPacket::PartyVoiceElsewhere { active: false }
+		})
+		.await;
 	}
 }
 
@@ -183,6 +266,13 @@ pub(super) async fn party_view(
 	state: &ApiState,
 	party: &parties::Model,
 ) -> Result<Party, DbErr> {
+	Ok(party_view_and_pick(state, party).await?.0)
+}
+
+async fn party_view_and_pick(
+	state: &ApiState,
+	party: &parties::Model,
+) -> Result<(Party, VoicePick), DbErr> {
 	let members = members_of(&state.database, party.id).await?;
 	let players = members
 		.iter()
@@ -198,7 +288,6 @@ pub(super) async fn party_view(
 			.collect::<HashSet<_>>()
 	};
 	let mut states = state.party.states_of(&players).await;
-	let transport = transport_for(state, states.values());
 
 	let leader = match members.iter().find(|(_, user)| user.id == party.leader_id) {
 		Some((_, user)) => user.minecraft_uuid,
@@ -209,9 +298,12 @@ pub(super) async fn party_view(
 			.unwrap_or_default(),
 	};
 
-	state.party.sync_roster(party.id, players).await;
+	let voice_order = state.party.voice_order(&players).await;
+	let pick = pick_provider(state, Some(leader), &voice_order, &states);
+	reject_blocked_voice(state, &pick, &mut states).await;
+	state.party.sync_roster(party.id, leader, players).await;
 
-	Ok(Party {
+	let view = Party {
 		id: party.id,
 		leader,
 		created_at: party.created_at.with_timezone(&Utc),
@@ -222,18 +314,24 @@ pub(super) async fn party_view(
 		chat_group_id: party.chat_group_id,
 		voice: PartyVoice {
 			room_name: room_name(party.id),
-			transport,
+			transport: pick.provider.transport(),
 			rtc_available: state.eos.is_some(),
 		},
+		voice_provider: pick.provider,
 		members: members
 			.into_iter()
 			.map(|(membership, user)| {
-				let online = online.contains(&user.minecraft_uuid);
-				let state = states.remove(&user.minecraft_uuid).filter(|_| online);
-				member_view(membership, user, online, state)
+				let player = user.minecraft_uuid;
+				let online = online.contains(&player);
+				let state = states.remove(&player).filter(|_| online);
+				PartyMember {
+					can_join_voice: !pick.blocked.contains(&player),
+					..member_view(membership, user, online, state)
+				}
 			})
 			.collect(),
-	})
+	};
+	Ok((view, pick))
 }
 
 pub(super) fn member_view(
@@ -251,6 +349,7 @@ pub(super) fn member_view(
 			.and(user.eos_product_user_id),
 		voice_hard_muted: membership.voice_hard_muted,
 		soundboard_muted: membership.soundboard_muted,
+		can_join_voice: true,
 		state,
 	}
 }
@@ -264,11 +363,8 @@ pub(super) async fn broadcast(
 		return Ok(None);
 	};
 
-	let view = party_view(state, &party).await?;
-	state
-		.party
-		.record_sent_transport(party.id, view.voice.transport)
-		.await;
+	let (view, pick) = party_view_and_pick(state, &party).await?;
+	state.party.record_pick(party.id, pick).await;
 	for member in &view.members {
 		send_to_owner(state, member.player, || ClientBoundPacket::PartyUpdated {
 			party: view.clone(),
@@ -289,12 +385,8 @@ pub(super) async fn party_view_in_sync(
 	state: &ApiState,
 	party: &parties::Model,
 ) -> Result<Party, DbErr> {
-	let view = party_view(state, party).await?;
-	if !state
-		.party
-		.transport_changed(party.id, view.voice.transport)
-		.await
-	{
+	let (view, pick) = party_view_and_pick(state, party).await?;
+	if !state.party.pick_changed(party.id, &pick).await {
 		return Ok(view);
 	}
 	match broadcast(state, party.id).await {
@@ -331,6 +423,7 @@ async fn insert_member(
 			user_id: Set(user_id),
 			role: Set(GroupMemberRole::Member),
 			joined_at: ActiveValue::NotSet,
+			..Default::default()
 		})
 		.on_conflict(
 			OnConflict::columns([
@@ -708,10 +801,20 @@ pub(in crate::api) async fn apply_member_state(
 	state: &ApiState,
 	player: Uuid,
 	user_id: i32,
+	connection: ConnectionId,
 	member_state: MemberState,
 	limited: bool,
 ) {
-	state.party.set_state(player, member_state).await;
+	if let Some(active) = state
+		.party
+		.set_state(player, connection, member_state)
+		.await
+	{
+		send_to_other_connections(state, player, connection, || {
+			ClientBoundPacket::PartyVoiceElsewhere { active }
+		})
+		.await;
+	}
 
 	// Over the limit the state is still kept, but skips the database lookup.
 	let party = if limited {
@@ -728,7 +831,27 @@ pub(in crate::api) async fn apply_member_state(
 	let Some(party) = party else {
 		return;
 	};
+	schedule_flush(state, party, player).await;
+}
 
+pub(in crate::api) async fn voice_connection_closed(
+	state: &ApiState,
+	player: Uuid,
+	connection: ConnectionId,
+) {
+	if !state.party.drop_voice_connection(player, connection).await {
+		return;
+	}
+	send_to_owner(state, player, || ClientBoundPacket::PartyVoiceElsewhere {
+		active: false,
+	})
+	.await;
+	if let Some(party) = state.party.party_of(player).await {
+		schedule_flush(state, party, player).await;
+	}
+}
+
+async fn schedule_flush(state: &ApiState, party: Uuid, player: Uuid) {
 	match state
 		.party
 		.schedule_forward(player, STATE_FORWARD_INTERVAL)
@@ -754,9 +877,12 @@ async fn flush_state(state: &ApiState, party: Uuid, player: Uuid) {
 		return;
 	};
 
-	let states = state.party.states_of(&roster).await;
-	let transport = transport_for(state, states.values());
-	if state.party.transport_changed(party, transport).await {
+	let mut states = state.party.states_of(&roster).await;
+	let leader = state.party.leader_of(party).await;
+	let voice_order = state.party.voice_order(&roster).await;
+	let pick = pick_provider(state, leader, &voice_order, &states);
+	reject_blocked_voice(state, &pick, &mut states).await;
+	if state.party.pick_changed(party, &pick).await {
 		broadcast_or_log(state, party).await;
 	} else {
 		forward_state(state, party, player).await;

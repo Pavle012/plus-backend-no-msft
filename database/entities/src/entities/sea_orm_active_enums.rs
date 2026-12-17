@@ -1255,6 +1255,10 @@ pub enum PlayerStatus {
 	Online,
 	#[sea_orm(string_value = "offline")]
 	Offline,
+	#[sea_orm(string_value = "busy")]
+	Busy,
+	#[sea_orm(string_value = "away")]
+	Away,
 }
 #[derive(
 	Debug,
@@ -1409,4 +1413,242 @@ pub enum SupportTestBuildOutcome {
 	StillBroken,
 	#[sea_orm(string_value = "new_problem")]
 	NewProblem,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "friend_requests_from"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendRequestsFrom {
+	#[sea_orm(string_value = "everyone")]
+	Everyone,
+	#[sea_orm(string_value = "friends_of_friends")]
+	FriendsOfFriends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "message_deleted_by")]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeletedBy {
+	#[sea_orm(string_value = "sender")]
+	Sender,
+	#[sea_orm(string_value = "owner")]
+	Owner,
+	#[sea_orm(string_value = "party_leader")]
+	PartyLeader,
+	#[sea_orm(string_value = "staff")]
+	Staff,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "report_reason")]
+#[serde(rename_all = "snake_case")]
+pub enum ReportReason {
+	#[sea_orm(string_value = "harassment")]
+	Harassment,
+	#[sea_orm(string_value = "hate_speech")]
+	HateSpeech,
+	#[sea_orm(string_value = "spam")]
+	Spam,
+	#[sea_orm(string_value = "inappropriate_profile")]
+	InappropriateProfile,
+	#[sea_orm(string_value = "other")]
+	Other,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "report_place")]
+#[serde(rename_all = "snake_case")]
+pub enum ReportPlace {
+	#[sea_orm(string_value = "chat")]
+	Chat,
+	#[sea_orm(string_value = "dm")]
+	Dm,
+	#[sea_orm(string_value = "lfg")]
+	Lfg,
+	#[sea_orm(string_value = "profile")]
+	Profile,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "profile_visibility")]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileVisibility {
+	#[sea_orm(string_value = "everyone")]
+	Everyone,
+	#[sea_orm(string_value = "friends")]
+	Friends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "encounter_context")]
+#[serde(rename_all = "snake_case")]
+pub enum EncounterContext {
+	#[sea_orm(string_value = "nearby")]
+	Nearby,
+	#[sea_orm(string_value = "party")]
+	Party,
+	#[sea_orm(string_value = "hosted_world")]
+	HostedWorld,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "staff_access_scope")]
+#[serde(rename_all = "snake_case")]
+pub enum StaffAccessScope {
+	#[sea_orm(string_value = "impersonation")]
+	Impersonation,
+	#[sea_orm(string_value = "message_history")]
+	MessageHistory,
+	#[sea_orm(string_value = "report")]
+	Report,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "group_adds_from")]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAddsFrom {
+	#[sea_orm(string_value = "friends")]
+	Friends,
+	#[sea_orm(string_value = "friends_of_friends")]
+	FriendsOfFriends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "impersonation_mode")]
+#[serde(rename_all = "snake_case")]
+pub enum ImpersonationMode {
+	#[sea_orm(string_value = "read_only")]
+	ReadOnly,
+	#[sea_orm(string_value = "full")]
+	Full,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "impersonation_via")]
+#[serde(rename_all = "snake_case")]
+pub enum ImpersonationVia {
+	#[sea_orm(string_value = "panel")]
+	Panel,
+	#[sea_orm(string_value = "mcp")]
+	Mcp,
 }

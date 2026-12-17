@@ -28,7 +28,7 @@ pub enum SessionError {
 	PlayerMissing,
 	#[error("You cannot perform this action on yourself")]
 	SelfTarget,
-	#[error("That player is blocked, or has blocked you")]
+	#[error("Couldn't send an invite.")]
 	Blocked,
 	#[error(
 		"Multiplayer session invites may only be sent to friends, per the \

@@ -27,7 +27,7 @@ pub(in crate::api) use self::{
 	play::{cancel_play_together, respond_to_play_together, start_play_together},
 	roster::{
 		apply_member_state, on_player_offline, on_player_online, refresh_party,
-		spawn_offline_sweep,
+		spawn_offline_sweep, voice_connection_closed,
 	},
 	voice::spawn_puid_verification,
 };
@@ -51,7 +51,7 @@ pub(in crate::api) enum PartyError {
 	NotAllowedToInvite,
 	#[error("You may only invite friends to your party")]
 	NotFriends,
-	#[error("That player is blocked, or has blocked you")]
+	#[error("Couldn't do that with this player.")]
 	Blocked,
 	#[error("That player is already in your party")]
 	AlreadyMember,
@@ -65,6 +65,12 @@ pub(in crate::api) enum PartyError {
 	InviteExpired,
 	#[error("The party is using peer-to-peer voice")]
 	TransportP2p,
+	#[error("The party is using a different voice connection")]
+	WrongProvider,
+	#[error("Your game can't use the same voice connection as the rest of the party")]
+	CantJoinVoice,
+	#[error("No such voice room")]
+	RoomNotFound,
 	#[error("Your EOS account is not linked, finish EOS login and link it again")]
 	EosNotLinked,
 	#[error("Party voice is unavailable right now")]
@@ -109,6 +115,7 @@ impl PartyError {
 			| Self::PlayerNotFound
 			| Self::InviteNotFound
 			| Self::SessionNotFound
+			| Self::RoomNotFound
 			| Self::JoinRequestNotFound => StatusCode::NOT_FOUND,
 			Self::NotLeader | Self::NotAllowedToInvite | Self::NotHost => {
 				StatusCode::FORBIDDEN
@@ -121,6 +128,8 @@ impl PartyError {
 			| Self::AlreadyInvited
 			| Self::PartyFull
 			| Self::TransportP2p
+			| Self::WrongProvider
+			| Self::CantJoinVoice
 			| Self::EosNotLinked
 			| Self::OwnSession
 			| Self::HostNotInParty
@@ -147,13 +156,16 @@ impl PartyError {
 			Self::PlayerNotFound => "player_not_found",
 			Self::NotAllowedToInvite => "not_allowed_to_invite",
 			Self::NotFriends => "not_friends",
-			Self::Blocked => "blocked",
+			Self::Blocked => "unavailable",
 			Self::AlreadyMember => "already_member",
 			Self::AlreadyInvited => "already_invited",
 			Self::PartyFull => "party_full",
 			Self::InviteNotFound => "invite_not_found",
 			Self::InviteExpired => "invite_expired",
 			Self::TransportP2p => "transport_p2p",
+			Self::WrongProvider => "wrong_provider",
+			Self::CantJoinVoice => "cant_join_voice",
+			Self::RoomNotFound => "room_not_found",
 			Self::EosNotLinked => "eos_not_linked",
 			Self::VoiceUnavailable => "voice_unavailable",
 			Self::SessionNotFound => "session_not_found",

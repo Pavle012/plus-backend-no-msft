@@ -57,6 +57,7 @@ pub(crate) mod perm {
 	pub(crate) const ASSIGN_SUPPORT: u64 = 1 << 20;
 	pub(crate) const SUPPORT_DEV: u64 = 1 << 21;
 	pub(crate) const SUPPORT_AGENT: u64 = 1 << 22;
+	pub(crate) const MODERATE_CHAT: u64 = 1 << 23;
 	pub(crate) const VIEW_REPORTS: u64 = 1 << 24;
 	pub(crate) const VIEW_ISSUES: u64 = 1 << 25;
 	pub(crate) const MANAGE_ISSUES: u64 = 1 << 26;

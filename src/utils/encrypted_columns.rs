@@ -1,5 +1,5 @@
 pub(crate) use super::reencrypt::{ColumnKind, EncryptedColumn, IdType};
-use crate::api::SUPPORT_ENCRYPTED_COLUMNS;
+use crate::api::{SOCIAL_ENCRYPTED_COLUMNS, SUPPORT_ENCRYPTED_COLUMNS};
 
 pub(crate) const fn column(
 	table: &'static str,
@@ -19,7 +19,7 @@ pub(crate) const fn column(
 }
 
 pub(crate) fn encrypted_columns() -> Vec<EncryptedColumn> {
-	[SUPPORT_ENCRYPTED_COLUMNS].concat()
+	[SUPPORT_ENCRYPTED_COLUMNS, SOCIAL_ENCRYPTED_COLUMNS].concat()
 }
 
 #[cfg(test)]

@@ -23,6 +23,8 @@ pub(super) async fn within<F: Future>(call: McpCall, future: F) -> F::Output {
 
 fn current() -> Option<McpCall> { CALL.try_with(McpCall::clone).ok() }
 
+pub(in crate::api) fn active() -> bool { CALL.try_with(|_| ()).is_ok() }
+
 pub(in crate::api) fn stamp_event(data: Value) -> Value { stamp(data) }
 
 pub(in crate::api) fn stamp_history(data: Value) -> Value { stamp(data) }

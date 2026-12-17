@@ -6,25 +6,30 @@ use std::{
 
 use chrono::{DateTime, FixedOffset, Utc};
 use entities::sea_orm_active_enums::{
-	BodySlot, PartyInviteStatus, PlayerStatus, SessionInviteStatus, SupportRequestStatus,
-	SupportResolution, SupportTicketStatus,
+	BodySlot, MessageDeletedBy, PartyInviteStatus, PlayerStatus, SessionInviteStatus,
+	SupportRequestStatus, SupportResolution, SupportTicketStatus,
 };
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Serialize, ser::SerializeStruct as _};
 use uuid::Uuid;
 
 use crate::api::{
+	state::{Activity, ActivityKind, CustomStatus},
 	support::{
 		SupportPacketMessage, SupportPacketNotice, SupportPacketRequest, SupportPacketTestBuild,
 	},
 	v0::bonuses::BonusRef,
 	v0::cosmetics::EmoteInfo,
+	v0::social::SocialSettingsView,
 	v0::websocket::colors::SlotColors,
-	v1::party::{
-		PartyError, Ping, PingReply, PingRequest,
-		models::{
-			HostedJoinResult, MemberState, Party, PartyInvite, PartyLeftReason,
-			PlayDestination, PlayEndReason, PlayReason, PlayResponse,
+	v1::{
+		ProfileSettings,
+		party::{
+			PartyError, Ping, PingReply, PingRequest,
+			models::{
+				HostedJoinResult, MemberState, Party, PartyInvite, PartyLeftReason,
+				PlayDestination, PlayEndReason, PlayReason, PlayResponse,
+			},
 		},
 	},
 };
@@ -75,6 +80,11 @@ pub enum WebsocketError {
 	SharedEmoteNotFound,
 	#[error("That player is not online")]
 	SharedEmotePartnerOffline,
+	#[error(
+		"You're signed in as this player to look only. Start again with changes \
+		 allowed to do this."
+	)]
+	ImpersonationReadOnly,
 	#[error(transparent)]
 	Party(PartyError),
 }
@@ -104,7 +114,7 @@ impl WebsocketError {
 		"own_session",
 		"host_not_in_party",
 		"host_offline",
-		"blocked",
+		"unavailable",
 		"already_in_session",
 		"already_invited_to_session",
 		"join_request_pending",
@@ -115,6 +125,8 @@ impl WebsocketError {
 		"shared_emote_pending",
 		"shared_emote_not_found",
 		"player_offline",
+		"cant_join_voice",
+		"impersonation_read_only",
 	];
 
 	/// Whether this error describes an internal failure whose message must not
@@ -158,6 +170,7 @@ impl WebsocketError {
 			Self::SharedEmotePending => Self::ERROR_CODES[20],
 			Self::SharedEmoteNotFound => Self::ERROR_CODES[21],
 			Self::SharedEmotePartnerOffline => Self::ERROR_CODES[22],
+			Self::ImpersonationReadOnly => Self::ERROR_CODES[24],
 			Self::Party(error) if error.is_internal() => Self::ERROR_CODES[1],
 			Self::Party(error) => error.code(),
 		}
@@ -253,6 +266,13 @@ pub enum ServerBoundPacket {
 	},
 	SetPartyState {
 		state: MemberState,
+	},
+	SetActivity {
+		kind: Option<ActivityKind>,
+		#[serde(default)]
+		server: Option<String>,
+		#[serde(default)]
+		detail: Option<String>,
 	},
 	StartPlayTogether {
 		destination: PlayDestination,
@@ -584,13 +604,42 @@ pub enum ClientBoundPacket {
 	FriendRemoved {
 		player: Uuid,
 	},
+	FriendPresenceChanged {
+		player: Uuid,
+		status: PlayerStatus,
+		custom_status: Option<CustomStatus>,
+		activity: Option<Activity>,
+		at: DateTime<Utc>,
+		#[serde(skip_serializing_if = "std::ops::Not::not")]
+		quiet: bool,
+	},
+	FriendSettingsChanged {
+		friend: Uuid,
+		notify_online: bool,
+		best_friend: bool,
+	},
+	SocialSettingsChanged {
+		#[serde(flatten)]
+		settings: SocialSettingsView,
+	},
+	ProfileSettingsChanged {
+		#[serde(flatten)]
+		settings: ProfileSettings,
+	},
+	BlocksChanged {
+		player: Uuid,
+		blocked: bool,
+	},
 	GroupMessageReceived {
 		group_id: i32,
 		message_id: i64,
 		sender: Uuid,
 		content: String,
+		sent_at: DateTime<FixedOffset>,
 		session_invite_id: Option<i32>,
 		session_invite_status: Option<SessionInviteStatus>,
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		sent_by_staff: bool,
 	},
 	GroupMessageEdited {
 		group_id: i32,
@@ -601,10 +650,31 @@ pub enum ClientBoundPacket {
 	GroupMessageDeleted {
 		group_id: i32,
 		message_id: i64,
+		deleted_by: MessageDeletedBy,
 	},
 	GroupRenamed {
 		group_id: i32,
 		name: String,
+	},
+	GroupUnreadChanged {
+		group_id: i32,
+		unread: u64,
+		total: u64,
+		unmuted_total: u64,
+	},
+	GroupOwnerChanged {
+		group_id: i32,
+		owner: Uuid,
+		previous: Option<Uuid>,
+	},
+	GroupMemberLeft {
+		group_id: i32,
+		player: Uuid,
+		removed_by: Option<Uuid>,
+	},
+	GroupMuteChanged {
+		group_id: i32,
+		muted_until: Option<DateTime<FixedOffset>>,
 	},
 	GlobalChatMessageReceived {
 		message_id: i64,
@@ -631,6 +701,9 @@ pub enum ClientBoundPacket {
 	PartyLeft {
 		party_id: Uuid,
 		reason: PartyLeftReason,
+	},
+	PartyVoiceElsewhere {
+		active: bool,
 	},
 	PartyInviteReceived {
 		invite: PartyInvite,

@@ -61,6 +61,8 @@ pub(crate) struct ReencryptArgs {
 	pub(crate) batch_size: u64,
 	#[bpaf(long("check"), switch)]
 	pub(crate) check: bool,
+	#[bpaf(long("seal-plaintext"), switch)]
+	pub(crate) seal_plaintext: bool,
 }
 
 #[derive(Clone, Debug, Bpaf)]
@@ -75,6 +77,19 @@ pub(crate) struct SupportGroupsArgs {
 	pub(crate) out: PathBuf,
 	#[bpaf(long("delete"), switch)]
 	pub(crate) delete: bool,
+	#[bpaf(
+		long("message-encryption-keys"),
+		argument::<String>("KEYS"),
+		map(Secret),
+		fallback_with(secret_or_empty("MESSAGE_ENCRYPTION_KEYS"))
+	)]
+	pub(crate) message_encryption_keys: Secret,
+	#[bpaf(
+		long("message-encryption-key-id"),
+		env("MESSAGE_ENCRYPTION_KEY_ID"),
+		fallback(String::new())
+	)]
+	pub(crate) message_encryption_key_id: String,
 }
 
 #[derive(Clone, Debug, Bpaf)]
@@ -352,6 +367,14 @@ pub(crate) struct ServeArgs {
 		fallback(String::new())
 	)]
 	pub(crate) message_encryption_key_id: String,
+	#[bpaf(
+		long("allow-plaintext-messages"),
+		env("MESSAGE_ENCRYPTION_ALLOW_PLAINTEXT"),
+		argument::<String>("FLAG"),
+		map(|flag| flag == "1" || flag.eq_ignore_ascii_case("true")),
+		fallback(false)
+	)]
+	pub(crate) allow_plaintext_messages: bool,
 	#[bpaf(
 		long("support-public-url"),
 		env("SUPPORT_PUBLIC_URL"),

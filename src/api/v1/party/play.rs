@@ -26,7 +26,7 @@ use super::{
 use crate::api::{
 	ApiState,
 	v0::{
-		account::AuthenticatedPlayer,
+		account::{AuthenticatedPlayer, Impersonated},
 		sessions::{SessionError, SessionInvite, invite_to_session, load_session},
 		social::{are_friends, is_blocked_either_way},
 		websocket::{
@@ -284,6 +284,7 @@ pub(super) fn session_error(error: SessionError) -> PartyError {
 async fn invite_party(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
+	Impersonated(impersonation): Impersonated,
 	Path(session_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<Vec<SessionInvite>>), PartyError> {
 	let _guard = state.party.lock().await;
@@ -319,7 +320,7 @@ async fn invite_party(
 		}
 		let friends = are_friends(&state, player.id, member.id).await?;
 		invites.push(
-			invite_to_session(&state, &player, &session, &member, friends)
+			invite_to_session(&state, &player, &session, &member, friends, impersonation)
 				.await
 				.map_err(session_error)?,
 		);

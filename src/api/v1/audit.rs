@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+	collections::{HashMap, HashSet},
+	fmt::{self, Display, Formatter},
+	str::FromStr,
+	sync::OnceLock
+};
 
 use aide::{
 	OperationIo,
@@ -8,14 +13,15 @@ use aide::{
 };
 use axum::{
 	Json,
-	extract::{Query, State},
+	extract::{Path, Query, State},
 	http::StatusCode,
 	response::{IntoResponse, Response}
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
-	admin_audit_events, api_token, bundles, cosmetic, discount, prelude::*, role,
-	sea_orm_active_enums::AuditVia, user
+	admin_audit_events, api_token, bundles, cosmetic, discount, groups, prelude::*, role,
+	sea_orm_active_enums::{AuditVia, ImpersonationMode, ImpersonationVia, StaffAccessScope},
+	staff_access_log, staff_impersonations, user
 };
 use schemars::JsonSchema;
 use sea_orm::{
@@ -25,8 +31,9 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
+	QueryTrait,
 	Select,
-	sea_query::Expr
+	sea_query::{Expr, SelectStatement}
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,13 +42,15 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
-		admin_audit::{PLAYER_KIND, target_ref},
+		admin_audit::{Actor, PLAYER_KIND, target_ref},
 		permissions::{Require, RequirePlayer, perm}
 	},
 	utils::pagination::{Cursor, CursorPage, CursorQuery, Page, split_page}
 };
 
 const TOKEN_PREFIX: &str = "token:";
+const AUDIT_SOURCE: u8 = 1;
+const ACCESS_SOURCE: u8 = 0;
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 const LABELS: &[(&str, &str)] = &[
@@ -50,6 +59,7 @@ const LABELS: &[(&str, &str)] = &[
 	("revokeAdminGrant", "Removed a cosmetic from a player"),
 	("revokeAdminGrantBulk", "Removed cosmetics from players"),
 	("impersonatePlayer", "Signed in as a player"),
+	("endImpersonation", "Ended a sign-in as a player"),
 	("adminSetPlayerInvites", "Changed a player's invites"),
 	("adminLinkPlayerAccount", "Linked an account to a player"),
 	("adminUnlinkPlayerAccount", "Unlinked a player's account"),
@@ -342,6 +352,10 @@ fn past_tense(summary: &str) -> String {
 pub enum AuditError {
 	#[error("`actor` must be a player UUID or token:<id>")]
 	InvalidActor,
+	#[error("`cursor` isn't one this list returned")]
+	InvalidCursor,
+	#[error("There's no audit event with that ID")]
+	NotFound,
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr)
 }
@@ -350,7 +364,8 @@ impl IntoResponse for AuditError {
 	fn into_response(self) -> Response {
 		crate::api::admin_error_response(
 			match self {
-				Self::InvalidActor => StatusCode::BAD_REQUEST,
+				Self::InvalidActor | Self::InvalidCursor => StatusCode::BAD_REQUEST,
+				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR
 			},
 			self
@@ -375,7 +390,14 @@ pub struct AuditFilter {
 	outcome: Option<Outcome>,
 	tool: Option<String>,
 	from: Option<DateTime<FixedOffset>>,
-	to: Option<DateTime<FixedOffset>>
+	to: Option<DateTime<FixedOffset>>,
+	impersonation: Option<Uuid>
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuditPageQuery {
+	cursor: Option<String>,
+	limit: Option<u64>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -408,6 +430,8 @@ pub struct AuditEvent {
 	status: u16,
 	outcome: Outcome,
 	confirmed_by: Option<String>,
+	impersonation_id: Option<Uuid>,
+	impersonating: Option<AuditPerson>,
 	created_at: DateTime<FixedOffset>
 }
 
@@ -416,6 +440,87 @@ pub struct AuditTarget {
 	kind: String,
 	id: String,
 	label: Option<String>
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AuditPerson {
+	uuid: Uuid,
+	username: Option<String>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AccessEvent {
+	id: i32,
+	actor_uuid: Option<Uuid>,
+	actor_username: Option<String>,
+	api_token_id: Option<i32>,
+	api_token_label: Option<String>,
+	via: Option<AuditVia>,
+	action: &'static str,
+	scope: StaffAccessScope,
+	targets: Vec<AuditTarget>,
+	reason: Option<String>,
+	mode: Option<ImpersonationMode>,
+	full_reason: Option<String>,
+	impersonation_id: Option<Uuid>,
+	expires_at: Option<DateTime<FixedOffset>>,
+	ended_at: Option<DateTime<FixedOffset>>,
+	ended_by: Option<AuditPerson>,
+	active: bool,
+	outcome: Outcome,
+	created_at: DateTime<FixedOffset>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuditRow {
+	Audit(AuditEvent),
+	Access(AccessEvent)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Position {
+	at: i64,
+	source: u8,
+	id: i64
+}
+
+impl Display for Position {
+	fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+		write!(f, "{}.{}.{}", self.at, self.source, self.id)
+	}
+}
+
+impl FromStr for Position {
+	type Err = ();
+
+	fn from_str(raw: &str) -> Result<Self, Self::Err> {
+		let mut parts = raw.splitn(3, '.');
+		let mut next = || parts.next().ok_or(());
+		let at = next()?.parse().map_err(|_| ())?;
+		let source = next()?.parse().map_err(|_| ())?;
+		let id = next()?.parse().map_err(|_| ())?;
+		if source != AUDIT_SOURCE && source != ACCESS_SOURCE {
+			return Err(());
+		}
+		Ok(Self { at, source, id })
+	}
+}
+
+fn audit_position(row: &admin_audit_events::Model) -> Position {
+	Position {
+		at: row.created_at.timestamp_micros(),
+		source: AUDIT_SOURCE,
+		id: row.id
+	}
+}
+
+fn access_position(row: &staff_access_log::Model) -> Position {
+	Position {
+		at: row.created_at.timestamp_micros(),
+		source: ACCESS_SOURCE,
+		id: row.id.into()
+	}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -583,19 +688,37 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listAuditEvents")
 		.summary("List audit events")
 		.description(
-			"Lists staff writes to permission-gated routes, newest first: who made \
-			 them (a dashboard player or an API token), whether they came from the \
-			 panel, MCP or a direct API call, the route and its IDs, a readable \
-			 `action`, the input with secrets, file bytes and message text left out, \
-			 the response status, and for a confirm tool how the person confirmed it \
-			 (`confirmed_by`: `elicitation` or `code`). Filter by `actor` (a player UUID, or \
+			"Lists staff writes to permission-gated routes and the staff access log, \
+			 newest first. Rows with `kind: audit` are writes: who made them (a \
+			 dashboard player or an API token), whether they came from the panel, MCP \
+			 or a direct API call, the route and its IDs, a readable `action`, the \
+			 input with secrets, file bytes and message text left out, the response \
+			 status, for a confirm tool how the person confirmed it (`confirmed_by`: \
+			 `elicitation` or `code`), and for a write made while signed in as a \
+			 player the sign-in (`impersonation_id`) and the player (`impersonating`). \
+			 Rows with `kind: access` are staff sign-ins as players, message history \
+			 views and report views, with the reason, the mode and when a sign-in \
+			 ends or ended. Access rows match `actor`, `target`, `via`, \
+			 `impersonation` and the dates, and are left out when `route`, \
+			 `tool` or a non-`ok` `outcome` is set. Filter by `actor` (a player UUID, or \
 			 `token:<id>`), `via` (`panel`, `mcp` or `api`), `route` (the exact route \
 			 template, such as `/v1/admin/settings`), `target` (what the call was \
 			 about, typed as `<kind>:<id>` such as `player:<uuid>`, `cosmetic:12`, \
 			 `bundle:12` or `discount:5`, or a bare ID that matches any kind), \
-			 `outcome` (`ok`, `failed` or `denied`), `tool` (the MCP tool name) and \
-			 `from`/`to` (RFC 3339 times). Pass the returned `cursor` back for the \
+			 `outcome` (`ok`, `failed` or `denied`), `tool` (the MCP tool name), \
+			 `impersonation` (a sign-in ID: the sign-in and the writes made during it) \
+			 and `from`/`to` (RFC 3339 times). Pass the returned `cursor` back for the \
 			 next page. Requires `ADMINISTRATOR`."
+		)
+		.tag("audit")
+}
+
+fn get_doc(op: TransformOperation) -> TransformOperation {
+	op.id("getAuditEvent")
+		.summary("Get an audit event")
+		.description(
+			"One audit row by its ID, in the same shape as a `kind: audit` row from \
+			 `listAuditEvents`. Requires `ADMINISTRATOR`."
 		)
 		.tag("audit")
 }
@@ -618,40 +741,208 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.api_route("/admin/audit", get_with(self::list, self::list_doc))
 		.api_route("/admin/audit/mine", get_with(self::mine, self::mine_doc))
+		.api_route("/admin/audit/events/{id}", get_with(self::get, self::get_doc))
 }
 
-fn empty() -> Json<CursorPage<AuditEvent>> {
+fn empty<T>() -> Json<CursorPage<T>> {
 	Json(CursorPage {
 		items: Vec::new(),
 		cursor: None
 	})
 }
 
+async fn user_id(state: &ApiState, uuid: Uuid) -> Result<Option<i32>, AuditError> {
+	Ok(User::find()
+		.filter(user::Column::MinecraftUuid.eq(uuid))
+		.one(&state.database)
+		.await?
+		.map(|player| player.id))
+}
+
+fn time_of(micros: i64) -> Result<DateTime<FixedOffset>, AuditError> {
+	DateTime::from_timestamp_micros(micros)
+		.map(|at| at.fixed_offset())
+		.ok_or(AuditError::InvalidCursor)
+}
+
+fn audit_after(position: Position) -> Result<Condition, AuditError> {
+	let at = time_of(position.at)?;
+	let condition = Condition::any().add(admin_audit_events::Column::CreatedAt.lt(at));
+	Ok(if position.source == AUDIT_SOURCE {
+		condition.add(
+			admin_audit_events::Column::CreatedAt
+				.eq(at)
+				.and(admin_audit_events::Column::Id.lt(position.id))
+		)
+	} else {
+		condition
+	})
+}
+
+fn access_after(position: Position) -> Result<Condition, AuditError> {
+	let at = time_of(position.at)?;
+	let condition = Condition::any().add(staff_access_log::Column::CreatedAt.lt(at));
+	Ok(if position.source == AUDIT_SOURCE {
+		condition.add(staff_access_log::Column::CreatedAt.eq(at))
+	} else {
+		let id = i32::try_from(position.id).map_err(|_| AuditError::InvalidCursor)?;
+		condition.add(
+			staff_access_log::Column::CreatedAt
+				.eq(at)
+				.and(staff_access_log::Column::Id.lt(id))
+		)
+	})
+}
+
+fn signed_in_as(user_id: i32) -> SelectStatement {
+	StaffImpersonations::find()
+		.select_only()
+		.column(staff_impersonations::Column::Id)
+		.filter(staff_impersonations::Column::TargetUserId.eq(user_id))
+		.into_query()
+}
+
+fn target_player(raw: &str, reference: Option<&str>) -> Option<Uuid> {
+	match reference {
+		Some(reference) => reference
+			.strip_prefix(PLAYER_KIND)
+			.and_then(|rest| rest.strip_prefix(':'))
+			.and_then(|id| Uuid::parse_str(id).ok()),
+		None => Uuid::parse_str(raw).ok()
+	}
+}
+
+fn matching(column: staff_access_log::Column, id: &str) -> Option<Condition> {
+	id.parse::<i64>()
+		.ok()
+		.map(|id| Condition::all().add(column.eq(id)))
+}
+
+async fn access_target(
+	state: &ApiState,
+	raw: &str
+) -> Result<Option<Condition>, AuditError> {
+	let Some(reference) = typed_target(raw) else {
+		let mut any = Condition::any();
+		let mut matched = false;
+		if let Ok(uuid) = Uuid::parse_str(raw) {
+			any = any.add(staff_access_log::Column::ImpersonationId.eq(uuid));
+			if let Some(id) = user_id(state, uuid).await? {
+				any = any
+					.add(staff_access_log::Column::TargetId.eq(id))
+					.add(staff_access_log::Column::ImpersonationId.in_subquery(signed_in_as(id)));
+			}
+			matched = true;
+		}
+		if let Ok(id) = raw.parse::<i64>() {
+			any = any
+				.add(staff_access_log::Column::GroupId.eq(id))
+				.add(staff_access_log::Column::MessageId.eq(id))
+				.add(staff_access_log::Column::ReportId.eq(id));
+			matched = true;
+		}
+		return Ok(matched.then_some(any));
+	};
+	let Some((kind, id)) = reference.split_once(':') else {
+		return Ok(None);
+	};
+	Ok(match kind {
+		PLAYER_KIND => match Uuid::parse_str(id) {
+			Ok(uuid) => user_id(state, uuid).await?.map(|id| {
+				Condition::any()
+					.add(staff_access_log::Column::TargetId.eq(id))
+					.add(staff_access_log::Column::ImpersonationId.in_subquery(signed_in_as(id)))
+			}),
+			Err(_) => None
+		},
+		"impersonation" => Uuid::parse_str(id)
+			.ok()
+			.map(|uuid| Condition::all().add(staff_access_log::Column::ImpersonationId.eq(uuid))),
+		"group" => matching(staff_access_log::Column::GroupId, id),
+		"message" => matching(staff_access_log::Column::MessageId, id),
+		"report" => matching(staff_access_log::Column::ReportId, id),
+		_ => None
+	})
+}
+
+async fn access_select(
+	state: &ApiState,
+	filter: &AuditFilter,
+	actor: Option<Actor>
+) -> Result<Option<Select<StaffAccessLog>>, AuditError> {
+	if cleaned(filter.route.as_deref()).is_some()
+		|| cleaned(filter.tool.as_deref()).is_some()
+		|| matches!(filter.outcome, Some(Outcome::Failed | Outcome::Denied))
+	{
+		return Ok(None);
+	}
+	let mut select = StaffAccessLog::find();
+	match actor {
+		Some(Actor::Player(id)) => {
+			select = select.filter(staff_access_log::Column::StaffId.eq(id));
+		}
+		Some(Actor::Token(id)) => {
+			select = select.filter(staff_access_log::Column::ApiTokenId.eq(id));
+		}
+		None => {}
+	}
+	if let Some(via) = filter.via {
+		select = select.filter(staff_access_log::Column::Via.eq(via));
+	}
+	if let Some(raw) = cleaned(filter.target.as_deref()) {
+		let Some(condition) = access_target(state, raw).await? else {
+			return Ok(None);
+		};
+		select = select.filter(condition);
+	}
+	if let Some(impersonation) = filter.impersonation {
+		select = select.filter(staff_access_log::Column::ImpersonationId.eq(impersonation));
+	}
+	if let Some(from) = filter.from {
+		select = select.filter(staff_access_log::Column::CreatedAt.gte(from));
+	}
+	if let Some(to) = filter.to {
+		select = select.filter(staff_access_log::Column::CreatedAt.lt(to));
+	}
+	Ok(Some(select))
+}
+
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn list(
 	State(state): State<ApiState>,
 	_auth: Require<{ perm::ADMINISTRATOR }>,
-	Query(query): Query<CursorQuery>,
+	Query(query): Query<AuditPageQuery>,
 	Query(filter): Query<AuditFilter>
-) -> Result<Json<CursorPage<AuditEvent>>, AuditError> {
-	let mut select = AdminAuditEvents::find();
-
-	if let Some(raw) = cleaned(filter.actor.as_deref()) {
-		match parse_actor(raw)? {
-			ActorFilter::Token(id) => {
-				select = select.filter(admin_audit_events::Column::ApiTokenId.eq(id));
-			}
+) -> Result<Json<CursorPage<AuditRow>>, AuditError> {
+	let fetch = Page::new(None, query.limit).fetch_limit();
+	let after = query
+		.cursor
+		.as_deref()
+		.map(str::parse::<Position>)
+		.transpose()
+		.map_err(|_| AuditError::InvalidCursor)?;
+	let actor = match cleaned(filter.actor.as_deref()) {
+		Some(raw) => Some(match parse_actor(raw)? {
+			ActorFilter::Token(id) => Actor::Token(id),
 			ActorFilter::Player(uuid) => {
-				let Some(player) = User::find()
-					.filter(user::Column::MinecraftUuid.eq(uuid))
-					.one(&state.database)
-					.await?
-				else {
+				let Some(id) = user_id(&state, uuid).await? else {
 					return Ok(empty());
 				};
-				select = select.filter(admin_audit_events::Column::ActorUserId.eq(player.id));
+				Actor::Player(id)
 			}
+		}),
+		None => None
+	};
+
+	let mut select = AdminAuditEvents::find();
+	match actor {
+		Some(Actor::Player(id)) => {
+			select = select.filter(admin_audit_events::Column::ActorUserId.eq(id));
 		}
+		Some(Actor::Token(id)) => {
+			select = select.filter(admin_audit_events::Column::ApiTokenId.eq(id));
+		}
+		None => {}
 	}
 	if let Some(via) = filter.via {
 		select = select.filter(admin_audit_events::Column::Via.eq(via));
@@ -660,7 +951,9 @@ async fn list(
 		select = select.filter(admin_audit_events::Column::Route.eq(route));
 	}
 	if let Some(target) = cleaned(filter.target.as_deref()) {
-		select = select.filter(match typed_target(target) {
+		let reference = typed_target(target);
+		let player = target_player(target, reference.as_deref());
+		let mut condition = Condition::any().add(match reference {
 			Some(reference) => Expr::cust_with_values(
 				"admin_audit_target_refs(admin_audit_events.target) @> ARRAY(SELECT $1)",
 				[reference]
@@ -670,15 +963,109 @@ async fn list(
 				[target.to_owned()]
 			)
 		});
+		if let Some(uuid) = player
+			&& let Some(id) = user_id(&state, uuid).await?
+		{
+			condition = condition
+				.add(admin_audit_events::Column::ImpersonationId.in_subquery(signed_in_as(id)));
+		}
+		select = select.filter(condition);
 	}
-	let select = narrow(
+	if let Some(impersonation) = filter.impersonation {
+		select = select.filter(admin_audit_events::Column::ImpersonationId.eq(impersonation));
+	}
+	let mut select = narrow(
 		select,
 		filter.tool.as_deref(),
 		filter.outcome,
 		filter.from,
 		filter.to
 	);
-	page(&state, select, query).await.map(Json)
+	let mut access = access_select(&state, &filter, actor).await?;
+	if let Some(after) = after {
+		select = select.filter(audit_after(after)?);
+		let condition = access_after(after)?;
+		access = access.map(|access| access.filter(condition));
+	}
+
+	let audit_rows = select
+		.order_by_desc(admin_audit_events::Column::CreatedAt)
+		.order_by_desc(admin_audit_events::Column::Id)
+		.limit(fetch)
+		.all(&state.database)
+		.await?;
+	let access_rows = match access {
+		Some(select) =>
+			select
+				.order_by_desc(staff_access_log::Column::CreatedAt)
+				.order_by_desc(staff_access_log::Column::Id)
+				.limit(fetch)
+				.all(&state.database)
+				.await?,
+		None => Vec::new()
+	};
+
+	let mut merged: Vec<Position> = audit_rows
+		.iter()
+		.map(audit_position)
+		.chain(access_rows.iter().map(access_position))
+		.collect();
+	merged.sort_by(|a, b| b.cmp(a));
+	let limit = usize::try_from(fetch.saturating_sub(1)).unwrap_or(usize::MAX);
+	let cursor = (merged.len() > limit)
+		.then(|| {
+			merged.truncate(limit);
+			merged.last().map(Position::to_string)
+		})
+		.flatten();
+	let kept_audit: Vec<admin_audit_events::Model> = audit_rows
+		.into_iter()
+		.filter(|row| merged.contains(&audit_position(row)))
+		.collect();
+	let kept_access: Vec<staff_access_log::Model> = access_rows
+		.into_iter()
+		.filter(|row| merged.contains(&access_position(row)))
+		.collect();
+
+	let mut audits: HashMap<i64, AuditEvent> = events(&state, kept_audit)
+		.await?
+		.into_iter()
+		.map(|event| (event.id, event))
+		.collect();
+	let mut accesses: HashMap<i32, AccessEvent> = access_events(&state, kept_access)
+		.await?
+		.into_iter()
+		.map(|event| (event.id, event))
+		.collect();
+	let items = merged
+		.into_iter()
+		.filter_map(|position| match position.source {
+			AUDIT_SOURCE => audits.remove(&position.id).map(AuditRow::Audit),
+			_ => i32::try_from(position.id)
+				.ok()
+				.and_then(|id| accesses.remove(&id))
+				.map(AuditRow::Access)
+		})
+		.collect();
+
+	Ok(Json(CursorPage { items, cursor }))
+}
+
+#[tracing::instrument(level = "debug", skip(state, _auth))]
+async fn get(
+	State(state): State<ApiState>,
+	_auth: Require<{ perm::ADMINISTRATOR }>,
+	Path(id): Path<i64>
+) -> Result<Json<AuditRow>, AuditError> {
+	let row = AdminAuditEvents::find_by_id(id)
+		.one(&state.database)
+		.await?
+		.ok_or(AuditError::NotFound)?;
+	events(&state, vec![row])
+		.await?
+		.pop()
+		.map(|event| Json(AuditRow::Audit(event)))
+		.ok_or(AuditError::NotFound)
 }
 
 #[tracing::instrument(level = "debug", skip(state, player))]
@@ -723,26 +1110,86 @@ async fn page(
 		.all(&state.database)
 		.await?;
 	let (rows, cursor) = split_page(rows, page, |row| Cursor { rank: row.id, id: 0 });
+	Ok(CursorPage {
+		items: events(state, rows).await?,
+		cursor
+	})
+}
 
-	let players: HashMap<i32, user::Model> = User::find()
-		.filter(user::Column::Id.is_in(rows.iter().filter_map(|row| row.actor_user_id)))
+async fn people(
+	state: &ApiState,
+	ids: HashSet<i32>
+) -> Result<HashMap<i32, user::Model>, AuditError> {
+	if ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	Ok(User::find()
+		.filter(user::Column::Id.is_in(ids))
 		.all(&state.database)
 		.await?
 		.into_iter()
 		.map(|player| (player.id, player))
-		.collect();
-	let tokens: HashMap<i32, String> = ApiToken::find()
-		.filter(api_token::Column::Id.is_in(rows.iter().filter_map(|row| row.api_token_id)))
+		.collect())
+}
+
+async fn token_labels(
+	state: &ApiState,
+	ids: HashSet<i32>
+) -> Result<HashMap<i32, String>, AuditError> {
+	if ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	Ok(ApiToken::find()
+		.filter(api_token::Column::Id.is_in(ids))
 		.all(&state.database)
 		.await?
 		.into_iter()
 		.map(|token| (token.id, token.label))
+		.collect())
+}
+
+async fn impersonations(
+	state: &ApiState,
+	ids: HashSet<Uuid>
+) -> Result<HashMap<Uuid, staff_impersonations::Model>, AuditError> {
+	if ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	Ok(StaffImpersonations::find()
+		.filter(staff_impersonations::Column::Id.is_in(ids))
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|row| (row.id, row))
+		.collect())
+}
+
+fn person(players: &HashMap<i32, user::Model>, id: Option<i32>) -> Option<AuditPerson> {
+	id.and_then(|id| players.get(&id)).map(|player| AuditPerson {
+		uuid: player.minecraft_uuid,
+		username: player.username.clone()
+	})
+}
+
+async fn events(
+	state: &ApiState,
+	rows: Vec<admin_audit_events::Model>
+) -> Result<Vec<AuditEvent>, AuditError> {
+	let sign_in_ids = rows.iter().filter_map(|row| row.impersonation_id).collect();
+	let sign_ins = impersonations(state, sign_in_ids).await?;
+	let player_ids = rows
+		.iter()
+		.filter_map(|row| row.actor_user_id)
+		.chain(sign_ins.values().filter_map(|row| row.target_user_id))
 		.collect();
+	let players = people(state, player_ids).await?;
+	let token_ids = rows.iter().filter_map(|row| row.api_token_id).collect();
+	let tokens = token_labels(state, token_ids).await?;
 	let targets: Vec<(String, String)> =
 		rows.iter().flat_map(|row| targets_of(&row.target)).collect();
 	let labels = target_labels(state, &targets).await?;
 
-	let items = rows
+	Ok(rows
 		.into_iter()
 		.map(|row| {
 			let player = row.actor_user_id.and_then(|id| players.get(&id));
@@ -755,6 +1202,10 @@ async fn page(
 					id
 				})
 				.collect();
+			let impersonating = row
+				.impersonation_id
+				.and_then(|id| sign_ins.get(&id))
+				.and_then(|sign_in| person(&players, sign_in.target_user_id));
 			AuditEvent {
 				id: row.id,
 				actor_uuid: player.map(|player| player.minecraft_uuid),
@@ -775,12 +1226,116 @@ async fn page(
 				status: u16::try_from(row.status).unwrap_or_default(),
 				outcome: outcome_of(row.status),
 				confirmed_by: row.confirmed_by,
+				impersonation_id: row.impersonation_id,
+				impersonating,
 				created_at: row.created_at
 			}
 		})
-		.collect();
+		.collect())
+}
 
-	Ok(CursorPage { items, cursor })
+fn access_action(scope: &StaffAccessScope) -> &'static str {
+	match scope {
+		StaffAccessScope::Impersonation => "Signed in as a player",
+		StaffAccessScope::MessageHistory => "Read a player's messages",
+		StaffAccessScope::Report => "Opened a report"
+	}
+}
+
+async fn access_events(
+	state: &ApiState,
+	rows: Vec<staff_access_log::Model>
+) -> Result<Vec<AccessEvent>, AuditError> {
+	let sign_in_ids = rows.iter().filter_map(|row| row.impersonation_id).collect();
+	let sign_ins = impersonations(state, sign_in_ids).await?;
+	let player_ids = rows
+		.iter()
+		.flat_map(|row| [row.staff_id, row.target_id])
+		.chain(sign_ins.values().map(|row| row.ended_by))
+		.flatten()
+		.collect();
+	let players = people(state, player_ids).await?;
+	let token_ids = rows.iter().filter_map(|row| row.api_token_id).collect();
+	let tokens = token_labels(state, token_ids).await?;
+	let group_ids: HashSet<i32> = rows.iter().filter_map(|row| row.group_id).collect();
+	let group_names: HashMap<i32, String> = if group_ids.is_empty() {
+		HashMap::new()
+	} else {
+		Groups::find()
+			.filter(groups::Column::Id.is_in(group_ids))
+			.all(&state.database)
+			.await?
+			.into_iter()
+			.filter_map(|group| Some((group.id, group.name?)))
+			.collect()
+	};
+	let now = Utc::now();
+
+	Ok(rows
+		.into_iter()
+		.map(|row| {
+			let staff = row.staff_id.and_then(|id| players.get(&id));
+			let sign_in = row.impersonation_id.and_then(|id| sign_ins.get(&id));
+			let mut targets = Vec::new();
+			if let Some(player) = person(&players, row.target_id) {
+				targets.push(AuditTarget {
+					kind: PLAYER_KIND.to_owned(),
+					id: player.uuid.to_string(),
+					label: player.username
+				});
+			}
+			if let Some(id) = row.group_id {
+				targets.push(AuditTarget {
+					kind: "group".to_owned(),
+					id: id.to_string(),
+					label: group_names.get(&id).cloned()
+				});
+			}
+			if let Some(id) = row.message_id {
+				targets.push(AuditTarget {
+					kind: "message".to_owned(),
+					id: id.to_string(),
+					label: None
+				});
+			}
+			if let Some(id) = row.report_id {
+				targets.push(AuditTarget {
+					kind: "report".to_owned(),
+					id: id.to_string(),
+					label: None
+				});
+			}
+			let via = row.via.or(match (sign_in.map(|sign_in| sign_in.via), row.api_token_id) {
+				(Some(ImpersonationVia::Panel), _) => Some(AuditVia::Panel),
+				(Some(ImpersonationVia::Mcp), _) => Some(AuditVia::Mcp),
+				(None, Some(_)) => Some(AuditVia::Api),
+				(None, None) => Some(AuditVia::Panel)
+			});
+			AccessEvent {
+				id: row.id,
+				actor_uuid: staff.map(|staff| staff.minecraft_uuid),
+				actor_username: staff.and_then(|staff| staff.username.clone()),
+				api_token_id: row.api_token_id,
+				api_token_label: row.api_token_id.and_then(|id| tokens.get(&id).cloned()),
+				via,
+				action: access_action(&row.scope),
+				scope: row.scope,
+				targets,
+				reason: row.reason,
+				mode: row.mode,
+				full_reason: row.full_reason,
+				impersonation_id: row.impersonation_id,
+				expires_at: sign_in.map(|sign_in| sign_in.expires_at),
+				ended_at: sign_in.and_then(|sign_in| sign_in.ended_at).or(row.ended_at),
+				ended_by: sign_in.and_then(|sign_in| person(&players, sign_in.ended_by)),
+				active: sign_in.is_some_and(|sign_in| {
+					sign_in.ended_at.is_none() && sign_in.expires_at > now
+				}),
+				outcome: Outcome::Ok,
+				created_at: row.created_at
+			}
+		})
+		.collect())
 }
 
 #[cfg(test)]

@@ -28,7 +28,12 @@ use super::{
 	webhook::{broadcast, run},
 };
 use crate::{
-	api::{ApiState, buyer::BuyerRegion, rate_limit::address_key},
+	api::{
+		ApiState,
+		buyer::BuyerRegion,
+		rate_limit::address_key,
+		v0::account::NotImpersonated,
+	},
 	database::{DatabaseTransactionExt, DatabaseUserExt, OrderCharge},
 	paynow::{
 		Customer, PayNowError,
@@ -208,6 +213,7 @@ pub fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 #[tracing::instrument(level = "debug", skip(state))]
 pub(super) async fn endpoint(
 	State(state): State<ApiState>,
+	_: NotImpersonated,
 	BuyerIp(ip): BuyerIp,
 	buyer_region: BuyerRegion,
 	Json(request): Json<CreateRequest>,

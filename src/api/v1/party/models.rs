@@ -3,7 +3,8 @@ use entities::sea_orm_active_enums::{
 	PartyInvitePolicy, PartyInviteStatus, PartyVoiceMode,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, from_value};
 use uuid::Uuid;
 
 const MAX_LOCATION_KEY_CHARS: usize = 64;
@@ -17,6 +18,7 @@ const MAX_DESTINATION_ADDRESS_CHARS: usize = 255;
 const MAX_DESTINATION_NAME_CHARS: usize = 64;
 const MAX_DESTINATION_MODS: usize = 300;
 const MAX_DESTINATION_MOD_CHARS: usize = 96;
+const MAX_VOICE_PROVIDERS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Party {
@@ -26,6 +28,7 @@ pub struct Party {
 	pub settings: PartySettings,
 	pub chat_group_id: Option<i32>,
 	pub voice: PartyVoice,
+	pub voice_provider: VoiceProviderId,
 	pub members: Vec<PartyMember>,
 }
 
@@ -50,6 +53,7 @@ pub struct PartyMember {
 	pub eos_product_user_id: Option<String>,
 	pub voice_hard_muted: bool,
 	pub soundboard_muted: bool,
+	pub can_join_voice: bool,
 	pub state: Option<MemberState>,
 }
 
@@ -187,6 +191,10 @@ pub struct MemberVoice {
 	pub mic_blocked: bool,
 	pub capabilities: Vec<VoiceTransport>,
 	pub transport: Option<VoiceTransport>,
+	#[serde(deserialize_with = "known_providers")]
+	pub providers: Vec<VoiceProviderId>,
+	#[serde(deserialize_with = "known_providers")]
+	pub preference: Vec<VoiceProviderId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -194,6 +202,57 @@ pub struct MemberVoice {
 pub enum VoiceTransport {
 	Rtc,
 	P2p,
+}
+
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	Hash,
+	PartialOrd,
+	Ord,
+	Serialize,
+	Deserialize,
+	JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceProviderId {
+	EosRtc,
+	EosP2p,
+	Discord,
+}
+
+impl VoiceProviderId {
+	pub(in crate::api) const DEFAULT_ORDER: [Self; 3] =
+		[Self::EosRtc, Self::EosP2p, Self::Discord];
+
+	pub(in crate::api) fn transport(self) -> VoiceTransport {
+		match self {
+			Self::EosRtc => VoiceTransport::Rtc,
+			Self::EosP2p | Self::Discord => VoiceTransport::P2p,
+		}
+	}
+}
+
+impl From<VoiceTransport> for VoiceProviderId {
+	fn from(transport: VoiceTransport) -> Self {
+		match transport {
+			VoiceTransport::Rtc => Self::EosRtc,
+			VoiceTransport::P2p => Self::EosP2p,
+		}
+	}
+}
+
+fn known_providers<'de, D: Deserializer<'de>>(
+	deserializer: D,
+) -> Result<Vec<VoiceProviderId>, D::Error> {
+	Ok(Option::<Vec<Value>>::deserialize(deserializer)?
+		.unwrap_or_default()
+		.into_iter()
+		.filter_map(|value| from_value(value).ok())
+		.collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -250,6 +309,22 @@ impl MemberState {
 		{
 			return Err("voice.capabilities lists a capability twice");
 		}
+		for list in [&self.voice.providers, &self.voice.preference] {
+			if list.len() > MAX_VOICE_PROVIDERS {
+				return Err(
+					"voice.providers and voice.preference take at most 8 entries",
+				);
+			}
+			if list
+				.iter()
+				.enumerate()
+				.any(|(index, provider)| list[..index].contains(provider))
+			{
+				return Err(
+					"voice.providers and voice.preference list each provider once",
+				);
+			}
+		}
 
 		if let Some(scene) = &self.scene {
 			scene.validate()?;
@@ -258,8 +333,21 @@ impl MemberState {
 		Ok(())
 	}
 
-	pub(in crate::api) fn blocks_rtc(&self) -> bool {
-		self.voice.in_voice && !self.voice.capabilities.contains(&VoiceTransport::Rtc)
+	pub(in crate::api) fn normalize_voice(&mut self, declares_providers: bool) {
+		if declares_providers {
+			return;
+		}
+		let mut providers = self
+			.voice
+			.capabilities
+			.iter()
+			.map(|transport| VoiceProviderId::from(*transport))
+			.collect::<Vec<_>>();
+		if !providers.contains(&VoiceProviderId::EosP2p) {
+			providers.push(VoiceProviderId::EosP2p);
+		}
+		self.voice.providers = providers;
+		self.voice.preference.clear();
 	}
 }
 
@@ -353,13 +441,6 @@ mod tests {
 		let duplicated = state(vec![VoiceTransport::Rtc, VoiceTransport::Rtc], true);
 		assert!(duplicated.validate().is_err());
 		assert!(state(vec![VoiceTransport::Rtc], true).validate().is_ok());
-	}
-
-	#[test]
-	fn only_voice_members_without_rtc_block_it() {
-		assert!(state(vec![VoiceTransport::P2p], true).blocks_rtc());
-		assert!(!state(vec![VoiceTransport::P2p], false).blocks_rtc());
-		assert!(!state(vec![VoiceTransport::Rtc], true).blocks_rtc());
 	}
 
 	#[test]
