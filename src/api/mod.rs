@@ -166,6 +166,7 @@ pub(crate) async fn start(args: ServeArgs) {
 	support::spawn_wait_estimator(state.clone());
 	support::spawn_issue_sync(state.clone());
 	oauth::spawn_sweeper(state.clone());
+	support::spawn_tracker(state.clone());
 
 	let mut openapi_v0 = OpenApi::default();
 	let v0 = v0::setup_router()

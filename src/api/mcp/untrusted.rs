@@ -85,7 +85,13 @@ struct Context {
 	to_agent: bool,
 	github: bool,
 	whispers: bool,
-	agent: bool
+	agent: bool,
+	breakdown: bool,
+	guess: bool,
+	severity: bool,
+	view: bool,
+	environment: bool,
+	fingerprint: bool
 }
 
 impl Context {
@@ -101,7 +107,13 @@ impl Context {
 			github: map.contains_key("repo")
 				|| matches!(parent, Some("similar" | "possible_duplicate")),
 			whispers: parent == Some("whispers"),
-			agent
+			agent,
+			breakdown: parent == Some("breakdown"),
+			guess: parent == Some("guess"),
+			severity: parent == Some("severity_provenance"),
+			view: map.contains_key("slug") && map.contains_key("filters"),
+			environment: parent == Some("top"),
+			fingerprint: parent == Some("fingerprints")
 		}
 	}
 
@@ -138,9 +150,21 @@ fn rule(key: &str, context: &Context) -> Option<Source> {
 		| "player_name" => Source::Profile,
 		"assignee_name" | "actor_name" | "note" | "escalation_note" | "fix_note"
 		| "block_reason" | "away_note" | "resolution_detail" | "previous" => Source::Staff,
-		"agent_notes" | "summary" | "question" => Source::Ai,
+		"agent_notes" | "summary" | "question" | "guess_reason" => Source::Ai,
 		"whisper" => Source::Whisper,
 		"title" | "labels" if context.github => Source::Github,
+		"body" | "author" | "assignees" if context.github => Source::Github,
+		"reason" if context.github || context.guess => Source::Ai,
+		"detail" if context.severity => Source::Ai,
+		"login" => Source::Github,
+		"source" if context.breakdown => Source::Github,
+		"name" if context.view => Source::Staff,
+		"severity_note" | "pin_note" | "manual_band_note" | "manual_by_name" => Source::Staff,
+		"value" if context.environment => Source::Client,
+		"first_version" | "last_version" => Source::Client,
+		"frames" | "exception" if context.fingerprint => Source::Client,
+		"workaround" | "approved_text" | "draft_text" | "written_by_name"
+		| "approved_by_name" | "sent_by_name" => Source::Staff,
 		_ => return None
 	})
 }
@@ -320,5 +344,41 @@ mod tests {
 		);
 		assert_eq!(view["items"][1]["tags"][1], json!(wrap(Source::Catalog, "b")));
 		assert_eq!(view["username"], json!(wrap(Source::Profile, "Alex")));
+	}
+
+	#[test]
+	fn tracker_text_is_marked_by_origin() {
+		let mut view = json!({
+			"items": [{
+				"repo": "Polyfrost/Chatting",
+				"title": "Crash on join",
+				"body": "Steps",
+				"summary": "Crashes on join",
+				"reason": "Crash label",
+				"assignees": ["octo"],
+				"source": "support",
+				"severity": "minor",
+				"severity_note": "Seen twice",
+				"breakdown": [{"signal": "kind", "source": "label crash"}]
+			}],
+			"assignees": [{"login": "octo", "count": 1}],
+			"views": [{"slug": "mine-1", "name": "Mine", "filters": {}}],
+			"project": {"slug": "chatting", "name": "Chatting"}
+		});
+		mark(&mut view);
+		let item = &view["items"][0];
+
+		assert_eq!(item["body"], json!(wrap(Source::Github, "Steps")));
+		assert_eq!(item["assignees"][0], json!(wrap(Source::Github, "octo")));
+		assert_eq!(item["summary"], json!(wrap(Source::Ai, "Crashes on join")));
+		assert_eq!(item["reason"], json!(wrap(Source::Ai, "Crash label")));
+		assert_eq!(item["severity_note"], json!(wrap(Source::Staff, "Seen twice")));
+		assert_eq!(item["breakdown"][0]["source"], json!(wrap(Source::Github, "label crash")));
+		assert_eq!(item["breakdown"][0]["signal"], json!("kind"));
+		assert_eq!(item["source"], json!("support"));
+		assert_eq!(item["severity"], json!("minor"));
+		assert_eq!(view["assignees"][0]["login"], json!(wrap(Source::Github, "octo")));
+		assert_eq!(view["views"][0]["name"], json!(wrap(Source::Staff, "Mine")));
+		assert_eq!(view["project"]["name"], json!("Chatting"));
 	}
 }

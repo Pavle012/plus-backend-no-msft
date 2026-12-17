@@ -28,7 +28,10 @@ use sea_orm::{
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::api::{ApiState, support::issue_sync};
+use crate::api::{
+	ApiState,
+	support::{issue_sync, tracker::webhook}
+};
 
 const SIGNATURE_HEADER: &str = "x-hub-signature-256";
 const EVENT_HEADER: &str = "x-github-event";
@@ -196,6 +199,8 @@ async fn process(state: &ApiState, delivery_id: &str) {
 		return;
 	};
 	let outcome = issue_sync::handle_delivery(state, &row.event, &payload).await;
+	let tracked = webhook::handle_delivery(state, &row.event, &payload).await;
+	let outcome = outcome.and(tracked);
 	let mut active: github_webhook_deliveries::ActiveModel = row.into();
 	match outcome {
 		Ok(()) => {

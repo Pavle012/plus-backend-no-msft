@@ -1479,9 +1479,13 @@ pub(super) async fn unlink(
 		json!({ "action": "unlinked", "issue_id": path.id })
 	)
 	.await?;
+	let issue = SupportIssues::find_by_id(path.id).one(&txn).await?;
 	txn.commit().await?;
 	count_comment::kick();
 	state.support_runtime.staff_events().ticket_updated(&ticket);
+	if let Some(issue) = issue {
+		issue_sync::tracker_attach(&issue.repo, issue.number);
+	}
 	Ok(StatusCode::NO_CONTENT)
 }
 

@@ -40,8 +40,8 @@ const DELAY: Duration = Duration::from_secs(30);
 const RETRY_AFTER: TimeDelta = TimeDelta::minutes(15);
 const BATCH: u64 = 20;
 const MAX_VALUES: usize = 8;
-const MINECRAFT_KEYS: [&str; 3] = ["minecraft_version", "minecraft", "mc_version"];
-const LOADER_KEYS: [&str; 2] = ["loader", "mod_loader"];
+pub(super) const MINECRAFT_KEYS: [&str; 3] = ["minecraft_version", "minecraft", "mc_version"];
+pub(super) const LOADER_KEYS: [&str; 2] = ["loader", "mod_loader"];
 
 static UPDATER: OnceLock<Debouncer> = OnceLock::new();
 
@@ -250,7 +250,7 @@ async fn post(
 	}
 }
 
-fn text_of<'a>(sources: &[Option<&'a Value>], keys: &[&str]) -> Option<&'a str> {
+pub(super) fn text_of<'a>(sources: &[Option<&'a Value>], keys: &[&str]) -> Option<&'a str> {
 	sources.iter().flatten().find_map(|source| {
 		keys.iter()
 			.find_map(|key| source.get(*key).and_then(Value::as_str))
@@ -259,7 +259,7 @@ fn text_of<'a>(sources: &[Option<&'a Value>], keys: &[&str]) -> Option<&'a str> 
 	})
 }
 
-fn capitalized(text: &str) -> String {
+pub(super) fn capitalized(text: &str) -> String {
 	let mut chars = text.chars();
 	match chars.next() {
 		Some(first) => first.to_uppercase().chain(chars).collect(),

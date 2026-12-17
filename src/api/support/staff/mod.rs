@@ -2,7 +2,7 @@ pub(in crate::api) mod access;
 mod agent_settings;
 pub(in crate::api) mod attachments;
 mod contacts;
-mod crashes;
+pub(in crate::api) mod crashes;
 mod escalation;
 pub(in crate::api) mod events;
 pub(in crate::api::support) mod exports;
@@ -31,7 +31,7 @@ mod screening;
 mod server;
 mod split;
 mod stats;
-mod test_builds;
+pub(in crate::api::support) mod test_builds;
 pub(in crate::api) mod tickets;
 pub(in crate::api) mod views;
 

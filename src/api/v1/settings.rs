@@ -13,7 +13,7 @@ use crate::api::{
 	settings::{Settings, SettingsError},
 	support::{
 		history::{self, ReasonQuery},
-		pointer
+		pointer, tracker
 	},
 };
 
@@ -57,6 +57,7 @@ async fn update(
 	let reason = query.cleaned()?;
 	let (before, settings) = state.settings.update(patch)?;
 	pointer::notify_config(&state, &before, &settings);
+	tracker::settings_changed(&state, &before, &settings);
 	tracing::info!(by = %staff, ?settings, "Changed server settings");
 	let actor = match &staff {
 		Caller::Player(player) => Some(player.id),

@@ -658,6 +658,10 @@ pub(crate) fn test_build_bad(file: &str, project: &str, version: Option<&str>) -
 
 pub(crate) const TEST_BUILD_TEAM: &str = "The Polyfrost team";
 
+pub(crate) fn known_workaround(workaround: &str) -> String {
+	format!("While the developers work on a fix, this may help: {workaround}")
+}
+
 pub(crate) fn incident_fixed(project: &str, version: &str) -> String {
 	format!(
 		"Fixed in {project} {version}. Update and it should be gone. Reply here if it \

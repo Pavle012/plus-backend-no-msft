@@ -14,7 +14,9 @@ use crate::api::{
 	support::SupportResult
 };
 
-const SECTIONS: &[&str] = &["support", "support_agent", "support_kb", "admin"];
+const SECTIONS: &[&str] =
+	&["support", "support_agent", "support_kb", "admin", "issue_tracker"];
+const UNTRACKED: &[&str] = &["issue_tracker.version"];
 const MAX_REASON_CHARS: usize = 500;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -113,6 +115,7 @@ fn leaves(settings: &Settings) -> BTreeMap<String, Value> {
 			flatten(section, value, &mut out);
 		}
 	}
+	out.retain(|key, _| !UNTRACKED.contains(&key.as_str()));
 	out
 }
 

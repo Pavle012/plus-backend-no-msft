@@ -28,7 +28,8 @@ pub struct Model {
 	pub created_at: DateTimeWithTimeZone,
 	pub expires_at: DateTimeWithTimeZone,
 	pub sent_at: Option<DateTimeWithTimeZone>,
-	pub target_set_at: Option<DateTimeWithTimeZone>
+	pub target_set_at: Option<DateTimeWithTimeZone>,
+	pub batch_id: Option<Uuid>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

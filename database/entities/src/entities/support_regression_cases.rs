@@ -18,6 +18,8 @@ pub struct Model {
 	pub log_summary: Option<Json>,
 	#[sea_orm(column_type = "JsonBinary")]
 	pub expected: Json,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub matching_issue: Option<Json>,
 	pub created_by: Option<i32>,
 	pub created_at: DateTimeWithTimeZone,
 	pub expires_at: Option<DateTimeWithTimeZone>

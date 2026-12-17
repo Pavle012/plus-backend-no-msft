@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -45,7 +45,8 @@ use crate::api::{
 		staff::{
 			access::{NoteGate, ReadGate, StaffGate, SupportStaff, maintained_projects},
 			views::user_names
-		}
+		},
+		tracker::fingerprints
 	}
 };
 
@@ -217,10 +218,27 @@ pub(super) struct CrashItem {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct CrashPage {
+pub(in crate::api) struct CrashPage {
 	items: Vec<CrashItem>,
 	next_cursor: Option<String>,
 	counts: CrashCounts
+}
+
+impl CrashPage {
+	pub(in crate::api) fn issue_ids(&self) -> Vec<Uuid> {
+		self.items
+			.iter()
+			.filter_map(|item| item.issue.as_ref().map(|issue| issue.id))
+			.collect()
+	}
+
+	pub(in crate::api) fn hide_issues(&mut self, hidden: &HashSet<Uuid>) {
+		for item in &mut self.items {
+			if item.issue.as_ref().is_some_and(|issue| hidden.contains(&issue.id)) {
+				item.issue = None;
+			}
+		}
+	}
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -265,7 +283,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Link to issue: tie a fingerprint to an existing issue")
 		.description(
 			"Sets the fingerprint's issue, replacing any earlier one, so one diagnosis \
-			 per issue catches the next ticket with it. `409 issue_gone` when the issue \
+			 per issue catches the next ticket with it. A \"not this bug\" removal of \
+			 the fingerprint from that issue is undone. `409 issue_gone` when the issue \
 			 was deleted on GitHub or moved out. `MANAGE_SUPPORT`, or a `SUPPORT_DEV` \
 			 maintainer of the fingerprint's project."
 		)
@@ -462,6 +481,30 @@ pub(super) async fn list(
 	}))
 }
 
+pub(in crate::api) async fn crash_picks(
+	db: &impl ConnectionTrait,
+	project: Option<Uuid>,
+	cursor: Option<&str>
+) -> SupportResult<CrashPage> {
+	let offset = offset_of(cursor)?;
+	let scope = Scope {
+		all: project.is_none(),
+		projects: project.into_iter().collect()
+	};
+	let rows = crash_rows(db, &scope, None, None, PAGE, offset).await?;
+	let next_cursor = (rows.len() as i64 == PAGE).then(|| (offset + PAGE).to_string());
+	let mut items = crash_items(db, rows).await?;
+	for item in &mut items {
+		item.newest_ticket_id = None;
+	}
+	let counts = crash_counts(db, &scope).await?;
+	Ok(CrashPage {
+		items,
+		next_cursor,
+		counts
+	})
+}
+
 async fn newest_tickets(
 	db: &impl ConnectionTrait,
 	staff: &SupportStaff,
@@ -600,6 +643,7 @@ pub(super) async fn link(
 	let mut active: support_crash_fingerprints::ActiveModel = row.into();
 	active.issue_id = Set(Some(issue.id));
 	active.update(db).await?;
+	fingerprints::restore_linked(&state, issue.id, &fingerprint, staff.user.id).await?;
 	Ok(Json(Linked {
 		fingerprint,
 		issue_id: issue.id

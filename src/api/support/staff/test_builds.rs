@@ -32,6 +32,7 @@ use sea_orm::{
 	ColumnTrait,
 	Condition,
 	ConnectionTrait,
+	DatabaseTransaction,
 	DbBackend,
 	DbErr,
 	EntityTrait,
@@ -43,7 +44,8 @@ use sea_orm::{
 	QueryTrait,
 	Set,
 	Statement,
-	TransactionTrait
+	TransactionTrait,
+	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -61,12 +63,13 @@ use crate::{
 			events,
 			outcomes,
 			read_log::{self, Reach},
-			releases::{self, SOURCE_SELF, after_deliver, deliver_any_age},
+			releases::{self, Delivered, SOURCE_SELF, after_deliver, deliver_any_age},
 			staff::{
 				access::{APPEAL, Need, StaffGate, SupportStaff, maintained_projects},
 				macros::IdPath,
 				views::{open_json, user_names}
 			},
+			tracker::{BatchIssue, batch_issues},
 			test_builds::{
 				EVENT,
 				MAX_BUILD_BYTES,
@@ -177,11 +180,14 @@ pub(super) struct LastWord {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct TestBuildView {
+pub(in crate::api::support) struct TestBuildView {
 	id: Uuid,
 	ticket_id: Uuid,
 	ticket_number: Option<i64>,
 	ticket_numbers: Vec<i64>,
+	batch_id: Option<Uuid>,
+	batch_tickets: Option<i64>,
+	batch_issue: Option<BatchIssue>,
 	contact_name: Option<String>,
 	contact_uuid: Option<Uuid>,
 	report: Option<BuildReport>,
@@ -224,10 +230,19 @@ pub(super) struct NewBuild {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub(super) struct BuildUpload {
+pub(in crate::api::support) struct BuildUpload {
 	id: Uuid,
 	upload_url: String,
 	headers: HashMap<String, String>
+}
+
+pub(in crate::api::support) struct CheckedUpload {
+	pub(in crate::api::support) label: String,
+	pub(in crate::api::support) file_name: String,
+	pub(in crate::api::support) size_bytes: i64,
+	pub(in crate::api::support) sha256: String,
+	content_type: &'static str,
+	checksum: String
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -263,7 +278,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 Discord will ask, null once asked or when it won't. `asked_at` is when \
 			 Discord asked or the answer came in. For `launcher` and `game` it's when \
 			 the card started asking, at the first install report or page download, \
-			 and null before that."
+			 and null before that. `batch_id` is set when one upload went to every \
+			 linked ticket of an issue; `batch_tickets` counts the tickets in that \
+			 batch and `batch_issue` is the issue it was sent from, when the caller \
+			 can see it."
 		)
 		.tag("support")
 }
@@ -310,13 +328,7 @@ pub(super) async fn list(
 	}
 	let builds = select.all(db).await?;
 	let ticket_ids: Vec<Uuid> = builds.iter().map(|build| build.ticket_id).collect();
-	let items = views(
-		db,
-		state.support_runtime.cipher()?,
-		builds,
-		!staff.full_view()
-	)
-	.await?;
+	let items = list_views(&state, &staff, builds).await?;
 	read_log::panel_read(
 		db,
 		&staff,
@@ -326,6 +338,26 @@ pub(super) async fn list(
 	)
 	.await;
 	Ok(Json(items))
+}
+
+pub(in crate::api::support) async fn list_views(
+	state: &ApiState,
+	staff: &SupportStaff,
+	builds: Vec<support_test_builds::Model>
+) -> SupportResult<Vec<TestBuildView>> {
+	let mut items = views(
+		&state.database,
+		state.support_runtime.cipher()?,
+		builds,
+		!staff.full_view()
+	)
+	.await?;
+	let batch_ids: Vec<Uuid> = items.iter().filter_map(|item| item.batch_id).collect();
+	let issues = batch_issues(state, staff, batch_ids).await?;
+	for item in &mut items {
+		item.batch_issue = item.batch_id.and_then(|id| issues.get(&id).cloned());
+	}
+	Ok(items)
 }
 
 pub(super) async fn of_ticket(
@@ -418,6 +450,22 @@ async fn views(
 		.collect();
 	let uploaders =
 		user_names(db, builds.iter().filter_map(|build| build.uploaded_by)).await?;
+	let batch_ids: Vec<Uuid> = builds.iter().filter_map(|build| build.batch_id).collect();
+	let batch_sizes: HashMap<Uuid, i64> = if batch_ids.is_empty() {
+		HashMap::new()
+	} else {
+		SupportTestBuilds::find()
+			.select_only()
+			.column(support_test_builds::Column::BatchId)
+			.column_as(Expr::cust("count(*)"), "tickets")
+			.filter(support_test_builds::Column::BatchId.is_in(batch_ids))
+			.group_by(support_test_builds::Column::BatchId)
+			.into_tuple::<(Uuid, i64)>()
+			.all(db)
+			.await?
+			.into_iter()
+			.collect()
+	};
 	let answer_rows = outcomes::rows_of(db, &build_ids).await?;
 	let asks = outcomes::asks_of(db, &build_ids).await?;
 	let rows = SupportTestBuildInstalls::find()
@@ -541,6 +589,9 @@ async fn views(
 			TestBuildView {
 				ticket_number: ticket.map(|ticket| ticket.number),
 				ticket_numbers: ticket.map(|ticket| ticket.number).into_iter().collect(),
+				batch_id: build.batch_id,
+				batch_tickets: build.batch_id.and_then(|id| batch_sizes.get(&id).copied()),
+				batch_issue: None,
 				contact_name: player.map(|contact| contact.display_name.clone()),
 				contact_uuid: player
 					.and_then(|contact| contact.user_id)
@@ -662,8 +713,11 @@ pub(super) fn update_doc(op: TransformOperation) -> TransformOperation {
 			"`bad: true` marks the build bad and tells the player to remove it; it \
 			 can't be undone. `target_version` (empty clears it) and `mod_id` set the \
 			 release with the fix and replace the build's unfired release watch. `409 \
-			 released` once that watch has fired. Fix version: `SUPPORT_DEV` as a \
-			 maintainer of the build's project. Marking bad: that or `MANAGE_SUPPORT`."
+			 released` once that watch has fired. A build with a `batch_id` takes the \
+			 change on every ticket of its batch: each sent copy tells its player and \
+			 owner, and copies whose fix already shipped keep their fix version. Fix \
+			 version: `SUPPORT_DEV` as a maintainer of the build's project. Marking \
+			 bad: that or `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -674,7 +728,7 @@ fn clean_text(value: Option<String>) -> Option<String> {
 		.filter(|value| !value.is_empty())
 }
 
-async fn project_on_ticket(
+pub(in crate::api::support) async fn project_on_ticket(
 	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model,
 	project_id: Uuid
@@ -691,6 +745,86 @@ async fn project_on_ticket(
 	Ok(linked > 0)
 }
 
+pub(in crate::api::support) fn check_upload(
+	label: &str,
+	file_name: &str,
+	size_bytes: i64,
+	sha256: &str
+) -> SupportResult<CheckedUpload> {
+	let label = label.trim().to_owned();
+	if label.is_empty() || label.chars().count() > MAX_LABEL {
+		return Err(SupportError::invalid(
+			"label is required and can be at most 128 characters"
+		));
+	}
+	let file_name = attachments::clean_name(file_name);
+	let Some(content_type) = content_type_for(&file_name) else {
+		return Err(SupportError::unprocessable(
+			"wrong_type",
+			"Test builds must be .jar or .zip files"
+		));
+	};
+	if size_bytes <= 0 {
+		return Err(SupportError::invalid("size_bytes must be positive"));
+	}
+	if size_bytes > MAX_BUILD_BYTES {
+		return Err(SupportError::unprocessable(
+			"too_big",
+			"Test builds can be at most 150 MB"
+		));
+	}
+	let (Some(sha256), Some(checksum)) = (
+		clean_sha256(sha256),
+		clean_sha256(sha256).as_deref().and_then(checksum_header)
+	) else {
+		return Err(SupportError::invalid("sha256 must be 64 hex characters"));
+	};
+	Ok(CheckedUpload {
+		label,
+		file_name,
+		size_bytes,
+		sha256,
+		content_type,
+		checksum
+	})
+}
+
+pub(in crate::api::support) async fn presign_upload(
+	state: &ApiState,
+	id: Uuid,
+	key: &str,
+	upload: &CheckedUpload
+) -> SupportResult<BuildUpload> {
+	let mut headers = HeaderMap::new();
+	headers.insert(header::CONTENT_LENGTH, HeaderValue::from(upload.size_bytes));
+	headers.insert(
+		header::CONTENT_TYPE,
+		HeaderValue::from_static(upload.content_type)
+	);
+	let checksum = HeaderValue::from_str(&upload.checksum)
+		.map_err(|_| SupportError::invalid("sha256 must be 64 hex characters"))?;
+	headers.insert(HeaderName::from_static(CHECKSUM_HEADER), checksum);
+	let upload_url = state
+		.s3_bucket
+		.presign_put(
+			key,
+			UPLOAD_TTL.as_secs() as u32,
+			Some(headers.clone()),
+			None
+		)
+		.await?;
+	Ok(BuildUpload {
+		id,
+		upload_url,
+		headers: headers
+			.iter()
+			.filter_map(|(name, value)| {
+				Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+			})
+			.collect()
+	})
+}
+
 pub(super) async fn create(
 	State(state): State<ApiState>,
 	StaffGate(staff): UploadGate,
@@ -698,36 +832,8 @@ pub(super) async fn create(
 ) -> SupportResult<(StatusCode, Json<BuildUpload>)> {
 	state.support_runtime.cipher()?;
 	let db = &state.database;
-	let label = body.label.trim().to_owned();
-	if label.is_empty() || label.chars().count() > MAX_LABEL {
-		return Err(SupportError::invalid(
-			"label is required and can be at most 128 characters"
-		));
-	}
-	let file_name = attachments::clean_name(&body.file_name);
-	let Some(content_type) = content_type_for(&file_name) else {
-		return Err(SupportError::unprocessable(
-			"wrong_type",
-			"Test builds must be .jar or .zip files"
-		));
-	};
-	if body.size_bytes <= 0 {
-		return Err(SupportError::invalid("size_bytes must be positive"));
-	}
-	if body.size_bytes > MAX_BUILD_BYTES {
-		return Err(SupportError::unprocessable(
-			"too_big",
-			"Test builds can be at most 150 MB"
-		));
-	}
-	let (Some(sha256), Some(checksum)) = (
-		clean_sha256(&body.sha256),
-		clean_sha256(&body.sha256)
-			.as_deref()
-			.and_then(checksum_header)
-	) else {
-		return Err(SupportError::invalid("sha256 must be 64 hex characters"));
-	};
+	let upload =
+		check_upload(&body.label, &body.file_name, body.size_bytes, &body.sha256)?;
 	let project = SupportProjects::find_by_id(body.project_id)
 		.one(db)
 		.await?
@@ -760,31 +866,17 @@ pub(super) async fn create(
 	};
 	let id = Uuid::now_v7();
 	let key = format!("support/builds/{}/{}", ticket.id.simple(), id.simple());
-	let mut headers = HeaderMap::new();
-	headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.size_bytes));
-	headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-	let checksum = HeaderValue::from_str(&checksum)
-		.map_err(|_| SupportError::invalid("sha256 must be 64 hex characters"))?;
-	headers.insert(HeaderName::from_static(CHECKSUM_HEADER), checksum);
-	let upload_url = state
-		.s3_bucket
-		.presign_put(
-			&key,
-			UPLOAD_TTL.as_secs() as u32,
-			Some(headers.clone()),
-			None
-		)
-		.await?;
+	let presigned = presign_upload(&state, id, &key, &upload).await?;
 	let now = Utc::now().fixed_offset();
 	SupportTestBuilds::insert(support_test_builds::ActiveModel {
 		id: Set(id),
 		ticket_id: Set(ticket.id),
 		project_id: Set(project.id),
-		label: Set(label),
+		label: Set(upload.label),
 		s3_key: Set(key),
-		file_name: Set(file_name),
-		sha256: Set(sha256),
-		size_bytes: Set(body.size_bytes),
+		file_name: Set(upload.file_name),
+		sha256: Set(upload.sha256),
+		size_bytes: Set(upload.size_bytes),
 		uploaded_by: Set(Some(staff.user.id)),
 		target_set_at: Set(target_version.is_some().then_some(now)),
 		target_version: Set(target_version),
@@ -794,23 +886,12 @@ pub(super) async fn create(
 		released_at: Set(None),
 		created_at: Set(now),
 		expires_at: Set(link_expiry(now)),
-		sent_at: Set(None)
+		sent_at: Set(None),
+		batch_id: Set(None)
 	})
 	.exec_without_returning(db)
 	.await?;
-	Ok((
-		StatusCode::CREATED,
-		Json(BuildUpload {
-			id,
-			upload_url,
-			headers: headers
-				.iter()
-				.filter_map(|(name, value)| {
-					Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-				})
-				.collect()
-		})
-	))
+	Ok((StatusCode::CREATED, Json(presigned)))
 }
 
 fn maintains_build(staff: &SupportStaff, project: &support_projects::Model) -> bool {
@@ -880,17 +961,85 @@ pub(super) async fn update(
 	} else {
 		None
 	};
+	let change = BuildChange {
+		wants_bad,
+		bad_reason,
+		target
+	};
+	let mut ids = vec![path.id];
+	if let Some(batch_id) = peek.batch_id {
+		let siblings: Vec<Uuid> = SupportTestBuilds::find()
+			.select_only()
+			.column(support_test_builds::Column::Id)
+			.filter(support_test_builds::Column::BatchId.eq(batch_id))
+			.filter(support_test_builds::Column::Id.ne(path.id))
+			.into_tuple()
+			.all(db)
+			.await?;
+		ids.extend(siblings);
+	}
+	ids.sort();
 	let txn = db.begin().await?;
-	let ticket = releases::lock_ticket(&txn, peek.ticket_id)
+	let mut applied = Vec::with_capacity(ids.len());
+	for id in ids {
+		let primary = id == path.id;
+		if let Some(done) =
+			apply_change(&txn, cipher, &staff, &project, id, &change, primary).await?
+		{
+			applied.push(done);
+		}
+	}
+	txn.commit().await?;
+	for done in &applied {
+		after_change(&state, &staff, &project, done).await;
+	}
+	one(db, cipher, path.id, !staff.full_view())
+		.await?
+		.map(Json)
+		.ok_or(SupportError::NotFound)
+}
+
+struct BuildChange {
+	wants_bad: bool,
+	bad_reason: Option<String>,
+	target: Option<(Option<String>, Option<String>)>
+}
+
+struct AppliedChange {
+	ticket: support_tickets::Model,
+	build: support_test_builds::Model,
+	delivered: Option<Delivered>,
+	marked_bad: bool,
+	target_changed: bool,
+	watched: bool
+}
+
+async fn apply_change(
+	txn: &DatabaseTransaction,
+	cipher: &MessageCipher,
+	staff: &SupportStaff,
+	project: &support_projects::Model,
+	build_id: Uuid,
+	change: &BuildChange,
+	primary: bool
+) -> SupportResult<Option<AppliedChange>> {
+	let Some(peek) = SupportTestBuilds::find_by_id(build_id).one(txn).await? else {
+		return if primary {
+			Err(SupportError::NotFound)
+		} else {
+			Ok(None)
+		};
+	};
+	let ticket = releases::lock_ticket(txn, peek.ticket_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
-	if ticket.category.as_deref() == Some(APPEAL) && !staff.sees_appeals() {
+	if primary && ticket.category.as_deref() == Some(APPEAL) && !staff.sees_appeals() {
 		return Err(SupportError::NotFound);
 	}
-	let build = SupportTestBuilds::find_by_id(path.id)
+	let build = SupportTestBuilds::find_by_id(build_id)
 		.filter(support_test_builds::Column::TicketId.eq(ticket.id))
 		.lock_exclusive()
-		.one(&txn)
+		.one(txn)
 		.await?
 		.ok_or_else(|| {
 			SupportError::conflict(
@@ -900,40 +1049,43 @@ pub(super) async fn update(
 		})?;
 	let mut active: support_test_builds::ActiveModel = build.clone().into();
 	let mut target_changed = false;
-	if let Some((version, mod_id)) = target
+	if let Some((version, mod_id)) = change.target.clone()
 		&& (version != build.target_version || mod_id != build.mod_id)
 	{
 		let fired = SupportReleaseWatches::find()
 			.filter(support_release_watches::Column::TestBuildId.eq(build.id))
 			.filter(support_release_watches::Column::FiredAt.is_not_null())
-			.count(&txn)
+			.count(txn)
 			.await?;
-		if build.released_at.is_some() || fired > 0 {
+		let shipped = build.released_at.is_some() || fired > 0;
+		if shipped && primary {
 			return Err(SupportError::conflict(
 				"released",
 				"This test build's fix has already shipped, so its fix version can't \
 				 change"
 			));
 		}
-		SupportReleaseWatches::delete_many()
-			.filter(support_release_watches::Column::TestBuildId.eq(build.id))
-			.filter(support_release_watches::Column::FiredAt.is_null())
-			.exec(&txn)
-			.await?;
-		active.target_set_at = Set(version.is_some().then(|| Utc::now().fixed_offset()));
-		active.target_version = Set(version);
-		active.mod_id = Set(mod_id);
-		target_changed = true;
+		if !shipped {
+			SupportReleaseWatches::delete_many()
+				.filter(support_release_watches::Column::TestBuildId.eq(build.id))
+				.filter(support_release_watches::Column::FiredAt.is_null())
+				.exec(txn)
+				.await?;
+			active.target_set_at = Set(version.is_some().then(|| Utc::now().fixed_offset()));
+			active.target_version = Set(version);
+			active.mod_id = Set(mod_id);
+			target_changed = true;
+		}
 	}
-	let marked_bad = wants_bad && !build.bad;
-	if marked_bad || (build.bad && bad_reason.is_some()) {
+	let marked_bad = change.wants_bad && !build.bad;
+	if marked_bad || (build.bad && change.bad_reason.is_some()) {
 		active.bad = Set(true);
-		active.bad_reason = Set(bad_reason.clone().or(build.bad_reason.clone()));
+		active.bad_reason = Set(change.bad_reason.clone().or(build.bad_reason.clone()));
 	}
-	let updated = active.update(&txn).await?;
+	let updated = active.update(txn).await?;
 	let watch = if target_changed && updated.sent_at.is_some() {
 		add_build_watch(
-			&txn,
+			txn,
 			&ticket,
 			&updated,
 			project.clone(),
@@ -953,13 +1105,13 @@ pub(super) async fn update(
 		let version = recorded_version(info.as_ref(), summary.as_ref(), &ids);
 		let text =
 			copy::test_build_bad(&updated.file_name, &project.name, version.as_deref());
-		Some(deliver_any_age(&txn, cipher, ticket.clone(), &text).await?)
+		Some(deliver_any_age(txn, cipher, ticket.clone(), &text).await?)
 	} else {
 		None
 	};
 	if target_changed || marked_bad {
 		events::write(
-			&txn,
+			txn,
 			ticket.id,
 			Some(staff.user.id),
 			EVENT,
@@ -975,22 +1127,33 @@ pub(super) async fn update(
 		)
 		.await?;
 	}
-	txn.commit().await?;
-	match &delivered {
-		Some(delivered) => after_deliver(&state, delivered).await,
-		None => state.support_runtime.staff_events().ticket_updated(&ticket)
+	Ok(Some(AppliedChange {
+		ticket,
+		build: updated,
+		delivered,
+		marked_bad,
+		target_changed,
+		watched: watch.is_some()
+	}))
+}
+
+async fn after_change(
+	state: &ApiState,
+	staff: &SupportStaff,
+	project: &support_projects::Model,
+	done: &AppliedChange
+) {
+	match &done.delivered {
+		Some(delivered) => after_deliver(state, delivered).await,
+		None => state.support_runtime.staff_events().ticket_updated(&done.ticket)
 	}
-	if marked_bad {
-		notify_owner(&state, &ticket, staff.user.id, &updated.label);
+	if done.marked_bad {
+		notify_owner(state, &done.ticket, staff.user.id, &done.build.label);
 	}
-	if (marked_bad || target_changed) && updated.sent_at.is_some() {
-		announce_updated(&state, updated.id).await;
+	if (done.marked_bad || done.target_changed) && done.build.sent_at.is_some() {
+		announce_updated(state, done.build.id).await;
 	}
-	if watch.is_some() && project.release_source == SOURCE_SELF {
-		releases::kick(&state, project.id);
+	if done.watched && project.release_source == SOURCE_SELF {
+		releases::kick(state, project.id);
 	}
-	one(db, cipher, updated.id, !staff.full_view())
-		.await?
-		.map(Json)
-		.ok_or(SupportError::NotFound)
 }

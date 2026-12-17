@@ -20,7 +20,7 @@ use crate::api::{
 	permissions::{has, perm}
 };
 
-const PREFIXES: &[&str] = &["/v1/admin/support/", "/v1/agent/support/"];
+const PREFIXES: &[&str] = &["/v1/admin/support/", "/v1/agent/support/", "/v1/admin/issues"];
 
 const SUPPORT_PREFIX: &str = "/v1/admin/support/";
 
@@ -35,9 +35,32 @@ const POST_READS: &[&str] = &[
 	"testSupportRule"
 ];
 
-const EXCLUDED: &[&str] = &["supportAgentEvents", "supportStaffEvents"];
+const EXCLUDED: &[&str] = &[
+	"supportAgentEvents",
+	"supportStaffEvents",
+	"startGithubLink",
+	"finishGithubLink"
+];
 
-const CONFIRM: &[(&str, &str)] = &[];
+const CONFIRM: &[(&str, &str)] = &[
+	("delete_issue_view", "Delete the view?"),
+	("update_issue_settings", "Change the scoring? Every issue is rescored."),
+	(
+		"unlink_my_github",
+		"Unlink your GitHub account? You'll stop seeing private repos outside your own projects."
+	),
+	(
+		"send_to_linked_tickets",
+		"Send this to every open linked ticket?"
+	),
+	("clear_issue_workaround", "Remove the workaround?"),
+	(
+		"send_issue_workaround",
+		"Send the workaround to every open linked ticket?"
+	)
+];
+
+const READ_ONLY: &[&str] = &["preview_send_to_linked_tickets"];
 
 pub(super) const CONFIRM_FIELD: &str = "confirm";
 
@@ -455,6 +478,7 @@ fn entry(
 	let annotations = match method {
 		Method::GET => ToolAnnotations::new().read_only(true),
 		_ if POST_READS.contains(&id) => ToolAnnotations::new().read_only(true),
+		_ if READ_ONLY.contains(&name.as_str()) => ToolAnnotations::new().read_only(true),
 		_ if confirm.is_some() => ToolAnnotations::new().read_only(false).destructive(true),
 		Method::DELETE => ToolAnnotations::new().read_only(false).destructive(true),
 		_ => ToolAnnotations::new().read_only(false).destructive(false)
@@ -668,6 +692,9 @@ mod tests {
 		);
 		assert_eq!(tool_name("getHTTPStatus"), "get_http_status");
 		assert_eq!(tool_name("supportAgentReply"), "support_agent_reply");
+		assert_eq!(tool_name("getIssueByRef"), "get_issue_by_ref");
+		assert_eq!(tool_name("unlinkMyGithub"), "unlink_my_github");
+		assert_eq!(tool_name("listIssueSettingsHistory"), "list_issue_settings_history");
 	}
 
 	#[test]
@@ -912,5 +939,48 @@ mod tests {
 				spec.op
 			);
 		}
+	}
+
+	#[test]
+	fn confirm_tools_ask_for_it_in_their_schema() {
+		let operation = json!({
+			"operationId": "deleteIssueView",
+			"x-required-any-permission": perm::VIEW_ISSUES.to_string(),
+			"parameters": [{"in": "path", "name": "slug", "required": true, "schema": {"type": "string"}}]
+		});
+		let built = entry(
+			"/v1/admin/issues/views/{slug}",
+			Method::DELETE,
+			&operation,
+			&Map::new(),
+			None
+		)
+		.expect("a gated operation becomes a tool");
+		let schema = serde_json::to_value(built.tool.input_schema.as_ref())
+			.expect("schemas serialize");
+
+		assert_eq!(built.confirm, Some("Delete the view?"));
+		assert_eq!(schema["required"], json!(["slug"]));
+		assert_eq!(
+			schema["properties"]["confirm_code"]["type"],
+			json!("string")
+		);
+
+		let read = json!({"operationId": "listIssues", "x-required-any-permission": "1"});
+		let listed = entry("/v1/admin/issues", Method::GET, &read, &Map::new(), None)
+			.expect("a tool");
+		assert_eq!(listed.confirm, None);
+		assert_eq!(listed.name(), "list_issues");
+		let start = json!({"operationId": "startGithubLink", "x-required-any-permission": "1"});
+		assert!(
+			entry(
+				"/v1/admin/issues/me/github/link",
+				Method::POST,
+				&start,
+				&Map::new(),
+				None
+			)
+			.is_none()
+		);
 	}
 }

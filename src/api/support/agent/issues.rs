@@ -78,7 +78,8 @@ use crate::api::{
 				owner,
 				prepare
 			}
-		}
+		},
+		tracker::approved_workarounds_by_number
 	}
 };
 
@@ -107,7 +108,8 @@ pub(super) struct IssueSearch {
 pub(super) struct IssueHit {
 	number: u64,
 	title: String,
-	labels: Vec<String>
+	labels: Vec<String>,
+	workaround: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -140,7 +142,8 @@ pub(super) struct AgentIssueResult {
 	state: SupportIssueState,
 	draft_reason: Option<String>,
 	linked: bool,
-	drafted: bool
+	drafted: bool,
+	workaround: Option<String>
 }
 
 impl AgentIssueResult {
@@ -153,8 +156,19 @@ impl AgentIssueResult {
 			state: issue.state,
 			draft_reason: issue.draft_reason.clone(),
 			linked,
-			drafted
+			drafted,
+			workaround: None
 		}
+	}
+
+	async fn with_workaround(mut self, db: &impl ConnectionTrait) -> Result<Self, DbErr> {
+		if let Some(number) = self.number {
+			self.workaround =
+				approved_workarounds_by_number(db, &self.repo, vec![number])
+					.await?
+					.remove(&number);
+		}
+		Ok(self)
 	}
 }
 
@@ -201,7 +215,8 @@ fn hits(repo: &str, found: Vec<FoundIssue>) -> Vec<IssueHit> {
 				.labels
 				.iter()
 				.map(|label| wrap(Source::Github, &label.name))
-				.collect()
+				.collect(),
+			workaround: None
 		})
 		.collect()
 }
@@ -385,9 +400,10 @@ pub(super) fn search_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Search open issues")
 		.description(
 			"Open GitHub issues in an allowlisted repo (`422 repo_not_allowed`), filed \
-			 by support or not, best match first, at most 20. Only `number`, `title` \
-			 and `labels`, never bodies or comments. Titles and labels come wrapped as \
-			 `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
+			 by support or not, best match first, at most 20. Only `number`, `title`, \
+			 `labels` and `workaround` (the issue's staff-approved workaround for the \
+			 bug-filed reply, or null), never bodies or comments. Titles and labels \
+			 come wrapped as `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
 			 `:`) are dropped. `503 github_not_configured` while the GitHub app isn't \
 			 set up, `502 github_unavailable` when GitHub can't be reached."
 		)
@@ -415,10 +431,19 @@ pub(super) async fn search(
 		)
 		.await
 		.map_err(github_error)?;
-	Ok(Json(IssueHits {
-		items: hits(&repo, found.items),
-		repo
-	}))
+	let mut items = hits(&repo, found.items);
+	let numbers = items
+		.iter()
+		.filter_map(|hit| i32::try_from(hit.number).ok())
+		.collect();
+	let mut workarounds =
+		approved_workarounds_by_number(&state.database, &repo, numbers).await?;
+	for hit in &mut items {
+		hit.workaround = i32::try_from(hit.number)
+			.ok()
+			.and_then(|number| workarounds.remove(&number));
+	}
+	Ok(Json(IssueHits { items, repo }))
 }
 
 pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
@@ -614,7 +639,9 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 closed as completed with its fixed version set, the ticket gets a release \
 			 watch. In shadow and draft modes those wait with the turn's draft \
 			 (`drafted`, `409 reply_first` until the turn has one). The ticket doesn't \
-			 resolve on its own: resolve it as `bug_filed` when the issue is open. Five \
+			 resolve on its own: resolve it as `bug_filed` when the issue is open. \
+			 `workaround` is the issue's staff-approved workaround for the bug-filed \
+			 reply, or null. Five \
 			 tickets linked to one issue within 24 hours raise an incident candidate. \
 			 `409 issue_gone` when the issue is gone from GitHub, `409 turn_stale`, \
 			 `409 gathering_only`, `409 not_agent_owned`."
@@ -705,7 +732,10 @@ pub(super) async fn link(
 		}
 		after_hold(&state, &before, &ticket).await;
 		issue_sync::fire_watches(&state, &fire).await;
-		return Ok(Json(AgentIssueResult::of(&issue, false, drafted)));
+		let result = AgentIssueResult::of(&issue, false, drafted)
+			.with_workaround(&state.database)
+			.await?;
+		return Ok(Json(result));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
 	let before = ticket.clone();
@@ -737,5 +767,8 @@ pub(super) async fn link(
 	after_hold(&state, &before, &ticket).await;
 	issue_sync::fire_watches(&state, &fire).await;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
-	Ok(Json(AgentIssueResult::of(&issue, true, drafted)))
+	let result = AgentIssueResult::of(&issue, true, drafted)
+		.with_workaround(&state.database)
+		.await?;
+	Ok(Json(result))
 }

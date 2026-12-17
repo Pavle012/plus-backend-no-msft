@@ -74,6 +74,7 @@ pub(in crate::api) const PRIVACY_EDIT_FAILING: &str = "privacy_edit_failing";
 pub(in crate::api) const AGENT_CANARY_ROLLBACK: &str = "agent_canary_rollback";
 pub(in crate::api) const AGENT_CANARY_EXPIRED: &str = "agent_canary_expired";
 pub(in crate::api) const ADMIN_ALERT: &str = "admin_alert";
+pub(in crate::api) const ISSUE_ALERT: &str = "issue_alert";
 const NOT_IN_FEED: [&str; 1] = [KB_GAP];
 const NO_PUSH: [&str; 2] = [KB_GAP, DELIVERY_FAILED];
 
@@ -192,7 +193,10 @@ pub(super) fn announce(runtime: &SupportRuntime, alert: &support_alerts::Model) 
 	}
 	runtime.push().alert(alert);
 	let (name, data) = if alert.resolved_at.is_some() {
-		(FEED_REMOVE, json!({ "kind": "alert", "id": alert.id }))
+		(
+			FEED_REMOVE,
+			json!({ "kind": "alert", "id": alert.id, "alert": view(alert) })
+		)
 	} else {
 		(
 			FEED_UPSERT,

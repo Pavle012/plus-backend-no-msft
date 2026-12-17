@@ -46,6 +46,7 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
+	Select,
 	Set,
 	Statement,
 	sea_query::{Expr, OnConflict}
@@ -60,6 +61,7 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	permissions::perm,
 	settings::Settings,
 	support::{
 		SupportResult,
@@ -79,7 +81,7 @@ use crate::api::{
 
 const TICK: Duration = Duration::from_secs(60);
 const PRUNE_EVERY: u32 = 10;
-const ADMIN_ALERT_TTL: TimeDelta = TimeDelta::days(7);
+const ALERT_TTL: TimeDelta = TimeDelta::days(7);
 const FIRST_OVERDUE_HOURS: i64 = 4;
 const LATE_OVERDUE_HOURS: i64 = 24;
 const HANDOFF_OVERDUE: [i64; 2] = [FIRST_OVERDUE_HOURS, LATE_OVERDUE_HOURS];
@@ -87,6 +89,12 @@ const DRAFT_OVERDUE: [i64; 1] = [FIRST_OVERDUE_HOURS];
 const WAITING_OVERDUE: [i64; 1] = [LATE_OVERDUE_HOURS];
 const SUBJECT_CHARS: usize = 200;
 const ALERT_LIMIT: u64 = 200;
+const NOT_ABOUT_APPEALS_SQL: &str = concat!(
+	"NOT EXISTS (SELECT 1 FROM support_tickets t WHERE t.category = 'appeal' AND ",
+	"(t.id::text = support_alerts.data ->> 'ticket_id' ",
+	"OR support_alerts.data -> 'ticket_ids' @> jsonb_build_array(t.id::text) ",
+	"OR support_alerts.data -> 'numbers' @> jsonb_build_array(t.number)))"
+);
 const MAX_MENTIONS: usize = 10;
 const MIN_NAME: usize = 3;
 const MAX_NAME: usize = 16;
@@ -763,6 +771,10 @@ pub(super) async fn load(
 	staff: &SupportStaff
 ) -> SupportResult<Vec<FeedItem>> {
 	let db = &state.database;
+	if !staff.full_view() {
+		let own = own_issue_alerts(db, staff).await?;
+		return Ok(own.into_iter().map(alert_item).collect());
+	}
 	let settings = state.settings.get();
 	let now = Utc::now();
 	let pairs: Vec<(support_feed::Model, support_tickets::Model)> = SupportFeed::find()
@@ -792,22 +804,14 @@ pub(super) async fn load(
 			}
 		})
 		.collect();
-	let open = SupportAlerts::find()
-		.filter(support_alerts::Column::ResolvedAt.is_null())
-		.filter(support_alerts::Column::Kind.is_not_in(alerts::not_in_feed()))
-		.order_by_desc(support_alerts::Column::CreatedAt)
-		.limit(ALERT_LIMIT)
-		.all(db)
-		.await?;
-	let hidden = if staff.sees_appeals() {
-		HashSet::new()
-	} else {
-		alerts::about_appeals(db, open.iter().map(|alert| (alert.id, &alert.data))).await?
-	};
-	let open = open.into_iter().filter(|alert| {
-		!hidden.contains(&alert.id) && alerts::shown_to(staff, &alert.kind, &alert.data)
-	});
-	items.extend(open.map(|alert| FeedItem::Alert {
+	let open = shown_alerts(staff).all(db).await?;
+	items.extend(open.into_iter().map(alert_item));
+	items.sort_by_key(|item| Reverse(item.at()));
+	Ok(items)
+}
+
+fn alert_item(alert: support_alerts::Model) -> FeedItem {
+	FeedItem::Alert {
 		alert: FeedAlert {
 			id: alert.id,
 			kind: alert.kind,
@@ -815,17 +819,51 @@ pub(super) async fn load(
 			created_at: alert.created_at,
 			resolved_at: alert.resolved_at
 		}
-	}));
-	items.sort_by_key(|item| Reverse(item.at()));
-	Ok(items)
+	}
 }
 
-fn shows_alert(
-	staff: &SupportStaff,
-	hidden: &HashSet<Uuid>,
-	alert: &support_alerts::Model
-) -> bool {
-	!hidden.contains(&alert.id) && alerts::shown_to(staff, &alert.kind, &alert.data)
+async fn own_issue_alerts(
+	db: &impl ConnectionTrait,
+	staff: &SupportStaff
+) -> Result<Vec<support_alerts::Model>, DbErr> {
+	SupportAlerts::find()
+		.filter(support_alerts::Column::ResolvedAt.is_null())
+		.filter(support_alerts::Column::Kind.eq(alerts::ISSUE_ALERT))
+		.filter(Expr::cust_with_values(
+			"support_alerts.data ->> 'user_id' = $1",
+			[staff.user.id.to_string()]
+		))
+		.order_by_desc(support_alerts::Column::CreatedAt)
+		.limit(ALERT_LIMIT)
+		.all(db)
+		.await
+}
+
+fn shown_alerts(staff: &SupportStaff) -> Select<SupportAlerts> {
+	let me = staff.user.id.to_string();
+	let mut select = SupportAlerts::find()
+		.filter(support_alerts::Column::ResolvedAt.is_null())
+		.filter(support_alerts::Column::Kind.is_not_in(alerts::not_in_feed()))
+		.filter(Expr::cust_with_values(
+			"(support_alerts.kind <> $1 OR support_alerts.data ->> 'user_id' IS NULL OR \
+			 support_alerts.data ->> 'user_id' = $2)",
+			[alerts::ISSUE_ALERT.to_owned(), me.clone()]
+		));
+	select = if staff.holds(perm::ADMINISTRATOR) {
+		select.filter(Expr::cust_with_values(
+			"(support_alerts.kind <> $1 OR support_alerts.data ->> 'actor_user_id' IS \
+			 DISTINCT FROM $2)",
+			[alerts::ADMIN_ALERT.to_owned(), me]
+		))
+	} else {
+		select.filter(support_alerts::Column::Kind.ne(alerts::ADMIN_ALERT))
+	};
+	if !staff.sees_appeals() {
+		select = select.filter(Expr::cust(NOT_ABOUT_APPEALS_SQL));
+	}
+	select
+		.order_by_desc(support_alerts::Column::CreatedAt)
+		.limit(ALERT_LIMIT)
 }
 
 pub(super) async fn badge_count(
@@ -833,7 +871,8 @@ pub(super) async fn badge_count(
 	staff: &SupportStaff
 ) -> Result<Option<u64>, DbErr> {
 	if !staff.full_view() {
-		return Ok(None);
+		let own = own_issue_alerts(db, staff).await?;
+		return Ok(Some(own.len() as u64));
 	}
 	let mut tickets = SupportFeed::find()
 		.inner_join(SupportTickets)
@@ -846,22 +885,7 @@ pub(super) async fn badge_count(
 		);
 	}
 	let tickets = tickets.count(db).await?;
-	let open = SupportAlerts::find()
-		.filter(support_alerts::Column::ResolvedAt.is_null())
-		.filter(support_alerts::Column::Kind.is_not_in(alerts::not_in_feed()))
-		.order_by_desc(support_alerts::Column::CreatedAt)
-		.limit(ALERT_LIMIT)
-		.all(db)
-		.await?;
-	let hidden = if staff.sees_appeals() {
-		HashSet::new()
-	} else {
-		alerts::about_appeals(db, open.iter().map(|alert| (alert.id, &alert.data))).await?
-	};
-	let shown = open
-		.iter()
-		.filter(|alert| shows_alert(staff, &hidden, alert))
-		.count();
+	let shown = shown_alerts(staff).all(db).await?.len();
 	Ok(Some(tickets + shown as u64))
 }
 
@@ -950,11 +974,14 @@ async fn settle_delivery_alerts(state: &ApiState) -> Result<(), DbErr> {
 	Ok(())
 }
 
-async fn settle_admin_alerts(state: &ApiState) -> Result<(), DbErr> {
+async fn settle_old_alerts(state: &ApiState) -> Result<(), DbErr> {
 	let db = &state.database;
-	let before = (Utc::now() - ADMIN_ALERT_TTL).fixed_offset();
+	let before = (Utc::now() - ALERT_TTL).fixed_offset();
 	let old = SupportAlerts::find()
-		.filter(support_alerts::Column::Kind.eq(alerts::ADMIN_ALERT))
+		.filter(
+			support_alerts::Column::Kind
+				.is_in([alerts::ADMIN_ALERT, alerts::ISSUE_ALERT])
+		)
 		.filter(support_alerts::Column::ResolvedAt.is_null())
 		.filter(support_alerts::Column::CreatedAt.lt(before))
 		.all(db)
@@ -1276,7 +1303,7 @@ async fn tick(state: &ApiState, ticks: u32) {
 	logged("overdue feed items", sweep_overdue(state).await);
 	logged("stale feed items", drop_stale_rows(state).await);
 	logged("delivery alerts", settle_delivery_alerts(state).await);
-	logged("admin alerts", settle_admin_alerts(state).await);
+	logged("old alerts", settle_old_alerts(state).await);
 	logged("escalation alerts", escalation::sweep(state).await);
 	if ticks.is_multiple_of(PRUNE_EVERY) {
 		logged("push subscriptions", push::prune(&state.database).await);

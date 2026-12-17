@@ -75,7 +75,8 @@ use crate::{
 			screening::{Item, Known, Seen, filter, summary_attachment},
 			settings::AgentMode,
 			staff::views::{open_json, user_names},
-			tickets
+			tickets,
+			tracker::{approved_workaround, approved_workaround_on, fingerprints}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -126,8 +127,10 @@ const MATCHING_ISSUE_SQL: &str =
 	 t.id <> $2 AND i.state = 'open' AND i.number IS NOT NULL AND i.gone_at IS NULL AND \
 	 ($3::text IS NULL OR t.log_summary ->> 'suspected_mod' IS NULL OR \
 	 lower(t.log_summary ->> 'suspected_mod') = lower($3::text)) AND NOT EXISTS (SELECT \
-	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) GROUP \
-	 BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
+	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) AND NOT \
+	 EXISTS (SELECT 1 FROM issue_fingerprints f JOIN github_issues g ON g.id = f.issue_id \
+	 WHERE g.support_issue_id = i.id AND f.fingerprint = $4::text AND f.removed_at IS NOT \
+	 NULL) GROUP BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
 
 #[derive(Debug, FromQueryResult)]
 struct WorkRow {
@@ -303,13 +306,14 @@ pub(super) struct AgentIssue {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct AgentMatchingIssue {
-	issue_id: Uuid,
-	repo: String,
-	number: Option<i32>,
+	pub(super) issue_id: Option<Uuid>,
+	pub(super) repo: String,
+	pub(super) number: Option<i32>,
 	title: String,
 	state: SupportIssueState,
 	signatures: Vec<String>,
-	fingerprint: Option<String>
+	fingerprint: Option<String>,
+	workaround: Option<String>
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -379,30 +383,52 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 an open issue linked to another ticket whose log summary has exactly the \
 			 same matched `signatures` (and the same suspected mod when both name one), \
 			 set when the ticket has signatures and no open linked issue yet. A crash \
-			 fingerprint linked to an open filed issue matches too, with `fingerprint` \
-			 set. `projects` names the ticket's projects, `linked` says whether the \
-			 player linked a Minecraft account, and `release_watches` lists the watches \
-			 that haven't fired yet, with the ids `remove_release_watch` takes. `409 \
-			 not_agent_owned` when the agent can't act on the ticket, `403` \
-			 when its mode is `off`."
+			 fingerprint in an open issue's fingerprint set, or linked to an open filed \
+			 issue and not marked \"not this bug\" there, matches too, with \
+			 `fingerprint` set. `issue_id` is null for a GitHub issue support hasn't \
+			 filed or linked yet; link it by `repo` and `number`. Its `workaround` is \
+			 the issue's staff-approved workaround for the bug-filed reply, or null. \
+			 `projects` names the ticket's projects, `linked` says whether the player \
+			 linked a Minecraft account, and `release_watches` lists the watches that \
+			 haven't fired yet, with the ids `remove_release_watch` takes. `409 \
+			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
+			 mode is `off`."
 		)
 		.tag("support-agent")
 }
 
-async fn matching_issue(
+pub(super) async fn matching_issue(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
-	summary: Option<&Value>
+	summary: Option<&Value>,
+	repos: &[String]
 ) -> SupportResult<Option<AgentMatchingIssue>> {
 	let Some(summary) = summary else {
 		return Ok(None);
 	};
-	if let Some(fingerprint) = crashes::of_summary(Some(summary))
-		&& let Some(issue) = crashes::open_issue(db, fingerprint).await?
-		&& issue.number.is_some()
+	let fingerprint = crashes::of_summary(Some(summary));
+	if let Some(fingerprint) = fingerprint
+		&& let Some(found) = fingerprints::matching_issue(db, fingerprint, repos).await?
 	{
 		return Ok(Some(AgentMatchingIssue {
-			issue_id: issue.id,
+			workaround: approved_workaround_on(db, found.id).await?,
+			issue_id: found.support_issue_id,
+			repo: found.repo,
+			number: Some(found.number),
+			title: found.title,
+			state: SupportIssueState::Open,
+			signatures: Vec::new(),
+			fingerprint: Some(fingerprint.to_owned())
+		}));
+	}
+	if let Some(fingerprint) = fingerprint
+		&& let Some(issue) = crashes::open_issue(db, fingerprint).await?
+		&& issue.number.is_some()
+		&& !fingerprints::removed_from(db, issue.id, fingerprint).await?
+	{
+		return Ok(Some(AgentMatchingIssue {
+			workaround: approved_workaround(db, issue.id).await?,
+			issue_id: Some(issue.id),
 			repo: issue.repo,
 			number: issue.number,
 			title: issue.title,
@@ -431,25 +457,31 @@ async fn matching_issue(
 	let Some(row) = MatchRow::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		MATCHING_ISSUE_SQL,
-		[json!(signatures).into(), ticket_id.into(), suspected.into()]
+		[
+			json!(signatures).into(),
+			ticket_id.into(),
+			suspected.into(),
+			fingerprint.map(str::to_ascii_lowercase).into()
+		]
 	))
 	.one(db)
 	.await?
 	else {
 		return Ok(None);
 	};
-	Ok(SupportIssues::find_by_id(row.id)
-		.one(db)
-		.await?
-		.map(|issue| AgentMatchingIssue {
-			issue_id: issue.id,
-			repo: issue.repo,
-			number: issue.number,
-			title: issue.title,
-			state: issue.state,
-			signatures,
-			fingerprint: None
-		}))
+	let Some(issue) = SupportIssues::find_by_id(row.id).one(db).await? else {
+		return Ok(None);
+	};
+	Ok(Some(AgentMatchingIssue {
+		workaround: approved_workaround(db, issue.id).await?,
+		issue_id: Some(issue.id),
+		repo: issue.repo,
+		number: issue.number,
+		title: issue.title,
+		state: issue.state,
+		signatures,
+		fingerprint: None
+	}))
 }
 
 fn open_text(
@@ -702,7 +734,8 @@ pub(super) async fn get(
 	{
 		None
 	} else {
-		matching_issue(db, ticket.id, log_summary.as_ref()).await?
+		let repos = state.settings.get().support.github_repos.clone();
+		matching_issue(db, ticket.id, log_summary.as_ref(), &repos).await?
 	};
 	let projects = if ticket.project_ids.is_empty() {
 		Vec::new()

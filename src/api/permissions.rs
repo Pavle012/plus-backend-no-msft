@@ -58,6 +58,8 @@ pub(crate) mod perm {
 	pub(crate) const SUPPORT_DEV: u64 = 1 << 21;
 	pub(crate) const SUPPORT_AGENT: u64 = 1 << 22;
 	pub(crate) const VIEW_REPORTS: u64 = 1 << 24;
+	pub(crate) const VIEW_ISSUES: u64 = 1 << 25;
+	pub(crate) const MANAGE_ISSUES: u64 = 1 << 26;
 
 	/// Everything that works from the catalogue, which may therefore read it.
 	pub(crate) const CATALOG_READERS: u64 = MANAGE_STORE
