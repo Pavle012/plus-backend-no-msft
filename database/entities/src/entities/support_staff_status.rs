@@ -9,7 +9,9 @@ pub struct Model {
 	#[sea_orm(column_type = "Text", nullable)]
 	pub away_note: Option<String>,
 	#[sea_orm(column_type = "JsonBinary")]
-	pub notify: Json
+	pub notify: Json,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub public_name: Option<String>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

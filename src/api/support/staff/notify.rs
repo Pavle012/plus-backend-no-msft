@@ -228,7 +228,8 @@ pub(super) async fn put_status(
 			user_id: Set(staff.user.id),
 			away_until: Set(None),
 			away_note: Set(None),
-			notify: Set(stored)
+			notify: Set(stored),
+			..Default::default()
 		})
 		.on_conflict(
 			OnConflict::column(support_staff_status::Column::UserId)

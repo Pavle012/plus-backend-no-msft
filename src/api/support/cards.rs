@@ -181,7 +181,8 @@ impl Card {
 	}
 
 	fn header(&self) -> Option<String> {
-		match (&self.name, &self.label) {
+		let name = self.name.as_deref().map(escape_name);
+		match (&name, &self.label) {
 			(Some(name), Some(label)) => Some(format!("**{name}**\n-# {label}")),
 			(Some(name), None) => Some(format!("**{name}**")),
 			(None, Some(label)) => Some(format!("-# {label}")),
@@ -197,6 +198,20 @@ impl Card {
 		}
 		Some(format!("-# {footer}"))
 	}
+}
+
+fn escape_name(name: &str) -> String {
+	let mut escaped = String::with_capacity(name.len());
+	for character in name.chars() {
+		if matches!(
+			character,
+			'\\' | '*' | '_' | '~' | '`' | '|' | '>' | '#' | '[' | ']' | '-'
+		) {
+			escaped.push('\\');
+		}
+		escaped.push(character);
+	}
+	escaped
 }
 
 fn text(content: &str) -> Value { json!({ "type": 10, "content": content }) }

@@ -122,7 +122,8 @@ pub(super) async fn set_away(
 		user_id: Set(user_id),
 		away_until: Set(away_until),
 		away_note: Set(away_note),
-		notify: Set(json!({}))
+		notify: Set(json!({})),
+		..Default::default()
 	})
 	.on_conflict(
 		OnConflict::column(support_staff_status::Column::UserId)

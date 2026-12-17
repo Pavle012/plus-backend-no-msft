@@ -74,6 +74,7 @@ use crate::api::{
 			TicketPath,
 			access::{APPEAL, ManageGate, Need, StaffGate},
 			issues::filing_in_progress,
+			public_name,
 			views::{StaffTicketSummary, summaries}
 		},
 		tickets::{self, NewTicket, Welcome}
@@ -428,7 +429,7 @@ pub(super) async fn split(
 	)
 	.await?;
 
-	let name = contacts::display_name(&staff.user);
+	let name = public_name::shown_name(&txn, &staff.user).await?;
 	let count = moved.len();
 	let moved_line = messages::system_line(
 		&txn,

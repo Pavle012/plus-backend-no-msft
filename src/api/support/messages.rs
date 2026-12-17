@@ -40,7 +40,8 @@ use crate::{
 		outcomes,
 		persona,
 		realtime::{PlayerArticle, PlayerAttachment, SupportPacketMessage},
-		settings::SupportAgentSettings
+		settings::SupportAgentSettings,
+		staff::public_name
 	},
 	utils::encryption::MessageCipher
 };
@@ -308,13 +309,15 @@ pub(super) async fn views(
 	let names: HashMap<i32, String> = if staff_ids.is_empty() {
 		HashMap::new()
 	} else {
-		User::find()
-			.filter(user::Column::Id.is_in(staff_ids))
+		let mut names: HashMap<i32, String> = User::find()
+			.filter(user::Column::Id.is_in(staff_ids.clone()))
 			.all(db)
 			.await?
 			.into_iter()
 			.map(|user| (user.id, super::contacts::display_name(&user)))
-			.collect()
+			.collect();
+		names.extend(public_name::public_names(db, staff_ids).await?);
+		names
 	};
 
 	rows.into_iter()

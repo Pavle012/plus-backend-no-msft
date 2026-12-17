@@ -70,7 +70,12 @@ use crate::{
 			feed::OWNERSHIP_EVENTS,
 			persona,
 			read_log::{self, MAX_TICKETS},
-			staff::{access::StaffGate, needs_you::AdminGate, views::user_names},
+			staff::{
+				access::StaffGate,
+				needs_you::AdminGate,
+				public_name::public_names,
+				views::user_names
+			},
 			sweepers::{purge, queue_purges}
 		}
 	},
@@ -764,13 +769,15 @@ async fn gather(
 	let names: HashMap<i32, String> = if staff_ids.is_empty() {
 		HashMap::new()
 	} else {
-		User::find()
-			.filter(user::Column::Id.is_in(staff_ids))
+		let mut names: HashMap<i32, String> = User::find()
+			.filter(user::Column::Id.is_in(staff_ids.clone()))
 			.all(db)
 			.await?
 			.into_iter()
 			.map(|user| (user.id, display_name(&user)))
-			.collect()
+			.collect();
+		names.extend(public_names(db, staff_ids).await?);
+		names
 	};
 
 	let mut files = Vec::new();

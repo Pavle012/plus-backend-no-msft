@@ -19,6 +19,7 @@ mod ownership;
 pub(in crate::api) mod pause;
 mod privacy;
 pub(in crate::api::support) mod projects;
+pub(in crate::api::support) mod public_name;
 mod release_notes;
 mod releases;
 pub(in crate::api) mod replies;
@@ -285,6 +286,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/support/me/status",
 			get_with(notify::get_status, notify::get_status_doc)
 				.put_with(notify::put_status, notify::put_status_doc)
+		)
+		.api_route(
+			"/admin/support/me/public-name",
+			get_with(public_name::get, public_name::get_doc)
+				.put_with(public_name::put, public_name::put_doc)
 		)
 		.api_route(
 			"/admin/support/staff",

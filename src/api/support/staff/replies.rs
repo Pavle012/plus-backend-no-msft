@@ -77,6 +77,7 @@ use crate::{
 					ownership_of
 				},
 				images,
+				public_name,
 				views::{StaffAttachment, StaffMessage, staff_message}
 			},
 			tickets
@@ -544,10 +545,11 @@ pub(super) async fn post_message(
 		ticket
 	};
 	let name = contacts::display_name(&staff.user);
+	let shown = public_name::shown_name(&txn, &staff.user).await?;
 	let mut reply = Reply {
 		author_kind: SupportAuthorKind::Staff,
 		author_user_id: Some(staff.user.id),
-		card: Some(Card::staff(&name)),
+		card: Some(Card::staff(&shown)),
 		content: &body.content,
 		macro_id: body.macro_id,
 		article_id: body.article_id,

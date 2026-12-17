@@ -55,6 +55,7 @@ use crate::{
 			staff::{
 				TicketPath,
 				access::{ManageGate, Need, StaffGate, SupportStaff},
+				public_name,
 				tickets::solved_lines
 			},
 			tickets
@@ -642,7 +643,7 @@ pub(super) async fn resolve_filed(
 	let ticket =
 		tickets::resolve(db, ticket, resolution, None, Some(staff.user.id), "staff")
 			.await?;
-	let name = contacts::display_name(&staff.user);
+	let name = public_name::shown_name(db, &staff.user).await?;
 	let (in_game, on_discord, rating) = solved_lines(resolution, &name);
 	let line = messages::system_line(db, cipher, ticket.id, &in_game).await?;
 	discord::solved_line(db, cipher, contact, &ticket, on_discord, rating).await?;

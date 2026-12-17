@@ -59,7 +59,8 @@ use crate::{
 		snooze::SnoozeRelease,
 		staff::{
 			access::{Ownership, owner_of, ownership_of},
-			handover::{self, HandoverRequest}
+			handover::{self, HandoverRequest},
+			public_name
 		}
 	},
 	utils::encryption::{CipherError, MessageCipher}
@@ -487,6 +488,7 @@ pub(in crate::api) struct StaffMessage {
 	pub(in crate::api) author_kind: SupportAuthorKind,
 	pub(in crate::api) author_user_id: Option<i32>,
 	pub(in crate::api) author_name: Option<String>,
+	pub(in crate::api) author_account_name: Option<String>,
 	pub(in crate::api) channel: SupportChannel,
 	pub(in crate::api) content: String,
 	pub(in crate::api) internal: bool,
@@ -576,7 +578,8 @@ pub(in crate::api) async fn staff_messages(
 	} else {
 		maintainers_of(db, ticket).await?
 	};
-	let names = user_names(db, staff_authors).await?;
+	let names = user_names(db, staff_authors.iter().copied()).await?;
+	let shown = public_name::public_names(db, staff_authors).await?;
 	let mut flags = open_flags(db, rows.iter().map(|row| row.id).collect()).await?;
 	let merged_into = if rows
 		.iter()
@@ -599,9 +602,17 @@ pub(in crate::api) async fn staff_messages(
 				&& row
 					.author_user_id
 					.is_some_and(|id| maintainers.contains(&id));
-			let author_name = match row.author_kind {
+			let author_account_name = match row.author_kind {
 				SupportAuthorKind::Staff =>
 					row.author_user_id.and_then(|id| names.get(&id)).cloned(),
+				_ => None
+			};
+			let author_name = match row.author_kind {
+				SupportAuthorKind::Staff => row
+					.author_user_id
+					.and_then(|id| shown.get(&id))
+					.cloned()
+					.or_else(|| author_account_name.clone()),
 				SupportAuthorKind::Agent => ticket.persona.clone(),
 				_ => None
 			};
@@ -611,6 +622,7 @@ pub(in crate::api) async fn staff_messages(
 				author_kind: row.author_kind,
 				author_user_id: row.author_user_id,
 				author_name,
+				author_account_name,
 				channel: row.channel,
 				content: cipher.decrypt(&row.content)?,
 				internal: row.internal,

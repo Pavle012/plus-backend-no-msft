@@ -86,6 +86,7 @@ use crate::{
 				TicketPath,
 				access::{APPEAL, ManageGate, Need, Ownership, ReadGate, StaffGate},
 				ownership::apply_assignee,
+				public_name,
 				test_builds::{self, TestBuildView},
 				views::{
 					StaffAttachment,
@@ -592,7 +593,9 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 anything read, for previews; `unread` then says whether the player \
 			 wrote after you last opened it. `watching` says whether you watch it. A \
 			 `SUPPORT_DEV` maintainer without `VIEW_SUPPORT` gets `view: maintainer`, \
-			 which leaves out `contact` and `user` (both null). A `rule` event's \
+			 which leaves out `contact` and `user` (both null). A staff message's \
+			 `author_name` is the name players see (the author's public name when \
+			 set) and `author_account_name` is the account name. A `rule` event's \
 			 `reply_id` is the automatic reply it sent; `resolved` says whether the \
 			 rule resolved the ticket, with the resolution in `resolved_as` and \
 			 `resolved_detail`."
@@ -1338,7 +1341,7 @@ pub(super) async fn put(
 		ticket = active.update(&txn).await?;
 	}
 
-	let name = contacts::display_name(&staff.user);
+	let name = public_name::shown_name(&txn, &staff.user).await?;
 	let mut lines = Vec::new();
 	let mut released = Vec::new();
 	let mut orphans = Vec::new();
