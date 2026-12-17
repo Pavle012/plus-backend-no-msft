@@ -43,7 +43,6 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 		"Delete this cosmetic? With permanent set, it can't be undone and players who \
 		 own it lose it."
 	),
-	tool("renderCosmeticCover", &[]),
 	upload("setCosmeticCover", &["file"], SET_COVER_BODY_LIMIT),
 	tool("refreshAssetCache", &[]),
 	tool("refreshAsset", &[]),
@@ -209,9 +208,8 @@ mod tests {
 			form: &[]
 		},
 		manage("updateCosmeticVariant", &[], true, false),
-		form("replaceCosmeticAsset", &[], &["cosmetic_id", "skip_player"]),
+		form("replaceCosmeticAsset", &[], &["cosmetic_id"]),
 		manage("deleteCosmetic", &[], true, true),
-		manage("renderCosmeticCover", &[], true, false),
 		form("setCosmeticCover", &[], &["cosmetic_id", "clear_preview"]),
 		manage("refreshAssetCache", &[], false, false),
 		manage("refreshAsset", &["id"], false, false),
@@ -365,7 +363,7 @@ mod tests {
 		let required = names(&body["required"]);
 		assert!(required.contains(&"type"));
 		assert!(!required.contains(&"file"));
-		assert!(!required.contains(&"cover"));
+		assert!(required.contains(&"cover"));
 		assert!(!required.contains(&"slots"));
 		assert_eq!(body["properties"]["slots"]["type"], json!("array"));
 	}
