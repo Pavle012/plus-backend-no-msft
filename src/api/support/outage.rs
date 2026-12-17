@@ -93,7 +93,8 @@ impl Outage {
 			content: Some(self.before(reply.content.as_deref().unwrap_or_default())),
 			components: Some(self.with_rows(reply.components.unwrap_or(json!([])))),
 			update: reply.update,
-			ephemeral: reply.ephemeral
+			ephemeral: reply.ephemeral,
+			followup: reply.followup
 		}
 	}
 }

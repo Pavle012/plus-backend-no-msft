@@ -51,7 +51,7 @@ const PROMOTE_RESOLVED: i64 = 100;
 const MAX_DAYS: i64 = 14;
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const PROMPT_VERSION_KEY: &str = "support_agent.canary.prompt_version";
-const DEFAULT_PROMPT_VERSION: &str = "agent-v2-2026-12-08";
+const DEFAULT_PROMPT_VERSION: &str = "agent-v4-2026-12-17";
 const DEFAULT_MODEL: &str = "sonnet";
 const REGRESSION: &str = "regression";
 const MAX_OPTIONS: i64 = 100;
@@ -832,7 +832,7 @@ pub(super) fn options_doc(op: TransformOperation) -> TransformOperation {
 			 The live version is always listed, first with `null` dates when nothing \
 			 has used it yet. `models` are the agent's model tiers, \
 			 plus the live model when it's something else. `baseline_version` is the \
-			 live version a canary is gated against (`agent-v2-2026-12-08` while none \
+			 live version a canary is gated against (`agent-v4-2026-12-17` while none \
 			 is set). `gates` holds the latest regression run against it per prompt \
 			 version and model: `model: null` is the latest run with any main model, \
 			 the others the latest run whose `main_model` matches that entry of \
@@ -920,7 +920,7 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 canary_start`). `409 canary_running` while one runs, `409 already_live` \
 			 when the version is the live one, `409 gate_failed` when the latest \
 			 regression run for this prompt version and model against the live version \
-			 (`agent-v2-2026-12-08` while no live version is set) failed, `409 \
+			 (`agent-v4-2026-12-17` while no live version is set) failed, `409 \
 			 gate_not_run` when there is no such run, `409 gate_stale` when that run \
 			 didn't replay every current regression case. Only runs whose `main_model` \
 			 matches the model count: `model`, else the live model, else Sonnet. Their \

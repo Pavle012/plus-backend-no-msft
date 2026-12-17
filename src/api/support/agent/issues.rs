@@ -158,13 +158,6 @@ impl AgentIssueResult {
 	}
 }
 
-pub(super) fn repo_not_allowed() -> SupportError {
-	SupportError::unprocessable(
-		"repo_not_allowed",
-		"That repository isn't on the support allowlist"
-	)
-}
-
 pub(super) fn search_words(query: &str) -> SupportResult<String> {
 	let words: Vec<&str> = query
 		.split_whitespace()
@@ -406,8 +399,7 @@ pub(super) async fn search(
 	_caller: AgentCaller,
 	Query(query): Query<IssueSearch>
 ) -> Result<Json<IssueHits>, IssueError> {
-	let repo =
-		issue_sync::allowed_repo(&state, &query.repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(&state, &query.repo).await?;
 	let words = search_words(&query.q)?;
 	let github = state.support_runtime.github();
 	if !github.configured() {
@@ -461,8 +453,7 @@ pub(super) async fn file(
 ) -> Result<(StatusCode, Json<AgentIssueResult>), IssueError> {
 	state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let repo =
-		issue_sync::allowed_repo(&state, &body.repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
 	let ticket = SupportTickets::find_by_id(path.id)
 		.one(&state.database)
@@ -641,8 +632,7 @@ pub(super) async fn link(
 	let issue_id = match (body.issue_id, body.repo.as_deref(), body.number) {
 		(Some(issue_id), ..) => issue_id,
 		(None, Some(repo), Some(number)) => {
-			let repo =
-				issue_sync::allowed_repo(&state, repo).ok_or_else(repo_not_allowed)?;
+			let repo = issue_sync::require_repo(&state, repo).await?;
 			let key = IssueRef {
 				repo: repo.clone(),
 				number

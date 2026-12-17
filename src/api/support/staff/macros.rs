@@ -9,7 +9,7 @@ use axum::{
 use chrono::{TimeDelta, Utc};
 use entities::{
 	prelude::*,
-	sea_orm_active_enums::SupportRuleMode,
+	sea_orm_active_enums::{SupportResolution, SupportRuleMode},
 	support_macros,
 	support_rules,
 	support_tickets
@@ -70,6 +70,8 @@ pub(super) struct MacroView {
 	body: String,
 	category: Option<String>,
 	actions: MacroActions,
+	resolves: bool,
+	resolves_as: Option<SupportResolution>,
 	triage: bool,
 	kb_url: Option<String>,
 	owner_id: Option<i32>,
@@ -110,13 +112,16 @@ async fn one_view(
 
 fn view(found: support_macros::Model, names: &HashMap<i32, String>) -> MacroView {
 	let stale_before = Utc::now() - TimeDelta::days(STALE_DAYS);
+	let actions = MacroActions::read(&found.actions);
 	MacroView {
+		resolves: actions.resolution.is_some(),
+		resolves_as: actions.resolution,
 		owner_name: found.owner_id.and_then(|id| names.get(&id).cloned()),
 		reviewed_by_name: found.reviewed_by.and_then(|id| names.get(&id).cloned()),
 		stale: found
 			.reviewed_at
 			.is_none_or(|reviewed| reviewed.with_timezone(&Utc) < stale_before),
-		actions: MacroActions::read(&found.actions),
+		actions,
 		id: found.id,
 		name: found.name,
 		body: found.body,
@@ -265,7 +270,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Macros, for the picker and the editor")
 		.description(
 			"`q` searches names, `category` keeps one category (macros with no category \
-			 always show). `stale` marks macros not reviewed in 90 days. Requires \
+			 always show). `stale` marks macros not reviewed in 90 days. `resolves` is \
+			 true when sending the macro with its actions resolves the ticket, and \
+			 `resolves_as` names the resolution. An `auto_reply` rule that sends the \
+			 macro uses its own `set` instead of these actions. Requires \
 			 `VIEW_SUPPORT`."
 		)
 		.tag("support")
@@ -301,7 +309,10 @@ pub(super) async fn list(
 pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSupportMacro")
 		.summary("One macro")
-		.description("Requires `VIEW_SUPPORT`.")
+		.description(
+			"`resolves` and `resolves_as` say whether sending the macro with its \
+			 actions resolves the ticket and as what. Requires `VIEW_SUPPORT`."
+		)
 		.tag("support")
 }
 

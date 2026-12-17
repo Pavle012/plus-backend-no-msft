@@ -65,7 +65,7 @@ use crate::{
 			intake::{self, ContactMessage, Context, Landing},
 			kb::articles_base,
 			logs::{LogFile, LogKind, MessageLogs, parse},
-			macros,
+			macros::{self, Launcher, Os, Setup},
 			messages,
 			player::{
 				self,
@@ -266,18 +266,133 @@ async fn linked_user(
 	}
 }
 
-fn how_to(kind: SupportRequestKind, linked: bool, in_game: bool) -> &'static str {
-	match kind {
-		SupportRequestKind::LatestLog => copy::REQUEST_LATEST_LOG,
-		SupportRequestKind::CrashReport => copy::REQUEST_CRASH_REPORT,
-		SupportRequestKind::HsErr => copy::REQUEST_HS_ERR,
-		SupportRequestKind::LauncherLog => copy::REQUEST_LAUNCHER_LOG,
+fn how_to(kind: SupportRequestKind, linked: bool, in_game: bool) -> Option<&'static str> {
+	Some(match kind {
 		SupportRequestKind::ModList => copy::REQUEST_MOD_LIST,
 		SupportRequestKind::Screenshot => copy::REQUEST_SCREENSHOT,
 		SupportRequestKind::SparkProfile if !linked => copy::SPARK_MANUAL,
 		SupportRequestKind::SparkProfile if in_game => copy::SPARK_SENT_TO_GAME,
-		SupportRequestKind::SparkProfile => copy::SPARK_OPEN_GAME
+		SupportRequestKind::SparkProfile => copy::SPARK_OPEN_GAME,
+		SupportRequestKind::LatestLog
+		| SupportRequestKind::CrashReport
+		| SupportRequestKind::HsErr
+		| SupportRequestKind::LauncherLog => return None
+	})
+}
+
+fn file_ask(kind: SupportRequestKind) -> Option<&'static str> {
+	match kind {
+		SupportRequestKind::LatestLog => Some(copy::FILE_LATEST_LOG),
+		SupportRequestKind::CrashReport => Some(copy::FILE_CRASH_REPORT),
+		SupportRequestKind::HsErr => Some(copy::FILE_HS_ERR),
+		SupportRequestKind::LauncherLog => Some(copy::FILE_LAUNCHER_LOG),
+		_ => None
 	}
+}
+
+fn os_index(os: Os) -> usize {
+	match os {
+		Os::Windows => 0,
+		Os::Macos => 1,
+		Os::Linux => 2
+	}
+}
+
+fn open_path(os: Os) -> &'static str {
+	match os {
+		Os::Windows => copy::OPEN_PATH_WINDOWS,
+		Os::Macos => copy::OPEN_PATH_MACOS,
+		Os::Linux => copy::OPEN_PATH_LINUX
+	}
+}
+
+fn folder_lines(
+	heading: &str,
+	setup: Setup,
+	oneclient: &[&str; 3],
+	vanilla: &[&str; 3]
+) -> String {
+	let systems = match setup.os {
+		Some(os) => vec![os],
+		None => Os::ALL.to_vec()
+	};
+	let mut lines = vec![heading.to_owned()];
+	for os in systems {
+		let index = os_index(os);
+		let paths = if setup.oneclient {
+			format!("{}.", oneclient[index])
+		} else {
+			format!(
+				"{}: {}. {}: {}.",
+				Launcher::OneClient.label(),
+				oneclient[index],
+				Launcher::Vanilla.label(),
+				vanilla[index]
+			)
+		};
+		let steps = format!("{} {paths}", open_path(os));
+		lines.push(match setup.os {
+			Some(_) => steps,
+			None => format!("**{}:** {steps}", os.label())
+		});
+	}
+	lines.join("\n")
+}
+
+fn files_request(kinds: &[SupportRequestKind], setup: Setup) -> Option<String> {
+	let asks: Vec<&str> = kinds.iter().filter_map(|kind| file_ask(*kind)).collect();
+	let first = asks.first()?;
+	let intro = if asks.len() == 1 {
+		copy::attach_one(first)
+	} else {
+		let list: Vec<String> = asks.iter().map(|ask| format!("- {ask}")).collect();
+		format!("{}\n{}", copy::ATTACH_THESE, list.join("\n"))
+	};
+	let mut parts = vec![intro];
+	if kinds.iter().any(|kind| {
+		matches!(
+			kind,
+			SupportRequestKind::LatestLog
+				| SupportRequestKind::CrashReport
+				| SupportRequestKind::HsErr
+		)
+	}) {
+		parts.push(folder_lines(
+			copy::OPEN_GAME_FOLDER,
+			setup,
+			&copy::PATH_GAME_ONECLIENT,
+			&copy::PATH_GAME_VANILLA
+		));
+	}
+	if kinds.contains(&SupportRequestKind::LauncherLog) {
+		parts.push(folder_lines(
+			copy::OPEN_LAUNCHER_LOGS,
+			setup,
+			&copy::PATH_LAUNCHER_ONECLIENT,
+			&copy::PATH_LAUNCHER_VANILLA
+		));
+	}
+	Some(parts.join("\n\n"))
+}
+
+fn discord_request(
+	kinds: &[SupportRequestKind],
+	setup: Setup,
+	linked: bool,
+	in_game: bool
+) -> String {
+	let mut parts: Vec<String> = files_request(kinds, setup).into_iter().collect();
+	for kind in kinds {
+		if *kind == SupportRequestKind::ModList
+			&& kinds.contains(&SupportRequestKind::LatestLog)
+		{
+			continue;
+		}
+		if let Some(text) = how_to(*kind, linked, in_game) {
+			parts.push(text.to_owned());
+		}
+	}
+	parts.join("\n\n")
 }
 
 async fn tell_discord(
@@ -298,16 +413,9 @@ async fn tell_discord(
 	};
 	let summary = open_json(cipher, ticket.log_summary.clone())?;
 	let info = open_json(cipher, ticket.client_info.clone())?;
-	let values = macros::placeholders(contact, ticket, summary.as_ref(), info.as_ref());
-	let parts: Vec<String> = added
-		.iter()
-		.map(|request| {
-			macros::render(how_to(request.kind, user.is_some(), in_game), &values)
-				.trim()
-				.to_owned()
-		})
-		.collect();
-	let content = parts.join("\n\n");
+	let setup = macros::setup_of(ticket.source, info.as_ref(), summary.as_ref());
+	let kinds: Vec<SupportRequestKind> = added.iter().map(|request| request.kind).collect();
+	let content = discord_request(&kinds, setup, user.is_some(), in_game);
 	discord::say(
 		db,
 		cipher,
@@ -1378,6 +1486,7 @@ mod tests {
 
 	use super::{FileFacts, LogKind, satisfies, spark_link, wrong_file};
 	use crate::api::support::copy;
+
 
 	fn log(kind: Option<LogKind>, mod_list: bool, other_launcher: bool) -> FileFacts {
 		FileFacts::Log {

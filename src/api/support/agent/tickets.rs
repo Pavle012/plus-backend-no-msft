@@ -87,6 +87,7 @@ const STAFF_BITS: u64 = perm::VIEW_SUPPORT
 	| perm::MANAGE_SUPPORT_RULES
 	| perm::ASSIGN_SUPPORT;
 const MAX_REASON: usize = 32;
+const OTHER_REASON: &str = "other";
 
 const WORK_SQL: &str =
 	"SELECT t.id, t.number, t.category, t.project_ids, w.waiting_since, k.woke_at, \
@@ -810,7 +811,9 @@ pub(super) async fn note(
 pub(super) struct AgentHandoff {
 	turn_id: Uuid,
 	reason: String,
-	summary: String
+	summary: String,
+	#[serde(default)]
+	detail: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -826,7 +829,10 @@ pub(super) fn handoff_doc(op: TransformOperation) -> TransformOperation {
 			"Ends agent ownership: the ticket goes Up for grabs with the `needs_human` \
 			 tag, `summary` is kept as an internal handoff note, and the player gets \
 			 the handoff line (a system line when the agent hasn't replied yet). \
-			 `reason` is a short snake_case code. `409 turn_stale` when the turn no \
+			 `reason` is a short snake_case code; any other text is kept as `detail` \
+			 with reason `other`. `detail` is an optional plain reason staff see as \
+			 the ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` \
+			 when the turn no \
 			 longer holds the ticket, `409 gathering_only` during info-gathering, `409 \
 			 not_agent_owned` when the agent doesn't own it."
 		)
@@ -849,11 +855,14 @@ pub(super) async fn handoff(
 ) -> SupportResult<Json<HandedOff>> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	if !valid_reason(&body.reason) {
-		return Err(SupportError::invalid(
-			"reason must be a snake_case code of up to 32 characters"
-		));
-	}
+	let (reason, detail) = if valid_reason(&body.reason) {
+		(body.reason.as_str(), handoff::detail(body.detail.as_deref()))
+	} else {
+		(
+			OTHER_REASON,
+			handoff::detail(body.detail.as_deref().or(Some(body.reason.as_str())))
+		)
+	};
 	let summary = checked_text(&body.summary, settings.support.limits.max_message_chars)?;
 	let txn = state.database.begin().await?;
 	let ticket = hold(&txn, &settings, path.id, body.turn_id).await?;
@@ -868,11 +877,11 @@ pub(super) async fn handoff(
 		});
 	}
 	let outcome = hand_off(&txn, cipher, ticket, Handoff {
-		reason: &body.reason,
+		reason,
 		note: Some(summary),
 		run_id: Some(caller.run_id),
 		turn_id: Some(body.turn_id),
-		extra: json!({ "by": "agent" })
+		extra: json!({ "by": "agent", "detail": detail })
 	})
 	.await?;
 	txn.commit().await?;

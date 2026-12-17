@@ -141,7 +141,9 @@ pub(super) struct BotReply {
 	#[serde(skip_serializing_if = "is_false")]
 	pub(super) update: bool,
 	#[serde(skip_serializing_if = "is_false")]
-	pub(super) ephemeral: bool
+	pub(super) ephemeral: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub(super) followup: Option<String>
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -189,6 +191,8 @@ struct Interaction {
 	dm_channel_id: String,
 	discord_message_id: String,
 	custom_id: String,
+	#[serde(default)]
+	values: Vec<String>,
 	#[serde(default)]
 	locale: Option<String>,
 	#[serde(default)]
@@ -263,7 +267,8 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					"supportBridgeInteraction",
 					"A button press in a support bot's DM",
 					"`reply.update` means edit the pressed message's components instead \
-					 of replying."
+					 of replying. `reply.followup` is a private line to send after that \
+					 edit. `values` carries a select menu's picked options."
 				)
 			)
 		)
@@ -1064,7 +1069,7 @@ enum Button {
 	}
 }
 
-fn parse_button(custom_id: &str) -> Option<Button> {
+fn parse_button(custom_id: &str, values: &[String]) -> Option<Button> {
 	let mut parts = custom_id.splitn(3, ':');
 	let kind = parts.next()?;
 	let first = parts.next()?;
@@ -1073,7 +1078,7 @@ fn parse_button(custom_id: &str) -> Option<Button> {
 	Some(match kind {
 		"cat" => Button::Category {
 			ticket_id: uuid()?,
-			category: rest?.to_owned()
+			category: rest.or(values.first().map(String::as_str))?.to_owned()
 		},
 		"link" => Button::Link {
 			discord_user_id: first.to_owned()
@@ -1138,7 +1143,7 @@ async fn interaction(
 		body.guild_joined_at
 	)
 	.await?;
-	let Some(button) = parse_button(&body.custom_id) else {
+	let Some(button) = parse_button(&body.custom_id, &body.values) else {
 		return older();
 	};
 	let all = state.settings.get();
@@ -1395,7 +1400,6 @@ async fn interaction(
 			}
 			let mut rows =
 				discord::category_components(settings, ticket.id, Some(&category));
-			rows.truncate(if contact.user_id.is_some() { 5 } else { 4 });
 			if contact.user_id.is_none() {
 				rows.push(discord::link_row(&body.discord_user_id));
 			}
@@ -1404,6 +1408,7 @@ async fn interaction(
 					content: None,
 					components: Some(Value::Array(rows)),
 					update: true,
+					followup: Some(copy::category_picked(copy::category_label(&category))),
 					..Default::default()
 				})
 			}))
@@ -1667,36 +1672,46 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{Button, parse_button};
-	use crate::api::support::discord::{category_id, rating_id, solved_id};
+	use crate::api::support::discord::{
+		category_id,
+		category_select_id,
+		rating_id,
+		solved_id
+	};
 
 	#[test]
 	fn button_ids_round_trip() {
 		let ticket = Uuid::now_v7();
 		assert!(matches!(
-			parse_button(&category_id(ticket, "crash")),
+			parse_button(&category_id(ticket, "crash"), &[]),
 			Some(Button::Category { ticket_id, category }) if ticket_id == ticket && category == "crash"
 		));
 		assert!(matches!(
-			parse_button(&rating_id(ticket, false)),
+			parse_button(&rating_id(ticket, false), &[]),
 			Some(Button::Rate { up: false, .. })
 		));
 		assert!(matches!(
-			parse_button(&solved_id(ticket, true)),
+			parse_button(&solved_id(ticket, true), &[]),
 			Some(Button::Solved { ticket_id, self_resolved: true }) if ticket_id == ticket
 		));
 		assert!(matches!(
-			parse_button(&solved_id(ticket, false)),
+			parse_button(&solved_id(ticket, false), &[]),
 			Some(Button::Solved {
 				self_resolved: false,
 				..
 			})
 		));
-		assert!(parse_button(&format!("solved:{}:maybe", ticket.simple())).is_none());
+		assert!(parse_button(&format!("solved:{}:maybe", ticket.simple()), &[]).is_none());
 		assert!(matches!(
-			parse_button("link:123"),
+			parse_button("link:123", &[]),
 			Some(Button::Link { .. })
 		));
-		assert!(parse_button("cat:not-a-uuid:crash").is_none());
-		assert!(parse_button("whatever").is_none());
+		assert!(parse_button("cat:not-a-uuid:crash", &[]).is_none());
+		assert!(parse_button("whatever", &[]).is_none());
+		assert!(matches!(
+			parse_button(&category_select_id(ticket), &["bug".to_owned()]),
+			Some(Button::Category { ticket_id, category }) if ticket_id == ticket && category == "bug"
+		));
+		assert!(parse_button(&category_select_id(ticket), &[]).is_none());
 	}
 }

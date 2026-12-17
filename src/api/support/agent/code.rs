@@ -15,7 +15,7 @@ use crate::api::{
 		SupportError,
 		agent::{
 			AgentCaller,
-			issues::{github_error, repo_not_allowed, search_words}
+			issues::{github_error, search_words}
 		},
 		github::{CommitRef, FoundCode, GitHubApp},
 		issue_sync,
@@ -142,7 +142,7 @@ async fn public_head(
 	github: &GitHubApp,
 	repo: &str
 ) -> Result<Head, IssueError> {
-	let repo = issue_sync::allowed_repo(state, repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(state, repo).await?;
 	if !github.configured() {
 		return Err(IssueError::NotConfigured);
 	}

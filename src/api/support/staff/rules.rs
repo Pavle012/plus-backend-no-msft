@@ -51,6 +51,7 @@ use crate::api::{
 		SupportError,
 		SupportResult,
 		logs,
+		macros::MacroActions,
 		rules::{self, Facts, Mods, RuleMatch, RuleSet},
 		settings::SupportSettings,
 		staff::{
@@ -85,6 +86,8 @@ pub(super) struct RuleView {
 	accepted: i32,
 	low_accept_rate: bool,
 	known_conflict: bool,
+	resolves: bool,
+	resolves_as: Option<SupportResolution>,
 	updated_at: DateTimeWithTimeZone,
 	updated_by: Option<i32>,
 	updated_by_name: Option<String>
@@ -113,9 +116,12 @@ fn view(rule: support_rules::Model, names: &HashMap<i32, String>) -> RuleView {
 		.set
 		.as_ref()
 		.and_then(|set| from_value(set.clone()).ok());
+	let resolves_as = set.as_ref().and_then(|set| set.resolution);
 	RuleView {
 		low_accept_rate: low_accept_rate(&rule),
 		known_conflict: known_conflict(rule.mode, &matching, set.as_ref()),
+		resolves: resolves_as.is_some(),
+		resolves_as,
 		r#match: matching,
 		set,
 		id: rule.id,
@@ -219,6 +225,8 @@ pub(super) struct Suggestion {
 	macro_id: Uuid,
 	macro_name: String,
 	content: String,
+	resolves: bool,
+	resolves_as: Option<SupportResolution>,
 	suggested_at: DateTimeWithTimeZone
 }
 
@@ -302,7 +310,11 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Rules, with hit and accept counts")
 		.description(
 			"`low_accept_rate` marks `suggest` rules with under 25% of their \
-			 suggestions accepted. Requires `VIEW_SUPPORT`."
+			 suggestions accepted. `resolves` is true when the rule's `set` carries a \
+			 resolution, and `resolves_as` names it: an `auto_reply` rule resolves the \
+			 ticket as that when it fires on its own, and a suggestion resolves it \
+			 when staff send the macro with its actions. `third_party_mod` only \
+			 applies when the log shows player-added mods. Requires `VIEW_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -328,7 +340,10 @@ pub(super) async fn list(
 pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSupportRule")
 		.summary("One rule")
-		.description("Requires `VIEW_SUPPORT`.")
+		.description(
+			"`resolves` and `resolves_as` say whether firing the rule resolves the \
+			 ticket and as what, the same as in the list. Requires `VIEW_SUPPORT`."
+		)
 		.tag("support")
 }
 
@@ -356,8 +371,10 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 `third_party_mod`) and `first_message_only`. `suggest` shows the macro to \
 			 staff; `auto_reply` sends it once per ticket, or suggests it when a person \
 			 owns the ticket. `set` takes `priority`, `tags`, `project_ids`, \
-			 `requests`, `resolution` and `resolution_detail`. Requires \
-			 `MANAGE_SUPPORT`; `auto_reply` needs `MANAGE_SUPPORT_RULES`."
+			 `requests`, `resolution` and `resolution_detail`; a rule with a \
+			 `resolution` answers `resolves: true` with the resolution in \
+			 `resolves_as`. Requires `MANAGE_SUPPORT`; `auto_reply` needs \
+			 `MANAGE_SUPPORT_RULES`."
 		)
 		.tag("support")
 }
@@ -788,7 +805,10 @@ pub(super) fn suggestions_doc(op: TransformOperation) -> TransformOperation {
 			"Suggestions from `suggest` rules, and from `auto_reply` rules on a ticket \
 			 a person owns, that haven't been sent yet. `content` is the macro filled \
 			 in for this ticket. Sending a reply with the suggestion's `macro_id` \
-			 counts it as accepted. Requires read access to the ticket."
+			 counts it as accepted. `resolves` is true when sending it with its \
+			 actions resolves the ticket, and `resolves_as` names the resolution: \
+			 the rule's own when it has one, otherwise the macro's. Requires read \
+			 access to the ticket."
 		)
 		.tag("support")
 }
@@ -813,7 +833,12 @@ pub(super) async fn suggestions(
 		) else {
 			continue;
 		};
+		let resolves_as = rules::accepted_resolution(&rule)
+			.map(|(resolution, _)| resolution)
+			.or(MacroActions::read(&found.actions).resolution);
 		out.push(Suggestion {
+			resolves: resolves_as.is_some(),
+			resolves_as,
 			rule_id: rule.id,
 			rule_name: rule.name,
 			macro_id: found.id,

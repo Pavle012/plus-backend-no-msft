@@ -225,14 +225,22 @@ async fn deliver_reply(
 				Some(header) => format!("{header}\n{content}"),
 				None => content
 			};
-			Some(
+			let components = solved_buttons(&ticket, reply.author_kind);
+			let solved = components.as_array().is_some_and(|rows| !rows.is_empty());
+			let mut extra = json!({});
+			extra[discord::SOLVED_BUTTONS] = json!(solved);
+			let delivery =
 				discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
 					message_id: Some(message.id),
-					components: solved_buttons(&ticket, reply.author_kind),
+					components,
+					extra,
 					..Say::text(Some(ticket.id), &text)
 				})
-				.await?
-			)
+				.await?;
+			if solved {
+				discord::drop_older_solved_buttons(db, ticket.id, delivery).await?;
+			}
+			Some(delivery)
 		}
 		None => None
 	};

@@ -41,12 +41,17 @@ const RELEASE_BATCH: u64 = 500;
 
 pub(super) async fn failed_twice(
 	db: &impl ConnectionTrait,
-	ticket_id: Uuid
+	ticket_id: Uuid,
+	since: Option<DateTime<FixedOffset>>
 ) -> Result<bool, DbErr> {
-	let last: Vec<bool> = SupportAgentTurns::find()
+	let mut select = SupportAgentTurns::find()
 		.select_only()
 		.column(support_agent_turns::Column::Failed)
-		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
+		.filter(support_agent_turns::Column::TicketId.eq(ticket_id));
+	if let Some(since) = since {
+		select = select.filter(support_agent_turns::Column::StartedAt.gt(since));
+	}
+	let last: Vec<bool> = select
 		.filter(support_agent_turns::Column::EndedAt.is_not_null())
 		.filter(Expr::cust("NOT (outcome = 'error' AND NOT failed)"))
 		.order_by_desc(support_agent_turns::Column::EndedAt)

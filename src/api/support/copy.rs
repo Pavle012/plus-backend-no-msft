@@ -12,6 +12,7 @@ pub(crate) const BUG_FILED_SOLVED: &str = "Solved for now: bug filed. You'll hea
                                            when the fix ships. Reply if anything \
                                            changes.";
 pub(crate) const PENDING_REMINDER: &str = "Still need help? Reply here.";
+pub(crate) const NEW_TICKET_SUBJECT: &str = "New ticket";
 pub(crate) const GREETING_ONLY: &str = "What do you need help with? Describe the \
                                         problem and attach a log if the game crashed.";
 pub(crate) const RATING_THANKS: &str = "Thanks for letting us know.";
@@ -398,6 +399,12 @@ pub(crate) fn welcome_link_line() -> &'static str {
 	"Play with PolyPlus? Link your Minecraft account so your tickets show in game too."
 }
 
+pub(crate) const PICK_CATEGORY: &str = "Pick a category";
+
+pub(crate) fn category_picked(label: &str) -> String {
+	format!("Got it: {label}. You can change it from the menu above.")
+}
+
 pub(crate) fn category_label(category: &str) -> &str {
 	match category {
 		"crash" => "Crash",
@@ -711,55 +718,46 @@ pub(crate) const SPARK_MANUAL: &str =
 	 --timeout 60` while it lags, with menus closed, and play like you normally do. \
 	 After 60 seconds spark posts a link in chat. Send that link here.";
 
-pub(crate) const REQUEST_LATEST_LOG: &str =
-	"Please attach your `latest.log` file to this DM.\n{{os}}\n{{windows \
-	 oneclient}}\nPress Win+R, paste `%APPDATA%\\Polyfrost\\OneClient\\clusters` and \
-	 press Enter. Open your instance's folder, then `logs`.\n{{windows vanilla}}\nPress \
-	 Win+R, paste `%APPDATA%\\.minecraft\\logs` and press Enter.\n{{macos \
-	 oneclient}}\nIn Finder, press Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/clusters`. Open your instance's folder, then \
-	 `logs`.\n{{macos vanilla}}\nIn Finder, press Cmd+Shift+G and paste \
-	 `~/Library/Application Support/minecraft/logs`.\n{{linux oneclient}}\nOpen \
-	 `~/.local/share/Polyfrost/OneClient/clusters`, then your instance's folder, then \
-	 `logs`.\n{{linux vanilla}}\nOpen `~/.minecraft/logs`.\n{{/os}}";
+pub(crate) const ATTACH_THESE: &str = "Please attach these to this DM:";
 
-pub(crate) const REQUEST_CRASH_REPORT: &str =
-	"Please attach the newest file from your `crash-reports` folder to this \
-	 DM.\n{{os}}\n{{windows oneclient}}\nPress Win+R, paste \
-	 `%APPDATA%\\Polyfrost\\OneClient\\clusters` and press Enter. Open your instance's \
-	 folder, then `crash-reports`.\n{{windows vanilla}}\nPress Win+R, paste \
-	 `%APPDATA%\\.minecraft\\crash-reports` and press Enter.\n{{macos oneclient}}\nIn \
-	 Finder, press Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/clusters`. Open your instance's folder, then \
-	 `crash-reports`.\n{{macos vanilla}}\nIn Finder, press Cmd+Shift+G and paste \
-	 `~/Library/Application Support/minecraft/crash-reports`.\n{{linux \
-	 oneclient}}\nOpen `~/.local/share/Polyfrost/OneClient/clusters`, then your \
-	 instance's folder, then `crash-reports`.\n{{linux vanilla}}\nOpen \
-	 `~/.minecraft/crash-reports`.\n{{/os}}";
+pub(crate) fn attach_one(file: &str) -> String {
+	format!("Please attach {file} to this DM.")
+}
 
-pub(crate) const REQUEST_HS_ERR: &str =
-	"Please attach the newest `hs_err_pid` file to this DM.\n{{os}}\n{{windows \
-	 oneclient}}\nPress Win+R, paste `%APPDATA%\\Polyfrost\\OneClient\\clusters` and \
-	 press Enter. Open your instance's folder, then `crash-reports`.\n{{windows \
-	 vanilla}}\nPress Win+R, paste `%APPDATA%\\.minecraft` and press Enter.\n{{macos \
-	 oneclient}}\nIn Finder, press Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/clusters`. Open your instance's folder, then \
-	 `crash-reports`.\n{{macos vanilla}}\nIn Finder, press Cmd+Shift+G and paste \
-	 `~/Library/Application Support/minecraft`.\n{{linux oneclient}}\nOpen \
-	 `~/.local/share/Polyfrost/OneClient/clusters`, then your instance's folder, then \
-	 `crash-reports`.\n{{linux vanilla}}\nOpen `~/.minecraft`.\n{{/os}}";
+pub(crate) const FILE_LATEST_LOG: &str = "your `latest.log` from the `logs` folder";
+pub(crate) const FILE_CRASH_REPORT: &str = "the newest file in the `crash-reports` folder";
+pub(crate) const FILE_HS_ERR: &str =
+	"the newest `hs_err_pid` file, in the game folder or its `crash-reports` folder";
+pub(crate) const FILE_LAUNCHER_LOG: &str = "your launcher's newest log file";
 
-pub(crate) const REQUEST_LAUNCHER_LOG: &str =
-	"Please attach your launcher's newest log file to this DM.\n{{os}}\n{{windows \
-	 oneclient}}\nPress Win+R, paste `%APPDATA%\\Polyfrost\\OneClient\\logs` and press \
-	 Enter.\n{{windows vanilla}}\nPress Win+R, paste `%APPDATA%\\.minecraft` and press \
-	 Enter. The file is `launcher_log.txt`.\n{{macos oneclient}}\nIn Finder, press \
-	 Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/logs`.\n{{macos vanilla}}\nIn Finder, press \
-	 Cmd+Shift+G and paste `~/Library/Application Support/minecraft`. The file is \
-	 `launcher_log.txt`.\n{{linux oneclient}}\nOpen \
-	 `~/.local/share/Polyfrost/OneClient/logs`.\n{{linux vanilla}}\nOpen \
-	 `~/.minecraft`. The file is `launcher_log.txt`.\n{{/os}}";
+pub(crate) const OPEN_GAME_FOLDER: &str = "To open your game folder:";
+pub(crate) const OPEN_LAUNCHER_LOGS: &str = "To find the launcher's log:";
+
+pub(crate) const OPEN_PATH_WINDOWS: &str = "Press Win+R, paste the path and press Enter.";
+pub(crate) const OPEN_PATH_MACOS: &str = "In Finder, press Cmd+Shift+G and paste the path.";
+pub(crate) const OPEN_PATH_LINUX: &str = "Open the path in your file manager.";
+
+pub(crate) const PATH_GAME_ONECLIENT: [&str; 3] = [
+	"`%APPDATA%\\Polyfrost\\OneClient\\clusters`, then your instance's folder",
+	"`~/Library/Application Support/Polyfrost/OneClient/clusters`, then your instance's \
+	 folder",
+	"`~/.local/share/Polyfrost/OneClient/clusters`, then your instance's folder"
+];
+pub(crate) const PATH_GAME_VANILLA: [&str; 3] = [
+	"`%APPDATA%\\.minecraft`",
+	"`~/Library/Application Support/minecraft`",
+	"`~/.minecraft`"
+];
+pub(crate) const PATH_LAUNCHER_ONECLIENT: [&str; 3] = [
+	"`%APPDATA%\\Polyfrost\\OneClient\\logs`",
+	"`~/Library/Application Support/Polyfrost/OneClient/logs`",
+	"`~/.local/share/Polyfrost/OneClient/logs`"
+];
+pub(crate) const PATH_LAUNCHER_VANILLA: [&str; 3] = [
+	"`launcher_log.txt` in `%APPDATA%\\.minecraft`",
+	"`launcher_log.txt` in `~/Library/Application Support/minecraft`",
+	"`launcher_log.txt` in `~/.minecraft`"
+];
 
 pub(crate) const REQUEST_MOD_LIST: &str = "Please send us your mod list. Your \
                                            `latest.log` lists every mod, so attaching \

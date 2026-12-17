@@ -448,16 +448,22 @@ fn build_item(
 				"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
 			})
 		},
-		SupportDeliveryKind::Edit => StreamItem {
-			kind: "EditMessage",
-			body: json!({
+		SupportDeliveryKind::Edit => {
+			let mut body = json!({
 				"delivery_id": row.id,
 				"slot": row.slot,
 				"discord_user_id": row.discord_user_id,
 				"discord_message_id": payload.get("discord_message_id"),
 				"content": content()?,
-			})
-		},
+			});
+			if let Some(components) = payload.get("components") {
+				body["components"] = open_delivery_components(cipher, Some(components))?;
+			}
+			StreamItem {
+				kind: "EditMessage",
+				body
+			}
+		}
 		SupportDeliveryKind::Delete => StreamItem {
 			kind: "DeleteMessage",
 			body: json!({

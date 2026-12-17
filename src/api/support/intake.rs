@@ -279,8 +279,11 @@ async fn follow_up(
 	let ticket = tickets::insert(db, NewTicket {
 		contact_id: context.contact.id,
 		source: message.channel,
-		category: previous.category.clone(),
-		subject: messages::subject_from(message.content),
+		category: previous
+			.category
+			.clone()
+			.filter(|_| message.channel != SupportChannel::Discord),
+		subject: messages::subject_for(message.content, context.agent),
 		language: previous
 			.language
 			.clone()
@@ -353,7 +356,7 @@ pub(super) async fn open_in_slot(
 		contact_id: context.contact.id,
 		source: message.channel,
 		category: None,
-		subject: messages::subject_from(message.content),
+		subject: messages::subject_for(message.content, context.agent),
 		language: language::for_new_ticket(message.channel, message.content),
 		client_info: None,
 		project_ids: Vec::new(),
@@ -449,7 +452,7 @@ pub(super) async fn open_from_client(
 		contact_id: contact.id,
 		source: ticket.channel,
 		category: Some(details.category),
-		subject: messages::subject_from(ticket.content),
+		subject: messages::subject_for(ticket.content, context.agent),
 		language: details.language,
 		client_info: details.client_info,
 		project_ids: details.project_ids,

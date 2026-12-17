@@ -313,6 +313,13 @@ impl Matcher {
 
 	pub(in crate::api) fn reads_log_mods(&self) -> bool { !self.log_mods.is_empty() }
 
+	pub(in crate::api) fn category_only(&self) -> bool {
+		!self.categories.is_empty()
+			&& self.keywords.is_none()
+			&& self.signatures.is_none()
+			&& self.log_mods.is_empty()
+	}
+
 	pub(in crate::api) fn allows_category(&self, category: Option<&str>) -> bool {
 		self.categories.is_empty()
 			|| category.is_some_and(|category| {
@@ -556,10 +563,13 @@ fn outcome_of(event: &support_events::Model) -> Option<&str> {
 
 const ACTED: [&str; 3] = ["sent", "set", "accepted"];
 
+const CATEGORY_ONLY: &str = "category_only";
+
 #[derive(Default)]
 struct Fired {
 	acted: HashSet<Uuid>,
-	seen: HashSet<Uuid>
+	seen: HashSet<Uuid>,
+	category_reply_sent: bool
 }
 
 impl Fired {
@@ -579,6 +589,11 @@ async fn fired_rules(db: &impl ConnectionTrait, ticket_id: Uuid) -> Result<Fired
 		fired.seen.insert(rule_id);
 		if outcome_of(&event).is_some_and(|outcome| ACTED.contains(&outcome)) {
 			fired.acted.insert(rule_id);
+		}
+		if outcome_of(&event) == Some("sent")
+			&& event.data.get(CATEGORY_ONLY).and_then(Value::as_bool) == Some(true)
+		{
+			fired.category_reply_sent = true;
 		}
 	}
 	Ok(fired)
@@ -650,14 +665,8 @@ pub(in crate::api) async fn accept(
 		}
 		if resolution.is_none()
 			&& let Some(rule) = SupportRules::find_by_id(pending.rule_id).one(db).await?
-			&& let Some(set) =
-				rule.set.and_then(|value| from_value::<RuleSet>(value).ok())
-			&& let Some(found) = set.resolution
-			&& (found != SupportResolution::ThirdPartyMod
-				|| from_value::<RuleMatch>(rule.r#match)
-					.is_ok_and(|matching| !matching.log_mods.is_empty()))
 		{
-			resolution = Some((found, set.resolution_detail));
+			resolution = accepted_resolution(&rule);
 		}
 		bump(db, pending.rule_id, support_rules::Column::Accepted).await?;
 		events::write(
@@ -674,6 +683,17 @@ pub(in crate::api) async fn accept(
 		.await?;
 	}
 	Ok(resolution)
+}
+
+pub(in crate::api) fn accepted_resolution(
+	rule: &support_rules::Model
+) -> Option<(SupportResolution, Option<String>)> {
+	let set = from_value::<RuleSet>(rule.set.clone()?).ok()?;
+	let found = set.resolution?;
+	(found != SupportResolution::ThirdPartyMod
+		|| from_value::<RuleMatch>(rule.r#match.clone())
+			.is_ok_and(|matching| !matching.log_mods.is_empty()))
+	.then_some((found, set.resolution_detail))
 }
 
 async fn first_contact_message(
@@ -962,9 +982,11 @@ async fn act(
 	}) {
 		return Ok(None);
 	}
-	let automatic =
-		rule.mode == SupportRuleMode::AutoReply && owner_of(&ticket).is_none();
 	let fired = fired_rules(&txn, ticket.id).await?;
+	let category_only = compiled.matcher.category_only();
+	let automatic = rule.mode == SupportRuleMode::AutoReply
+		&& owner_of(&ticket).is_none()
+		&& !(category_only && fired.category_reply_sent);
 	let untouched = trigger.left.is_some_and(|left| {
 		left.status == ticket.status && left.updated_at == ticket.updated_at
 	});
@@ -1050,6 +1072,9 @@ async fn act(
 			applied.ticket.resolution,
 			applied.ticket.resolution_detail.clone()
 		);
+	let resolved = changed
+		&& changes.resolution.is_some()
+		&& applied.ticket.status == SupportTicketStatus::Resolved;
 	events::write(
 		&txn,
 		applied.ticket.id,
@@ -1063,6 +1088,12 @@ async fn act(
 			"macro_id": found.as_ref().map(|found| found.id),
 			"message_id": trigger_id,
 			"reply_id": sent.as_ref().map(|sent| sent.message.id),
+			"resolved": resolved,
+			"resolved_as": resolved.then_some(applied.ticket.resolution).flatten(),
+			"resolved_detail": resolved
+				.then(|| applied.ticket.resolution_detail.clone())
+				.flatten(),
+			CATEGORY_ONLY: category_only,
 		})
 	)
 	.await?;

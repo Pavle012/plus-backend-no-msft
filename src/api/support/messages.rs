@@ -35,10 +35,12 @@ use crate::{
 	api::support::{
 		SupportResult,
 		copy,
+		guardrails,
 		kb,
 		outcomes,
 		persona,
-		realtime::{PlayerArticle, PlayerAttachment, SupportPacketMessage}
+		realtime::{PlayerArticle, PlayerAttachment, SupportPacketMessage},
+		settings::SupportAgentSettings
 	},
 	utils::encryption::MessageCipher
 };
@@ -487,17 +489,90 @@ pub(super) fn reads_like_fix(content: &str) -> bool {
 		.any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
 }
 
+fn discord_markup_len(rest: &str) -> Option<usize> {
+	let end = rest.find('>')?;
+	let inner = &rest[1..end];
+	let id_only = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+	let markup = if let Some(id) = inner
+		.strip_prefix("@!")
+		.or_else(|| inner.strip_prefix("@&"))
+		.or_else(|| inner.strip_prefix('@'))
+		.or_else(|| inner.strip_prefix('#'))
+	{
+		id_only(id)
+	} else if let Some(stamp) = inner.strip_prefix("t:") {
+		stamp
+			.split(':')
+			.next()
+			.is_some_and(|number| id_only(number.trim_start_matches('-')))
+	} else {
+		let emoji = inner.strip_prefix("a:").unwrap_or(inner);
+		emoji.strip_prefix(':').unwrap_or(emoji).rsplit_once(':').is_some_and(
+			|(name, id)| {
+				!name.is_empty()
+					&& name.chars().all(|c| c.is_alphanumeric() || c == '_')
+					&& id_only(id)
+			}
+		)
+	};
+	markup.then_some(end + 1)
+}
+
+fn without_discord_markup(line: &str) -> String {
+	let mut out = String::with_capacity(line.len());
+	let mut rest = line;
+	while let Some(start) = rest.find('<') {
+		out.push_str(&rest[..start]);
+		rest = &rest[start..];
+		match discord_markup_len(rest) {
+			Some(len) => {
+				out.push(' ');
+				rest = &rest[len..];
+			}
+			None => {
+				out.push('<');
+				rest = &rest[1..];
+			}
+		}
+	}
+	out.push_str(rest);
+	out
+}
+
+fn is_link(word: &str) -> bool {
+	let lower = word
+		.trim_start_matches(['<', '(', '['])
+		.to_lowercase();
+	lower.contains("://") || lower.starts_with("www.") || lower == "@everyone" || lower == "@here"
+}
+
+fn readable(line: &str) -> String {
+	without_discord_markup(line)
+		.split_whitespace()
+		.filter(|word| !is_link(word))
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
 pub(super) fn subject_from(content: &str) -> String {
 	let line = content
 		.lines()
-		.map(str::trim)
-		.find(|line| !line.is_empty())
-		.unwrap_or("");
+		.map(readable)
+		.find(|line| line.chars().any(char::is_alphanumeric))
+		.unwrap_or_default();
 	let subject: String = line.chars().take(120).collect();
 	if subject.is_empty() {
-		"New ticket".to_owned()
+		copy::NEW_TICKET_SUBJECT.to_owned()
 	} else {
 		subject
+	}
+}
+
+pub(super) fn subject_for(content: &str, agent: &SupportAgentSettings) -> String {
+	if guardrails::has_phrase(content, &agent.self_harm_keywords) {
+		copy::NEW_TICKET_SUBJECT.to_owned()
+	} else {
+		subject_from(content)
 	}
 }
 
@@ -536,5 +611,13 @@ mod tests {
 		assert_eq!(subject_from("\n  Game crashes\nmore"), "Game crashes");
 		assert_eq!(subject_from(&"a".repeat(200)).chars().count(), 120);
 		assert_eq!(subject_from("   "), "New ticket");
+		assert_eq!(subject_from("https://example.com/x"), "New ticket");
+		assert_eq!(subject_from("<@1582034545883095322>"), "New ticket");
+		assert_eq!(
+			subject_from("<@!12> hi <#34> <:pepe:56> game crashes https://x.y"),
+			"hi game crashes"
+		);
+		assert_eq!(subject_from("https://x.y\nCrash on start"), "Crash on start");
+		assert_eq!(subject_from("a <b> c"), "a <b> c");
 	}
 }

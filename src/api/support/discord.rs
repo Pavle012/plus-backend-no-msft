@@ -47,7 +47,7 @@ use crate::{
 		attachments::{self, Sniffed},
 		contacts,
 		copy,
-		deliveries::{self, Outgoing, PRIMARY, SECONDARY, SUCCESS},
+		deliveries::{self, Outgoing, SECONDARY, SUCCESS},
 		encrypted::open_delivery_components,
 		localized,
 		persona,
@@ -211,8 +211,13 @@ pub(super) async fn say(
 	.await
 }
 
+#[cfg(test)]
 pub(super) fn category_id(ticket_id: Uuid, category: &str) -> String {
 	format!("cat:{}:{category}", ticket_id.simple())
+}
+
+pub(super) fn category_select_id(ticket_id: Uuid) -> String {
+	format!("cat:{}", ticket_id.simple())
 }
 
 pub(super) fn link_id(discord_user_id: &str) -> String {
@@ -243,6 +248,69 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 	})
 }
 
+pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
+
+pub(super) async fn drop_older_solved_buttons(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	keep: Uuid
+) -> Result<(), DbErr> {
+	let older = SupportDeliveries::find()
+		.filter(support_deliveries::Column::TicketId.eq(ticket_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Id.ne(keep))
+		.filter(Expr::cust(
+			"(support_deliveries.payload->>'solved_buttons')::boolean IS TRUE"
+		))
+		.all(db)
+		.await?;
+	for row in older {
+		let mut payload = row.payload.clone();
+		payload[SOLVED_BUTTONS] = json!(false);
+		if row.status == SupportDeliveryStatus::Pending {
+			payload["components"] = json!([]);
+		} else if row.status == SupportDeliveryStatus::Sent
+			&& let Some(message) = match row.message_id {
+				Some(id) => SupportMessages::find_by_id(id)
+					.filter(support_messages::Column::DeletedAt.is_null())
+					.one(db)
+					.await?,
+				None => None
+			} && let Some(discord_message_id) = message.discord_message_id.as_deref()
+		{
+			let latest = SupportDeliveries::find()
+				.filter(support_deliveries::Column::MessageId.eq(message.id))
+				.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Edit))
+				.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed))
+				.filter(Expr::cust("support_deliveries.payload->>'content' IS NOT NULL"))
+				.order_by_desc(support_deliveries::Column::CreatedAt)
+				.one(db)
+				.await?
+				.unwrap_or_else(|| row.clone());
+			if let Some(content) = latest.payload.get("content").cloned() {
+				deliveries::enqueue(
+					db,
+					row.slot,
+					row.discord_user_id.as_deref(),
+					SupportDeliveryKind::Edit,
+					json!({
+						"discord_message_id": discord_message_id,
+						"content": content,
+						"components": [],
+					}),
+					Some(ticket_id),
+					Some(message.id)
+				)
+				.await?;
+			}
+		}
+		let mut active: support_deliveries::ActiveModel = row.into();
+		active.payload = Set(payload);
+		active.update(db).await?;
+	}
+	Ok(())
+}
+
 pub(super) fn rating_id(ticket_id: Uuid, up: bool) -> String {
 	format!(
 		"rate:{}:{}",
@@ -262,26 +330,27 @@ pub(super) fn category_components(
 	ticket_id: Uuid,
 	picked: Option<&str>
 ) -> Vec<Value> {
-	let buttons: Vec<Value> = settings
+	let options: Vec<Value> = settings
 		.categories
 		.iter()
+		.take(25)
 		.map(|category| {
-			let style = if picked == Some(category.as_str()) {
-				PRIMARY
-			} else {
-				SECONDARY
-			};
-			deliveries::button(
-				style,
-				copy::category_label(category),
-				&category_id(ticket_id, category)
-			)
+			json!({
+				"label": copy::category_label(category),
+				"value": category,
+				"default": picked == Some(category.as_str()),
+			})
 		})
 		.collect();
-	match deliveries::rows(buttons) {
-		Value::Array(rows) => rows,
-		_ => Vec::new()
-	}
+	vec![json!({
+		"type": 1,
+		"components": [{
+			"type": 3,
+			"custom_id": category_select_id(ticket_id),
+			"placeholder": copy::PICK_CATEGORY,
+			"options": options,
+		}],
+	})]
 }
 
 pub(super) fn link_row(discord_user_id: &str) -> Value {
@@ -308,7 +377,6 @@ pub(super) fn welcome_components(
 	linked: bool
 ) -> Value {
 	let mut rows = category_components(settings, ticket.id, ticket.category.as_deref());
-	rows.truncate(if linked { 5 } else { 4 });
 	if !linked {
 		rows.push(link_row(discord_user_id));
 	}

@@ -42,6 +42,12 @@ use crate::{
 
 pub(in crate::api) const NEEDS_HUMAN: &str = "needs_human";
 pub(in crate::api) const GATHERING_EVENT: &str = "info_gathering";
+const MAX_DETAIL: usize = 500;
+
+pub(in crate::api) fn detail(text: Option<&str>) -> Option<String> {
+	let text = text?.split_whitespace().collect::<Vec<_>>().join(" ");
+	(!text.is_empty()).then(|| text.chars().take(MAX_DETAIL).collect())
+}
 
 pub(in crate::api) struct Handoff<'a> {
 	pub(in crate::api) reason: &'a str,

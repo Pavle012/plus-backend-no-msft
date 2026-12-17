@@ -40,7 +40,11 @@
                     # cleanCargoSource, plus the fixtures tests embed with include_bytes!
                     src = lib.cleanSourceWith {
                         src = lib.cleanSource ./.;
-                        filter = path: type: lib.hasInfix "/testdata/" path || craneLib.filterCargoSources path type;
+                        filter =
+                            path: type:
+                            lib.hasInfix "/testdata/" path
+                            || lib.hasSuffix ".html" path
+                            || craneLib.filterCargoSources path type;
                         name = "source";
                     };
                     strictDeps = true;

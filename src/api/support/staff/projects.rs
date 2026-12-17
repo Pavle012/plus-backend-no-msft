@@ -272,7 +272,7 @@ fn allowed_repo(
 		.ok_or_else(|| {
 			SupportError::unprocessable(
 				"repo_not_allowed",
-				"That repository isn't on the GitHub allowlist"
+				"That repo isn't on the support allowlist. Add it in Support settings first."
 			)
 		})
 }

@@ -70,6 +70,10 @@ const ACTIVITY_SQL: &str = concat!(
 	"(SELECT CASE WHEN e.kind = 'handoff' THEN e.data->>'reason' END ",
 	"FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($2) ",
 	"ORDER BY e.id DESC LIMIT 1) AS handoff_reason, ",
+	"(SELECT CASE WHEN e.kind = 'handoff' THEN ",
+	"COALESCE(e.data->>'detail', e.data->>'problem') END ",
+	"FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($2) ",
+	"ORDER BY e.id DESC LIMIT 1) AS handoff_detail, ",
 	"(SELECT max(m.created_at) FROM support_messages m WHERE m.ticket_id = t.id ",
 	"AND NOT m.internal AND m.deleted_at IS NULL AND m.delivery = 'sent' ",
 	"AND (m.draft_state IS NULL OR m.draft_state = 'sent')) AS last_activity_at, ",
@@ -103,6 +107,7 @@ pub(in crate::api) struct StaffRef {
 struct ActivityRow {
 	id: Uuid,
 	handoff_reason: Option<String>,
+	handoff_detail: Option<String>,
 	last_activity_at: Option<DateTime<FixedOffset>>,
 	agent_replies: Option<i64>
 }
@@ -154,6 +159,7 @@ pub(in crate::api) struct StaffTicketSummary {
 	pub(in crate::api) owner_away: bool,
 	pub(in crate::api) releases_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) handoff_reason: Option<String>,
+	pub(in crate::api) handoff_detail: Option<String>,
 	pub(in crate::api) last_activity_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) last_agent_action: Option<SupportTurnOutcome>,
 	pub(in crate::api) agent_typing: bool,
@@ -214,6 +220,7 @@ impl StaffTicketSummary {
 			owner_away: false,
 			releases_at: None,
 			handoff_reason: None,
+			handoff_detail: None,
 			last_activity_at: None,
 			last_agent_action: None,
 			agent_typing: false,
@@ -366,6 +373,7 @@ pub(in crate::api) async fn summaries(
 			if let Some(row) = activity.get(&ticket.id) {
 				if summary.ownership == Ownership::UpForGrabs {
 					summary.handoff_reason = row.handoff_reason.clone();
+					summary.handoff_detail = row.handoff_detail.clone();
 				}
 				summary.last_activity_at = row.last_activity_at;
 				summary.agent_replies = row.agent_replies.unwrap_or(0);

@@ -247,7 +247,7 @@ pub(super) async fn decide_as_new(
 		contact_id: context.contact.id,
 		source: SupportChannel::Discord,
 		category: None,
-		subject: messages::subject_from(&first_content),
+		subject: messages::subject_for(&first_content, context.agent),
 		language: language::for_new_ticket(SupportChannel::Discord, &first_content),
 		client_info: None,
 		project_ids: Vec::new(),

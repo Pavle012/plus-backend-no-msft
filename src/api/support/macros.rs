@@ -56,7 +56,7 @@ pub(in crate::api) enum Os {
 }
 
 impl Os {
-	const ALL: [Self; 3] = [Self::Windows, Self::Macos, Self::Linux];
+	pub(in crate::api) const ALL: [Self; 3] = [Self::Windows, Self::Macos, Self::Linux];
 
 	fn from_key(key: &str) -> Option<Self> {
 		match key {
@@ -67,7 +67,7 @@ impl Os {
 		}
 	}
 
-	fn label(self) -> &'static str {
+	pub(in crate::api) fn label(self) -> &'static str {
 		match self {
 			Self::Windows => copy::OS_WINDOWS,
 			Self::Macos => copy::OS_MACOS,
@@ -107,7 +107,7 @@ impl Launcher {
 		}
 	}
 
-	fn label(self) -> &'static str {
+	pub(in crate::api) fn label(self) -> &'static str {
 		match self {
 			Self::OneClient => copy::LAUNCHER_ONECLIENT,
 			Self::Vanilla => copy::LAUNCHER_VANILLA

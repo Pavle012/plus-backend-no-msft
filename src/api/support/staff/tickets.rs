@@ -194,7 +194,8 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 their projects' issues; `appeal` tickets need `VIEW_REPORTS`. `unread` is \
 			 set when the player wrote after you last opened the ticket. \
 			 `handoff_reason` is the agent's reason on a ticket it handed off and \
-			 nobody has taken yet. `last_activity_at` is the newest message the player \
+			 nobody has taken yet, and `handoff_detail` the plain text behind it \
+			 when there is one. `last_activity_at` is the newest message the player \
 			 can see. `last_agent_action` is the outcome of the agent's latest turn, \
 			 and `agent_typing` is true while a turn runs."
 		)
@@ -592,7 +593,10 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 anything read, for previews; `unread` then says whether the player \
 			 wrote after you last opened it. `watching` says whether you watch it. A \
 			 `SUPPORT_DEV` maintainer without `VIEW_SUPPORT` gets `view: maintainer`, \
-			 which leaves out `contact` and `user` (both null)."
+			 which leaves out `contact` and `user` (both null). A `rule` event's \
+			 `reply_id` is the automatic reply it sent; `resolved` says whether the \
+			 rule resolved the ticket, with the resolution in `resolved_as` and \
+			 `resolved_detail`."
 		)
 		.tag("support")
 }
