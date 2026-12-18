@@ -42,7 +42,8 @@ use axum::{
 use schemars::{JsonSchema, schema_for};
 use tokio::net::TcpListener;
 use tower_http::{
-	CompressionLevel, compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer,
+	CompressionLevel, compression::CompressionLayer, cors::CorsLayer,
+	timeout::TimeoutLayer, trace::TraceLayer,
 };
 
 use crate::{
@@ -59,6 +60,8 @@ use crate::{
 pub(crate) const INTERNAL_MESSAGE: &str = "Internal server error";
 /// Brotli's own default is 11, its slowest level.
 const COMPRESSION_QUALITY: i32 = 4;
+/// Longest a request may run before plus answers 503 and drops its work.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Turns an error into a response, logging rather than exposing the error
 /// message whenever the status is a server error.
@@ -269,6 +272,13 @@ pub(crate) async fn start(args: ServeArgs) {
 			rate_limit::limit_by_address,
 		))
 		.layer(Extension(args.client_ip_source))
+		// nginx waits on plus for up to a day, so without this a request that
+		// queues for the database outlives the client that sent it, holding its
+		// socket and memory. 503 tells game clients to back off.
+		.layer(TimeoutLayer::with_status_code(
+			StatusCode::SERVICE_UNAVAILABLE,
+			REQUEST_TIMEOUT,
+		))
 		.layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
 			tracing::debug_span!(
 				"request",
