@@ -67,9 +67,6 @@ use crate::{
 
 /// How long to wait for a free database connection before giving up.
 const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Upper bound on pooled database connections. sqlx defaults to 10, which
-/// runs dry at peak traffic; postgres allows 100 across all services.
-const DATABASE_MAX_CONNECTIONS: u32 = 30;
 /// How long a player must wait between global chat messages.
 /// Filters are a closed set (type x sort_by x sort), so this never evicts.
 const COSMETICS_LIST_ENTRIES: u64 = 256;
@@ -238,7 +235,8 @@ impl std::fmt::Debug for PayNowApiState {
 impl ApiState {
 	#[tracing::instrument(skip_all, name = "initialize_state", level = "debug")]
 	pub(super) async fn new(args: &ServeArgs) -> Self {
-		let database = connect_database(&args.database_url).await;
+		let database =
+			connect_database(&args.database_url, args.database_max_connections).await;
 		let s3_bucket = connect_s3_bucket(args);
 		let asset_cache = build_asset_cache(&database, &s3_bucket).await;
 
@@ -502,13 +500,16 @@ impl PayNowApiState {
 }
 
 /// Connects to the database and brings it up to the latest migration.
-async fn connect_database(database_url: &str) -> DatabaseConnection {
+async fn connect_database(
+	database_url: &str,
+	max_connections: u32,
+) -> DatabaseConnection {
 	info!("Attempting to create database connection");
 	let database = Database::connect({
 		let mut opts = ConnectOptions::new(database_url);
 
 		opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
-		opts.max_connections(DATABASE_MAX_CONNECTIONS);
+		opts.max_connections(max_connections);
 		// sqlx already pings every connection as it returns to the pool.
 		opts.test_before_acquire(false);
 		opts.sqlx_logging(false);

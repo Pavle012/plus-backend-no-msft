@@ -217,6 +217,16 @@ pub(crate) struct ServeArgs {
 		fallback_with(env_required("DATABASE_URL", "--database-url"))
 	)]
 	pub(crate) database_url: String,
+	/// Upper bound on pooled database connections. Keep it at or below
+	/// pgbouncer's `default_pool_size` for this database, or the extra
+	/// connections only queue inside pgbouncer.
+	#[bpaf(
+		long("database-max-connections"),
+		env("DATABASE_MAX_CONNECTIONS"),
+		argument("COUNT"),
+		fallback(30)
+	)]
+	pub(crate) database_max_connections: u32,
 	/// Where to source client IPs from. By default, parsed IPs will simply be
 	/// the connecting remote IP address. However, other options like
 	/// RightmostXForwardedFor can be passed to change this behavior. When set
