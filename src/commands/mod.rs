@@ -180,6 +180,10 @@ pub(crate) struct ServeArgs {
 		fallback_with(default_bind_addrs)
 	)]
 	pub(crate) bind_addr: Vec<SocketAddr>,
+	/// Where to serve Prometheus metrics (`/metrics`). Off when unset; keep
+	/// it off the public port.
+	#[bpaf(long("metrics-addr"), env("METRICS_ADDR"), argument("ADDR"), optional)]
+	pub(crate) metrics_addr: Option<SocketAddr>,
 	/// The PayNow management API key used to create checkouts and products
 	#[bpaf(
 		long("paynow-api-key"),

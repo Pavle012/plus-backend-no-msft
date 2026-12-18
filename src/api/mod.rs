@@ -10,6 +10,7 @@ mod impersonation;
 mod lockouts;
 mod mcp;
 mod message_privacy;
+mod metrics;
 mod oauth;
 mod rate_limit;
 mod settings;
@@ -158,6 +159,9 @@ pub(crate) async fn start(args: ServeArgs) {
 		exit(1);
 	}
 	let state = ApiState::new(&args).await;
+	if let Some(addr) = args.metrics_addr {
+		metrics::spawn(addr, state.clone());
+	}
 	v0::sessions::spawn_session_sweeper(state.clone());
 	v0::bonuses::spawn_window_refresh(state.clone());
 	v1::spawn_expiry_sweeper(state.clone());
@@ -272,6 +276,7 @@ pub(crate) async fn start(args: ServeArgs) {
 			rate_limit::limit_by_address,
 		))
 		.layer(Extension(args.client_ip_source))
+		.layer(axum::middleware::from_fn(metrics::track_in_flight))
 		// nginx waits on plus for up to a day, so without this a request that
 		// queues for the database outlives the client that sent it, holding its
 		// socket and memory. 503 tells game clients to back off.
