@@ -55,7 +55,7 @@ pub struct OptionalAuthenticationExtractor(pub Option<Uuid>);
 #[derive(Debug)]
 pub struct AuthenticatedPlayer(pub user::Model);
 /// What kind of client a token was issued to, as claimed at login.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ClientKind {
 	Game,
 	#[default]

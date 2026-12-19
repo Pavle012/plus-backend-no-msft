@@ -44,6 +44,9 @@ pub struct RealtimeState {
 		RwLock<HashMap<Uuid, HashMap<ConnectionId, mpsc::UnboundedSender<ClientBoundPacket>>>>,
 	>,
 	pub playtime: PlaytimeSessions,
+	/// Held while a player's play session opens or ends, so the shared map is
+	/// never locked across a query.
+	pub playtime_updates: PlayerLocks,
 	pub shared_emotes: Arc<RwLock<SharedEmoteRequests>>,
 	pub emote_transitions: Arc<Mutex<()>>,
 	pub emote_generations: Arc<AtomicU64>,
@@ -63,6 +66,18 @@ pub struct RealtimeState {
 impl RealtimeState {
 	pub fn next_emote_generation(&self) -> u64 {
 		self.emote_generations.fetch_add(1, Ordering::Relaxed) + 1
+	}
+
+	/// Drops the players `send_to_owner` would reach nobody for.
+	pub async fn retain_listening(&self, players: &mut Vec<Uuid>) {
+		let connected = self.connections_by_owner.read().await;
+		let delegates = self.delegate_listeners.read().await;
+		let impersonations = self.impersonation_listeners.read().await;
+		players.retain(|player| {
+			connected.contains_key(player)
+				|| delegates.contains_key(player)
+				|| impersonations.contains_key(player)
+		});
 	}
 
 	pub async fn connection_counts(&self) -> ConnectionCounts {

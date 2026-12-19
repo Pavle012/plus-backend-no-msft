@@ -21,7 +21,7 @@ use super::{
 };
 use crate::api::ApiState;
 
-#[derive(Debug, Default, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Default, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct LinkedAccountTotals {
 	/// Links held at the end of the period.
 	total_links: i64,

@@ -31,7 +31,6 @@ use uuid::Uuid;
 use crate::api::{
 	ApiState,
 	admin_audit::{self, Actor, AuditEntry},
-	client_features,
 	impersonation::{self, Impersonation},
 	state::{
 		ActiveEmote, ClientFeature, ConnectionId, EquipmentPersistence,
@@ -51,6 +50,7 @@ use crate::api::{
 		},
 		websocket::{
 			colors::{self, ColorChange, ParticleChange, SlotColors, StoredColors},
+			inbox::{self, Inbox, Incoming},
 			pet_preferences::{self, Friendships},
 			shared_emote::{
 				self, DatabaseGate, announce_stop, cancel_requests_of, release,
@@ -296,7 +296,7 @@ async fn send_packet(
 ) -> Result<(), WebsocketError> {
 	stamp_send_time(&mut packet);
 	let serialized = serde_json::to_string(&packet)?;
-	socket.send(Message::Text(serialized.into())).await?;
+	inbox::send(socket, Message::Text(serialized.into())).await?;
 	Ok(())
 }
 
@@ -633,47 +633,36 @@ pub(super) async fn attach_connection<E>(
 	})
 }
 
-async fn register_connection(
+/// Everything that follows a new connection being attached. Has to run to the
+/// end, or the connection is left half announced.
+async fn announce_connection(
 	state: &ApiState,
 	player: &entities::user::Model,
+	connection_id: ConnectionId,
 	kind: ClientKind,
 	access: TokenAccess,
 	declared_launcher: bool,
-	features: HashSet<ClientFeature>,
-	tx: mpsc::UnboundedSender<ClientBoundPacket>,
-) -> Result<ConnectionId, WebsocketError> {
+	attached: Attached,
+) {
 	let player_id = player.id;
 	let owner = player.minecraft_uuid;
-	let connection_id = Uuid::new_v4();
-
 	let Attached {
 		is_first_connection,
 		is_first_game_connection,
 		replaced,
-	} = attach_connection(
-		&state.realtime,
-		connection_id,
-		RealtimeConnection {
-			owner,
-			tx,
-			subscriptions: HashSet::new(),
-			kind,
-			access,
-			features,
-		},
-		load_runtime(state, player),
-	)
-	.await?;
+	} = attached;
 
-	// Playtime is in-game time only. The lock is held across the insert so a
-	// game connection closing at the same moment cannot miss this one.
+	// Playtime is in-game time only. The player's lock is held across the
+	// insert so their game connection closing at the same moment cannot miss
+	// this one.
 	if kind == ClientKind::Game {
-		let mut playtime = state.realtime.playtime.write().await;
-		if !playtime.contains_key(&owner) {
+		let _updates = state.realtime.playtime_updates.lock(owner).await;
+		let tracked = state.realtime.playtime.read().await.contains_key(&owner);
+		if !tracked {
 			let started_at = Utc::now();
 			match open_play_session(state, player_id, started_at).await {
 				Ok(session_row_id) => {
-					playtime.insert(
+					state.realtime.playtime.write().await.insert(
 						owner,
 						PlaytimeSession {
 							player_id,
@@ -725,8 +714,6 @@ async fn register_connection(
 		first_game_connection: is_first_game_connection,
 	})
 	.await;
-
-	Ok(connection_id)
 }
 
 fn seed_runtime(
@@ -863,10 +850,14 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 	let mut game_ended = false;
 	if connection.kind == ClientKind::Game {
 		let session = {
-			let mut playtime = state.realtime.playtime.write().await;
+			let _updates = state
+				.realtime
+				.playtime_updates
+				.lock(connection.owner)
+				.await;
 			game_ended = last_game_connection_closed(&state.realtime, &connection).await;
 			if game_ended {
-				playtime.remove(&connection.owner)
+				state.realtime.playtime.write().await.remove(&connection.owner)
 			} else {
 				None
 			}
@@ -2804,26 +2795,62 @@ async fn endpoint(
 				.map(ClientFeature::parse_list)
 				.unwrap_or_default();
 			if !listen_only {
-				client_features::record(&state, kind, &features);
+				state.instrumentation.record_client_features(kind, &features);
 			}
-			let connection_id =
-				match register_connection(&state, &player, kind, access, declared_launcher, features, tx)
-					.await
-				{
-					Ok(connection_id) => connection_id,
-					Err(error) => {
-						let _ = send_packet(&mut socket, error_packet(error, None)).await;
-						return;
-					}
-				};
+			let connection_id = Uuid::new_v4();
+			let mut inbox = Inbox::new();
+			let attach = attach_connection(
+				&state.realtime,
+				connection_id,
+				RealtimeConnection {
+					owner: player.minecraft_uuid,
+					tx,
+					subscriptions: HashSet::new(),
+					kind,
+					access,
+					features,
+				},
+				load_runtime(&state, &player),
+			);
+			let attached = match inbox.unless_closed(&mut socket, attach).await {
+				Some(Ok(attached)) => attached,
+				Some(Err(error)) => {
+					let _ = send_packet(&mut socket, error_packet(error, None)).await;
+					return;
+				}
+				None => {
+					// It may have been attached just before the client left.
+					unregister_connection(&state, connection_id).await;
+					return;
+				}
+			};
+			{
+				let announce = announce_connection(
+					&state,
+					&player,
+					connection_id,
+					kind,
+					access,
+					declared_launcher,
+					attached,
+				);
+				tokio::pin!(announce);
+				if inbox.unless_closed(&mut socket, announce.as_mut()).await.is_none() {
+					announce.await;
+					unregister_connection(&state, connection_id).await;
+					return;
+				}
+			}
 
 		let retired = state.realtime.socket_retirements.watch(connection_id);
 		loop {
 			let result = tokio::select! {
 				() = retired.notified() => break,
-				msg = socket.recv() => {
-					let Some(msg) = msg else {
-						break;
+				incoming = inbox.next(&mut socket) => {
+					let msg = match incoming {
+						Incoming::Message(msg) => msg,
+						Incoming::PingDue if inbox.ping(&mut socket).await => continue,
+						Incoming::PingDue | Incoming::Closed => break,
 					};
 					if listen_only {
 						Ok(())
@@ -2989,11 +3016,16 @@ fn listen_as_impersonation(
 				let expiry =
 					tokio::time::sleep((until - Utc::now()).to_std().unwrap_or_default());
 				tokio::pin!(expiry);
+				let mut inbox = Inbox::new();
 
 				loop {
 					tokio::select! {
-						msg = socket.recv() => {
-							let Some(Ok(msg)) = msg else { break };
+						incoming = inbox.next(&mut socket) => {
+							let msg = match incoming {
+								Incoming::Message(Ok(msg)) => msg,
+								Incoming::PingDue if inbox.ping(&mut socket).await => continue,
+								_ => break,
+							};
 							match handle_impersonated_msg(
 								&mut socket,
 								&state,
@@ -3039,7 +3071,7 @@ fn listen_as_impersonation(
 			}
 			drop(ended);
 			state.impersonations.forget_signal(impersonation_id);
-			let _ = socket.send(Message::Close(None)).await;
+			let _ = inbox::send(&mut socket, Message::Close(None)).await;
 		})
 		.into_response()
 }
@@ -3053,10 +3085,15 @@ fn listen_as_delegate(state: ApiState, owner: Uuid, ws: WebSocketUpgrade) -> Res
 			let id = Uuid::new_v4();
 			let listeners = &state.realtime.delegate_listeners;
 			listeners.write().await.entry(owner).or_default().insert(id, tx);
+			let mut inbox = Inbox::new();
 
 			loop {
 				tokio::select! {
-					msg = socket.recv() => if msg.is_none_or(|msg| msg.is_err()) { break },
+					incoming = inbox.next(&mut socket) => match incoming {
+						Incoming::Message(Ok(_)) => {}
+						Incoming::PingDue if inbox.ping(&mut socket).await => {}
+						_ => break,
+					},
 					packet = rx.recv() => {
 						let Some(packet) = packet else { break };
 						if send_packet(&mut socket, packet).await.is_err() {

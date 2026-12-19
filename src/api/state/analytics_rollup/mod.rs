@@ -29,6 +29,9 @@ use tracing::{info, warn};
 use crate::utils::time::start_of_day;
 
 const ROLLUP_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Every this many runs also recompute the days still open to late arrivals;
+/// the runs between only refresh today.
+const FULL_RUN_EVERY: u32 = 4;
 const BACKFILL_INTERVAL: Duration = Duration::from_secs(30);
 const LATE_ARRIVAL_DAYS: u64 = 3;
 const MAX_DAYS_PER_RUN: u64 = 14;
@@ -56,8 +59,8 @@ enum Rollup {
 }
 
 async fn rollup_loop(database: DatabaseConnection) {
-	loop {
-		let delay = match run_rollup(&database).await {
+	for run in (0..FULL_RUN_EVERY).cycle() {
+		let delay = match run_rollup(&database, run == 0).await {
 			Ok(Rollup::CaughtUp) => ROLLUP_INTERVAL,
 			Ok(Rollup::Backfilling) => BACKFILL_INTERVAL,
 			Err(error) => {
@@ -73,13 +76,16 @@ async fn rollup_loop(database: DatabaseConnection) {
 	}
 }
 
-async fn run_rollup(database: &DatabaseConnection) -> Result<Rollup, DbErr> {
+async fn run_rollup(database: &DatabaseConnection, full: bool) -> Result<Rollup, DbErr> {
 	let finalized_through = load_watermark(database).await?;
 	let today = Utc::now().date_naive();
 
 	let Some((from, to, finalized)) = recompute_window(finalized_through, today) else {
 		return Ok(Rollup::CaughtUp);
 	};
+	// A day about to be finalized is always recomputed first.
+	let full = full || to < today || finalized > finalized_through;
+	let from = if full { from } else { today };
 
 	let started = Instant::now();
 
@@ -207,7 +213,7 @@ async fn run_rollup(database: &DatabaseConnection) -> Result<Rollup, DbErr> {
 	)
 	.await?;
 
-	if to == today {
+	if full && to == today {
 		let week = catalog::week_start(today);
 		let snapshot = catalog::snapshot_rows(&txn, week, computed_at).await?;
 

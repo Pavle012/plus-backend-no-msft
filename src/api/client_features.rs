@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use aide::{
 	axum::{ApiRouter, routing::get_with},
@@ -9,9 +9,11 @@ use axum::{
 	extract::{Query, State},
 };
 use schemars::JsonSchema;
-use sea_orm::{ConnectionTrait, FromQueryResult, Statement, Value};
+use sea_orm::{
+	ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement,
+	Value,
+};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
 use crate::api::{
 	ApiState,
@@ -30,15 +32,38 @@ fn kind_name(kind: ClientKind) -> &'static str {
 	}
 }
 
-pub(crate) fn record(
-	state: &ApiState,
+/// Connections `(with, without)` each feature.
+pub(crate) type FeatureCounts = HashMap<(ClientKind, ClientFeature), (i64, i64)>;
+
+pub(crate) fn tally(
+	counts: &mut FeatureCounts,
 	kind: ClientKind,
 	features: &HashSet<ClientFeature>,
 ) {
+	for feature in ClientFeature::ALL {
+		let (with, without) = counts.entry((kind, feature)).or_default();
+		if features.contains(&feature) {
+			*with += 1;
+		} else {
+			*without += 1;
+		}
+	}
+}
+
+pub(crate) async fn flush(
+	database: &DatabaseConnection,
+	counts: &FeatureCounts,
+) -> Result<(), DbErr> {
+	database
+		.execute(flush_statement(database.get_database_backend(), counts))
+		.await?;
+	Ok(())
+}
+
+fn flush_statement(backend: DbBackend, counts: &FeatureCounts) -> Statement {
 	let mut rows = Vec::new();
 	let mut values: Vec<Value> = Vec::new();
-	for (index, feature) in ClientFeature::ALL.iter().enumerate() {
-		let has = features.contains(feature);
+	for (index, ((kind, feature), (with, without))) in counts.iter().enumerate() {
 		let base = index * 4;
 		rows.push(format!(
 			"(CURRENT_DATE, ${}, ${}, ${}, ${})",
@@ -48,10 +73,10 @@ pub(crate) fn record(
 			base + 4
 		));
 		values.extend([
-			kind_name(kind).into(),
+			kind_name(*kind).into(),
 			feature.name().into(),
-			i64::from(has).into(),
-			i64::from(!has).into(),
+			(*with).into(),
+			(*without).into(),
 		]);
 	}
 	let sql = format!(
@@ -62,14 +87,7 @@ pub(crate) fn record(
 		 EXCLUDED.without_feature",
 		rows.join(", ")
 	);
-	let database = state.database.clone();
-	tokio::spawn(async move {
-		let statement =
-			Statement::from_sql_and_values(database.get_database_backend(), sql, values);
-		if let Err(error) = database.execute(statement).await {
-			warn!("Unable to count client features: {error}");
-		}
-	});
+	Statement::from_sql_and_values(backend, sql, values)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -155,4 +173,29 @@ async fn list(
 		})
 		.collect();
 	Ok(Json(FeatureReport { days, features }))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn many_connections_become_one_write_with_summed_counts() {
+		let mut counts = FeatureCounts::new();
+		let voice = HashSet::from([ClientFeature::VoiceProvider]);
+		for _ in 0..3 {
+			tally(&mut counts, ClientKind::Game, &voice);
+		}
+		tally(&mut counts, ClientKind::Game, &HashSet::new());
+		tally(&mut counts, ClientKind::Other, &HashSet::new());
+
+		assert_eq!(counts[&(ClientKind::Game, ClientFeature::VoiceProvider)], (3, 1));
+		assert_eq!(counts[&(ClientKind::Game, ClientFeature::FriendPresence)], (0, 4));
+		assert_eq!(counts[&(ClientKind::Other, ClientFeature::VoiceProvider)], (0, 1));
+
+		let statement = flush_statement(DbBackend::Postgres, &counts);
+		assert_eq!(statement.sql.matches("(CURRENT_DATE,").count(), 4);
+		assert!(statement.sql.contains("$16)"));
+		assert_eq!(statement.values.map(|values| values.0.len()), Some(16));
+	}
 }

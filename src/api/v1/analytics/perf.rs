@@ -221,7 +221,7 @@ pub(super) struct AfkResponse {
 
 #[derive(Debug, FromQueryResult)]
 struct AfkTotal {
-	key: Option<String>,
+	key: String,
 	total: i64,
 }
 
@@ -229,8 +229,8 @@ pub(super) fn afk_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getAnalyticsPerfAfk")
 		.summary("Get AFK profiler diagnostics")
 		.description(
-			"Sum of each `afk` counter across reports from the last 14 days (raw report \
-			 retention), and `reports`, how many of those reports carried an `afk` object. \
+			"Sum of each `afk` counter across reports from the last 14 UTC days, from an \
+			 hourly rollup, and `reports`, how many of those reports carried an `afk` object. \
 			 The `interrupted_*` totals show which condition resets idle streaks most; \
 			 `max_idle_seconds` is summed like the rest, so divide by `reports` for a mean.",
 		)
@@ -244,24 +244,18 @@ pub(super) async fn afk_endpoint(
 ) -> Result<Json<AfkResponse>, AnalyticsError> {
 	let rows = AfkTotal::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		"WITH r AS ( \
-		     SELECT afk FROM perf_report \
-		     WHERE afk IS NOT NULL AND reported_at > now() - make_interval(days => $1) \
-		 ) \
-		 SELECT NULL::text AS key, count(*) AS total FROM r \
-		 UNION ALL \
-		 SELECT e.key, sum(e.value::bigint)::bigint FROM r, jsonb_each_text(r.afk) e GROUP BY e.key",
+		"SELECT key, sum(total)::bigint AS total FROM perf_afk_daily \
+		 WHERE day > (now() AT TIME ZONE 'UTC')::date - $1 GROUP BY key",
 		[RETENTION_DAYS.into()],
 	))
 	.all(&state.database)
 	.await?;
 	let mut response = AfkResponse { reports: 0, totals: BTreeMap::new() };
 	for row in rows {
-		match row.key {
-			Some(key) => {
-				response.totals.insert(key, row.total);
-			}
-			None => response.reports = row.total,
+		if row.key.is_empty() {
+			response.reports = row.total;
+		} else {
+			response.totals.insert(row.key, row.total);
 		}
 	}
 	Ok(Json(response))

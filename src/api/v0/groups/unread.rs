@@ -127,6 +127,12 @@ async fn push_group(state: &ApiState, group_id: i32) -> Result<(), DbErr> {
 		.into_tuple::<Uuid>()
 		.all(db)
 		.await?;
+	// Counting reads every unread message a member has, so only do it for those
+	// who will be told.
+	state.realtime.retain_listening(&mut locked).await;
+	if locked.is_empty() {
+		return Ok(());
+	}
 	locked.sort_unstable();
 	locked.dedup();
 	let mut guards = Vec::with_capacity(locked.len());
@@ -140,10 +146,10 @@ async fn push_group(state: &ApiState, group_id: i32) -> Result<(), DbErr> {
 			"SELECT u.minecraft_uuid, COUNT(m.id) FILTER (WHERE gm.group_id = $1) AS in_group, \
 			 COUNT(m.id) AS total, COUNT(m.id) FILTER (WHERE NOT COALESCE({MUTED}, false)) AS \
 			 unmuted_total {UNREAD_FROM} JOIN \"user\" u ON u.id = gm.user_id WHERE \
-			 gm.user_id IN (SELECT user_id FROM group_members WHERE group_id = $1) GROUP BY \
-			 u.minecraft_uuid"
+			 gm.user_id IN (SELECT user_id FROM group_members WHERE group_id = $1) AND \
+			 u.minecraft_uuid = ANY($2) GROUP BY u.minecraft_uuid"
 		),
-		[group_id.into()],
+		[group_id.into(), locked.clone().into()],
 	))
 	.all(db)
 	.await?;

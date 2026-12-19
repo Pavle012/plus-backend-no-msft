@@ -4,6 +4,7 @@ use crate::api::ApiState;
 
 pub mod colors;
 mod endpoint;
+mod inbox;
 mod pet_preferences;
 mod shared_emote;
 pub mod structs;

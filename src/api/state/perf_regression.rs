@@ -4,7 +4,7 @@ use std::{
 	time::Duration,
 };
 
-use chrono::{NaiveDate, Utc};
+use chrono::{NaiveDate, Timelike as _, Utc};
 use entities::{perf_profile, perf_regression, perf_report, prelude::*};
 use sea_orm::{
 	ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
@@ -14,9 +14,12 @@ use sea_orm::{
 };
 use tracing::{info, warn};
 
+use super::perf_daily::{self, background, execute_in_background};
 use crate::api::v1::SyncStorage;
 
 const RUN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// UTC hours with the fewest players, for work that reads all of `perf_report`.
+const QUIET_HOURS: std::ops::Range<u32> = 5..9;
 const WINDOW_DAYS: i32 = 30;
 pub(in crate::api) const RETENTION_DAYS: i32 = 14;
 const ROLLUP_RETENTION_DAYS: i32 = 90;
@@ -39,8 +42,17 @@ pub(super) fn spawn_perf_regression(database: DatabaseConnection, webhook: Optio
 	tokio::spawn(async move {
 		let http = reqwest::Client::new();
 		let mut diffs = Diffs::new();
+		let mut controls = ControlCache::new();
+		let mut pruned_on = None;
 		loop {
-			if let Err(error) = run(&database, &http, webhook.as_deref(), &mut diffs).await {
+			let now = Utc::now();
+			if QUIET_HOURS.contains(&now.hour()) && pruned_on != Some(now.date_naive()) {
+				match prune_packs(&database).await {
+					Ok(()) => pruned_on = Some(now.date_naive()),
+					Err(error) => warn!("Unable to prune mod packs: {error}"),
+				}
+			}
+			if let Err(error) = run(&database, &http, webhook.as_deref(), &mut diffs, &mut controls).await {
 				warn!("Unable to check for performance regressions: {error}");
 			}
 			tokio::time::sleep(RUN_INTERVAL).await;
@@ -57,6 +69,20 @@ pub(super) fn spawn_profile_prune(database: DatabaseConnection, storage: SyncSto
 			tokio::time::sleep(RUN_INTERVAL).await;
 		}
 	});
+}
+
+async fn prune_packs(database: &DatabaseConnection) -> Result<(), DbErr> {
+	execute_in_background(
+		database,
+		Statement::from_string(
+			DbBackend::Postgres,
+			"DELETE FROM perf_pack p \
+			 WHERE first_seen_at < now() - interval '1 day' \
+			   AND NOT EXISTS (SELECT 1 FROM perf_report r WHERE r.pack_hash = p.pack_hash) \
+			   AND NOT EXISTS (SELECT 1 FROM perf_player_day d WHERE d.pack_hash = p.pack_hash)",
+		),
+	)
+	.await
 }
 
 async fn prune_profiles(database: &DatabaseConnection, storage: &SyncStorage) -> Result<(), DbErr> {
@@ -113,6 +139,11 @@ impl PlayerDay {
 }
 
 type Diffs = HashMap<(String, String), Vec<Change>>;
+
+type DayPair = (NaiveDate, NaiveDate);
+/// Control groups by cohort, for day pairs that are over and cannot change.
+/// Working them all out again takes minutes.
+type ControlCache = HashMap<(String, String), HashMap<DayPair, Option<Control>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Change {
@@ -178,22 +209,32 @@ async fn run(
 	http: &reqwest::Client,
 	webhook: Option<&str>,
 	diffs: &mut Diffs,
+	controls: &mut ControlCache,
 ) -> Result<(), DbErr> {
 	let started: DateTimeWithTimeZone = Utc::now().into();
-	super::perf_daily::rollup(database).await?;
-	super::perf_daily::player_rollup(database).await?;
+	perf_daily::rollup(database).await?;
+	perf_daily::player_rollup(database).await?;
+	perf_daily::afk_rollup(database).await?;
 
-	database
-		.execute(Statement::from_sql_and_values(
+	// Only versions that are new today: finding each version's first report
+	// any other way reads the whole table.
+	execute_in_background(
+		database,
+		Statement::from_string(
 			DbBackend::Postgres,
 			"INSERT INTO perf_release (client_version, first_seen) \
-			 SELECT client_version, min(reported_at) FROM perf_report GROUP BY client_version \
-			 HAVING min(reported_at) > now() - make_interval(days => $1) \
-			 ON CONFLICT (client_version) DO UPDATE \
-			 SET first_seen = least(perf_release.first_seen, excluded.first_seen)",
-			[(RETENTION_DAYS - 1).into()],
-		))
-		.await?;
+			 SELECT r.client_version, min(r.reported_at) FROM perf_report r \
+			 WHERE r.reported_at >= now() - interval '1 day' \
+			   AND NOT EXISTS (SELECT 1 FROM perf_release k \
+			                   WHERE k.client_version = r.client_version) \
+			 GROUP BY r.client_version \
+			 HAVING (SELECT 1 FROM perf_report o \
+			         WHERE o.client_version = r.client_version \
+			           AND o.reported_at < now() - interval '1 day' LIMIT 1) IS NULL \
+			 ON CONFLICT (client_version) DO NOTHING",
+		),
+	)
+	.await?;
 	PerfReport::delete_many()
 		.filter(
 			perf_report::Column::ReportedAt
@@ -208,14 +249,6 @@ async fn run(
 			[ROLLUP_RETENTION_DAYS.into()],
 		))
 		.await?;
-	database
-		.execute_unprepared(
-			"DELETE FROM perf_pack p \
-			 WHERE first_seen_at < now() - interval '1 day' \
-			   AND NOT EXISTS (SELECT 1 FROM perf_report r WHERE r.pack_hash = p.pack_hash) \
-			   AND NOT EXISTS (SELECT 1 FROM perf_player_day d WHERE d.pack_hash = p.pack_hash)",
-		)
-		.await?;
 
 	let cohorts = Cohort::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
@@ -228,7 +261,7 @@ async fn run(
 
 	let mut previous = std::mem::take(diffs);
 	for cohort in cohorts {
-		check_cohort(database, &cohort, started, &mut previous, diffs).await?;
+		check_cohort(database, &cohort, started, &mut previous, diffs, controls).await?;
 	}
 	let stale = started - chrono::Duration::from_std(RUN_INTERVAL * 2).expect("interval fits");
 	PerfRegression::delete_many()
@@ -248,6 +281,7 @@ async fn check_cohort(
 	started: DateTimeWithTimeZone,
 	previous: &mut Diffs,
 	diffs: &mut Diffs,
+	control_cache: &mut ControlCache,
 ) -> Result<(), DbErr> {
 	let rows = PlayerDay::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
@@ -294,12 +328,22 @@ async fn check_cohort(
 		.zip(&pairs)
 		.filter_map(|((a, b), pair)| transition(a, b, diffs.get(pair)?))
 		.collect::<Vec<_>>();
-	let controls = controls(database, cohort, &transitions).await?;
+	let controls = control_cache
+		.entry((cohort.minecraft_version.clone(), cohort.loader.clone()))
+		.or_default();
+	let wanted: HashSet<DayPair> = transitions.iter().map(|t| t.days).collect();
+	let missing = missing_controls(controls, &wanted);
+	let mut loaded = load_controls(database, cohort, &missing).await?;
+	for days in missing {
+		controls.insert(days, loaded.remove(&days));
+	}
 	for transition in &mut transitions {
-		if let Some(control) = controls.get(&transition.days) {
+		if let Some(Some(control)) = controls.get(&transition.days) {
 			transition.adjusted = adjust(transition.ratios, control.ratios());
 		}
 	}
+	let today = started.naive_utc().date();
+	controls.retain(|(_, after), _| *after < today);
 
 	for (changes, indices) in bundles(&transitions) {
 		let evidence = attribute(&transitions, &indices, &changes);
@@ -342,16 +386,29 @@ async fn check_cohort(
 	Ok(())
 }
 
-async fn controls(
+/// Forgets pairs no longer wanted, and returns the ones still to be loaded.
+fn missing_controls(
+	controls: &mut HashMap<DayPair, Option<Control>>,
+	wanted: &HashSet<DayPair>,
+) -> Vec<DayPair> {
+	controls.retain(|days, _| wanted.contains(days));
+	wanted
+		.iter()
+		.filter(|days| !controls.contains_key(days))
+		.copied()
+		.collect()
+}
+
+async fn load_controls(
 	database: &DatabaseConnection,
 	cohort: &Cohort,
-	transitions: &[Transition],
-) -> Result<HashMap<(NaiveDate, NaiveDate), Control>, DbErr> {
-	if transitions.is_empty() {
+	pairs: &[DayPair],
+) -> Result<HashMap<DayPair, Control>, DbErr> {
+	if pairs.is_empty() {
 		return Ok(HashMap::new());
 	}
-	let (before, after): (Vec<NaiveDate>, Vec<NaiveDate>) =
-		transitions.iter().map(|t| t.days).collect::<HashSet<_>>().into_iter().unzip();
+	let (before, after): (Vec<NaiveDate>, Vec<NaiveDate>) = pairs.iter().copied().unzip();
+	let txn = background(database).await?;
 	let rows = Control::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		"WITH pairs AS ( \
@@ -411,8 +468,9 @@ async fn controls(
 			after.into(),
 		],
 	))
-	.all(database)
+	.all(&txn)
 	.await?;
+	txn.commit().await?;
 	Ok(rows.into_iter().map(|c| ((c.before_day, c.after_day), c)).collect())
 }
 
@@ -784,7 +842,7 @@ mod tests {
 	use entities::perf_regression;
 
 	use super::{
-		Change, Control, MAX_ALERT_LEN, MIN_CONTROL_PLAYERS, PlayerDay, Transition, adjust,
+		missing_controls, Change, Control, MAX_ALERT_LEN, MIN_CONTROL_PLAYERS, PlayerDay, Transition, adjust,
 		alert_message, alerts, attribute, bundles, consecutive, diff, median, primary, reuse,
 		transition,
 	};
@@ -1079,5 +1137,14 @@ mod tests {
 		assert_eq!(median(&[3.0, 1.0, 2.0]), Some((2.0, 3)));
 		assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), Some((2.5, 4)));
 		assert_eq!(median(&[f64::NAN]), None);
+	}
+
+	#[test]
+	fn only_unknown_day_pairs_are_loaded_again() {
+		let (old, known, new) = ((date(1), date(2)), (date(2), date(3)), (date(3), date(4)));
+		let mut cached = HashMap::from([(old, None), (known, None)]);
+		let missing = missing_controls(&mut cached, &[known, new].into_iter().collect());
+		assert_eq!(missing, vec![new]);
+		assert_eq!(cached.into_keys().collect::<Vec<_>>(), vec![known]);
 	}
 }
