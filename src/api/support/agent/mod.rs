@@ -23,7 +23,7 @@ mod requests;
 mod screen;
 mod tickets;
 pub(in crate::api) mod triage;
-mod turns;
+pub(in crate::api) mod turns;
 mod update;
 mod usage;
 pub(in crate::api) mod watchdog;
@@ -236,11 +236,35 @@ pub(super) fn require_on(
 	ticket: &support_tickets::Model
 ) -> SupportResult<AgentMode> {
 	match ticket_mode(settings, ticket) {
-		AgentMode::Off => Err(SupportError::Forbidden(
+		AgentMode::Off => Err(SupportError::conflict(
+			"agent_off",
 			"The support agent is off for this ticket"
 		)),
 		mode => Ok(mode)
 	}
+}
+
+/// Drafts pass, because staff read them before the player does.
+pub(super) fn require_category(
+	settings: &Settings,
+	ticket: &support_tickets::Model,
+	mode: AgentMode
+) -> SupportResult<()> {
+	if mode == AgentMode::Send
+		&& settings
+			.support_agent
+			.needs_category(ticket.category.as_deref())
+	{
+		return Err(SupportError::conflict(
+			"category_first",
+			format!(
+				"Set the ticket's category with update_ticket first, then try again. \
+				 Categories: {}",
+				settings.support.categories.join(", ")
+			)
+		));
+	}
+	Ok(())
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

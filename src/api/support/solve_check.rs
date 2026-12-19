@@ -208,6 +208,9 @@ pub(super) async fn press(
 		.support_agent
 		.effective_mode(ticket.category.as_deref(), &ticket.project_ids);
 	if mode != AgentMode::Send
+		|| settings
+			.support_agent
+			.needs_category(ticket.category.as_deref())
 		|| guardrails::human_only_category(
 			ticket.category.as_deref(),
 			&settings.support_agent

@@ -472,6 +472,7 @@ async fn start_gathering(
 	if !person_owned
 		|| ticket.info_gathering_since.is_some()
 		|| mode != AgentMode::Send
+		|| context.agent.needs_category(ticket.category.as_deref())
 		|| guardrails::human_only_category(ticket.category.as_deref(), context.agent)
 		|| context
 			.contact

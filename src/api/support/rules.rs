@@ -816,15 +816,27 @@ async fn uncategorized_messages(
 		.await
 }
 
+/// Only the rules depend on the category. The rest of a message's intake
+/// already ran, and running it again would count its crash twice.
+pub(in crate::api) async fn run_for_first_category(state: &ApiState, ticket_id: Uuid) {
+	let ids = match uncategorized_messages(&state.database, ticket_id).await {
+		Ok(ids) => ids,
+		Err(error) => {
+			tracing::warn!(error = %error, "couldn't find a ticket's messages for the rules");
+			return;
+		}
+	};
+	for id in ids {
+		if let Err(error) = run_on_message(state, ticket_id, id, None).await {
+			tracing::warn!(error = %error, "couldn't run the support rules on a message");
+		}
+	}
+}
+
 pub(in crate::api) fn spawn_for_first_message(state: &ApiState, ticket_id: Uuid) {
 	let state = state.clone();
 	tokio::spawn(async move {
-		match uncategorized_messages(&state.database, ticket_id).await {
-			Ok(ids) => run_each(&state, ticket_id, ids).await,
-			Err(error) => {
-				tracing::warn!(error = %error, "couldn't find a ticket's messages for the rules");
-			}
-		}
+		run_for_first_category(&state, ticket_id).await;
 		incidents::recheck(&state, ticket_id, None).await;
 	});
 }
@@ -1044,7 +1056,8 @@ async fn act(
 					article_id: None,
 					agent_run_id: None,
 					keep_status: true,
-					offers_fix: false
+					offers_fix: false,
+					files_ask: None
 				})
 				.await?;
 				macros::count_use(&txn, found.id).await?;

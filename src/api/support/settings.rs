@@ -690,6 +690,27 @@ impl Default for SupportAgentSettings {
 }
 
 impl SupportAgentSettings {
+	/// The agent picks the category of an uncategorised ticket, so it takes one
+	/// while any category is on, even with the default mode off. It can't talk
+	/// to the player until then: see [`Self::needs_category`].
+	fn uncategorised_mode(&self) -> AgentMode {
+		if self.mode != AgentMode::Off {
+			return self.mode;
+		}
+		self.category_modes
+			.values()
+			.copied()
+			.filter(|&mode| mode != AgentMode::Off)
+			.reduce(AgentMode::stricter)
+			.unwrap_or(AgentMode::Off)
+	}
+
+	/// With the default mode off, only the category says whether the agent may
+	/// answer a ticket.
+	pub(crate) fn needs_category(&self, category: Option<&str>) -> bool {
+		category.is_none() && self.mode == AgentMode::Off
+	}
+
 	pub(crate) fn effective_mode(
 		&self,
 		category: Option<&str>,
@@ -698,14 +719,14 @@ impl SupportAgentSettings {
 		if !self.enabled {
 			return AgentMode::Off;
 		}
-		let Some(category) = category else {
-			return self.mode;
+		let base = match category {
+			Some(category) => self
+				.category_modes
+				.get(category)
+				.copied()
+				.unwrap_or(self.mode),
+			None => self.uncategorised_mode()
 		};
-		let base = self
-			.category_modes
-			.get(category)
-			.copied()
-			.unwrap_or(self.mode);
 		project_ids
 			.iter()
 			.filter_map(|id| self.project_modes.get(id))
@@ -1280,7 +1301,14 @@ mod tests {
 		agent
 			.category_modes
 			.insert("crash".to_owned(), AgentMode::Send);
-		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Off);
+		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Send);
+		agent
+			.category_modes
+			.insert("how_to".to_owned(), AgentMode::Draft);
+		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Draft);
+		agent.category_modes.remove("how_to");
+		assert!(agent.needs_category(None));
+		assert!(!agent.needs_category(Some("crash")));
 		assert_eq!(agent.effective_mode(Some("crash"), &[]), AgentMode::Send);
 		assert_eq!(agent.effective_mode(Some("bug"), &[]), AgentMode::Off);
 		agent.project_modes.insert(project, AgentMode::Shadow);
@@ -1288,8 +1316,10 @@ mod tests {
 			agent.effective_mode(Some("crash"), &[project]),
 			AgentMode::Shadow
 		);
+		assert_eq!(agent.effective_mode(None, &[project]), AgentMode::Shadow);
 		agent.project_modes.insert(project, AgentMode::Send);
 		agent.mode = AgentMode::Draft;
+		assert!(!agent.needs_category(None));
 		assert_eq!(
 			agent.effective_mode(Some("bug"), &[project]),
 			AgentMode::Draft
@@ -1339,6 +1369,20 @@ mod tests {
 		let mut after = before.clone();
 		after.enabled = false;
 		after.mode = AgentMode::Shadow;
+		assert!(!before.turns_on_send(&after, &categories));
+
+		let mut before = SupportAgentSettings {
+			mode: AgentMode::Off,
+			..Default::default()
+		};
+		before
+			.category_modes
+			.insert("crash".to_owned(), AgentMode::Send);
+		before
+			.category_modes
+			.insert("bug".to_owned(), AgentMode::Draft);
+		let mut after = before.clone();
+		after.category_modes.remove("bug");
 		assert!(!before.turns_on_send(&after, &categories));
 	}
 

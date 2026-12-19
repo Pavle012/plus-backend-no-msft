@@ -29,6 +29,7 @@ use crate::{
 				AgentCaller,
 				AgentTicketPath,
 				drafts::{self, Act},
+				require_category,
 				require_on,
 				turns::hold_turn
 			},
@@ -226,6 +227,7 @@ pub(super) async fn add(
 	let held = hold_turn(&txn, &settings, path.id, body.turn_id).await?;
 	owned(&held.ticket)?;
 	let mode = require_on(&settings, &held.ticket)?;
+	require_category(&settings, &held.ticket, mode)?;
 	if let Act::Draft(draft) = drafts::act(&txn, mode, &held.turn).await? {
 		drafts::queue(
 			&txn,
@@ -354,6 +356,7 @@ pub(super) async fn incident(
 	let held = hold_turn(&txn, &settings, path.id, body.turn_id).await?;
 	owned(&held.ticket)?;
 	let mode = require_on(&settings, &held.ticket)?;
+	require_category(&settings, &held.ticket, mode)?;
 	if let Act::Draft(draft) = drafts::act(&txn, mode, &held.turn).await? {
 		drafts::queue(
 			&txn,

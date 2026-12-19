@@ -9,7 +9,7 @@ use axum::{
 		sse::{Event, KeepAlive, Sse}
 	}
 };
-use chrono::{DateTime, FixedOffset, TimeDelta};
+use chrono::{DateTime, FixedOffset};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAssignment, SupportAuthorKind},
@@ -34,7 +34,7 @@ use crate::api::{
 		SupportResult,
 		agent::{
 			AgentCaller,
-			triage::{Triage, attachment_counts, quiet_window, triage, wait_after}
+			triage::{Triage, attachment_counts, quiet_window, triage, waiting}
 		},
 		settings::AgentMode,
 		solve_check
@@ -267,7 +267,7 @@ fn wanted(state: &ApiState, event: &AgentEvent) -> bool {
 async fn placed(
 	state: &ApiState,
 	message_id: i64
-) -> SupportResult<Option<(Triage, TimeDelta)>> {
+) -> SupportResult<Option<(Triage, Option<DateTime<FixedOffset>>)>> {
 	let cipher = state.support_runtime.cipher()?;
 	let Some(message) = SupportMessages::find_by_id(message_id)
 		.one(&state.database)
@@ -278,10 +278,10 @@ async fn placed(
 	let files = attachment_counts(&state.database, vec![message_id]).await?;
 	let text = cipher.decrypt(&message.content)?;
 	let attached = files.get(&message_id).copied().unwrap_or(0);
-	Ok(Some((
-		triage(&text, attached),
-		wait_after(&state.settings.get().support_agent, &text, attached)
-	)))
+	let ready_at = waiting(&state.database, cipher, message.ticket_id, true)
+		.await?
+		.ready_at(&state.settings.get().support_agent);
+	Ok(Some((triage(&text, attached), ready_at)))
 }
 
 async fn shaped(state: &ApiState, event: AgentEvent) -> Option<Value> {
@@ -289,15 +289,12 @@ async fn shaped(state: &ApiState, event: AgentEvent) -> Option<Value> {
 	let Some((message_id, checking)) = event.triage else {
 		return Some(data);
 	};
-	let (placed, quiet) = match placed(state, message_id).await {
-		Ok(Some((placed, quiet))) => (Some(placed), quiet),
-		Ok(None) => (None, quiet_window(&state.settings.get().support_agent)),
+	let (placed, ready_at) = match placed(state, message_id).await {
+		Ok(Some((placed, ready_at))) => (Some(placed), ready_at),
+		Ok(None) => (None, None),
 		Err(error) => {
 			tracing::warn!(%error, message_id, "couldn't triage a message for the agent");
-			(
-				Some(Triage::Run),
-				quiet_window(&state.settings.get().support_agent)
-			)
+			(Some(Triage::Run), None)
 		}
 	};
 	if placed == Some(Triage::Ack) && !checking {
@@ -305,10 +302,15 @@ async fn shaped(state: &ApiState, event: AgentEvent) -> Option<Value> {
 	}
 	if let Value::Object(map) = &mut data {
 		map.insert("triage".to_owned(), json!(placed));
-		if let Some(at) = map.get("created_at").and_then(|at| {
-			serde_json::from_value::<DateTime<FixedOffset>>(at.clone()).ok()
-		}) {
-			map.insert("ready_at".to_owned(), json!(at + quiet));
+		let ready_at = ready_at.or_else(|| {
+			let at = serde_json::from_value::<DateTime<FixedOffset>>(
+				map.get("created_at")?.clone()
+			)
+			.ok()?;
+			Some(at + quiet_window(&state.settings.get().support_agent))
+		});
+		if let Some(ready_at) = ready_at {
+			map.insert("ready_at".to_owned(), json!(ready_at));
 		}
 	}
 	Some(data)

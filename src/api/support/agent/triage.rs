@@ -25,6 +25,7 @@ use crate::{
 	utils::encryption::MessageCipher
 };
 
+const LONGEST_WAIT: TimeDelta = TimeDelta::minutes(1);
 const SHORT_CHARS: usize = 20;
 const COMPLETE_WORDS: usize = 12;
 const LOG_LINES: usize = 6;
@@ -152,18 +153,6 @@ pub(in crate::api) fn quiet_window(agent: &SupportAgentSettings) -> TimeDelta {
 		.unwrap_or(TimeDelta::seconds(30))
 }
 
-pub(in crate::api) fn wait_after(
-	agent: &SupportAgentSettings,
-	content: &str,
-	attachments: usize
-) -> TimeDelta {
-	if complete(content, attachments) {
-		TimeDelta::zero()
-	} else {
-		quiet_window(agent)
-	}
-}
-
 pub(in crate::api) async fn covered_since(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid
@@ -205,6 +194,7 @@ pub(in crate::api) async fn attachment_counts(
 pub(in crate::api) struct Waiting {
 	pub(in crate::api) needs_turn: bool,
 	pub(in crate::api) whisper: bool,
+	pub(in crate::api) first_contact_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) last_contact_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) last_complete: bool
 }
@@ -217,13 +207,17 @@ impl Waiting {
 		if self.whisper {
 			return None;
 		}
-		self.last_contact_at.map(|at| {
-			if self.last_complete {
-				at
-			} else {
-				at + quiet_window(agent)
-			}
-		})
+		let last = self.last_contact_at?;
+		if self.last_complete {
+			return Some(last);
+		}
+		// Each message restarts the window, so "hello?" would keep pushing the
+		// answer back without a limit from the first one.
+		let window = quiet_window(agent);
+		let limit = self
+			.first_contact_at
+			.map_or(last, |first| first + window.max(LONGEST_WAIT));
+		Some((last + window).min(limit.max(last)))
 	}
 }
 
@@ -265,6 +259,11 @@ pub(in crate::api) async fn waiting(
 		}
 		if triage(&text, attached) != Triage::Ack {
 			found.needs_turn = true;
+			found.first_contact_at = Some(
+				found
+					.first_contact_at
+					.map_or(row.created_at, |first| first.min(row.created_at))
+			);
 		}
 	}
 	Ok(found)
@@ -272,7 +271,33 @@ pub(in crate::api) async fn waiting(
 
 #[cfg(test)]
 mod tests {
-	use super::{Triage, triage};
+	use chrono::{DateTime, TimeDelta};
+
+	use super::{Triage, Waiting, triage};
+	use crate::api::support::settings::SupportAgentSettings;
+
+	#[test]
+	fn repeated_messages_cannot_push_the_answer_back_forever() {
+		let first = DateTime::UNIX_EPOCH.fixed_offset();
+		let ready = |window: u64, last: i64| {
+			let agent = SupportAgentSettings {
+				quiet_window_secs: window,
+				..SupportAgentSettings::default()
+			};
+			let waiting = Waiting {
+				needs_turn: true,
+				first_contact_at: Some(first),
+				last_contact_at: Some(first + TimeDelta::seconds(last)),
+				..Waiting::default()
+			};
+			(waiting.ready_at(&agent).unwrap() - first).num_seconds()
+		};
+		assert_eq!(ready(30, 0), 30);
+		assert_eq!(ready(30, 20), 50);
+		assert_eq!(ready(30, 50), 60);
+		assert_eq!(ready(180, 170), 180);
+		assert_eq!(ready(180, 200), 200);
+	}
 
 	#[test]
 	fn plain_thanks_is_an_acknowledgement() {

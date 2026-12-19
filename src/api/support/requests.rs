@@ -395,19 +395,19 @@ fn discord_request(
 	parts.join("\n\n")
 }
 
-async fn tell_discord(
+pub(in crate::api) async fn discord_ask(
 	state: &ApiState,
+	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model,
 	contact: &support_contacts::Model,
-	user: Option<&user::Model>,
 	added: &[support_requests::Model]
-) -> SupportResult<()> {
+) -> SupportResult<Option<String>> {
+	if added.is_empty() {
+		return Ok(None);
+	}
 	let cipher = state.support_runtime.cipher()?;
-	let db = &state.database;
-	let Some(route) = discord::route(db, ticket, contact).await? else {
-		return Ok(());
-	};
-	let in_game = match user {
+	let user = linked_user(db, contact).await?;
+	let in_game = match &user {
 		Some(user) => state.realtime.in_game(&user.minecraft_uuid).await,
 		None => false
 	};
@@ -415,10 +415,25 @@ async fn tell_discord(
 	let info = open_json(cipher, ticket.client_info.clone())?;
 	let setup = macros::setup_of(ticket.source, info.as_ref(), summary.as_ref());
 	let kinds: Vec<SupportRequestKind> = added.iter().map(|request| request.kind).collect();
-	let content = discord_request(&kinds, setup, user.is_some(), in_game);
+	Ok(Some(discord_request(&kinds, setup, user.is_some(), in_game)))
+}
+
+pub(in crate::api) async fn tell_discord(
+	state: &ApiState,
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	contact: &support_contacts::Model,
+	added: &[support_requests::Model]
+) -> SupportResult<()> {
+	let Some(route) = discord::route(db, ticket, contact).await? else {
+		return Ok(());
+	};
+	let Some(content) = discord_ask(state, db, ticket, contact, added).await? else {
+		return Ok(());
+	};
 	discord::say(
 		db,
-		cipher,
+		state.support_runtime.cipher()?,
 		&route.discord_user_id,
 		Say::text(Some(ticket.id), &content)
 	)
@@ -432,17 +447,32 @@ pub(in crate::api) async fn announce(
 	ticket: &support_tickets::Model,
 	added: &[support_requests::Model]
 ) {
-	if added.is_empty() {
+	let Some(contact) = announce_in_game(state, ticket, added).await else {
 		return;
+	};
+	if let Err(error) =
+		tell_discord(state, &state.database, ticket, &contact, added).await
+	{
+		tracing::warn!(error = %error, "couldn't send a support request to Discord");
+	}
+}
+
+pub(in crate::api) async fn announce_in_game(
+	state: &ApiState,
+	ticket: &support_tickets::Model,
+	added: &[support_requests::Model]
+) -> Option<support_contacts::Model> {
+	if added.is_empty() {
+		return None;
 	}
 	state.support_runtime.staff_events().ticket_updated(ticket);
 	let db = &state.database;
 	let contact = match contacts::by_id(db, ticket.contact_id).await {
 		Ok(Some(contact)) => contact,
-		Ok(None) => return,
+		Ok(None) => return None,
 		Err(error) => {
 			tracing::warn!(error = %error, "couldn't load a contact for a support request");
-			return;
+			return None;
 		}
 	};
 	let user = linked_user(db, &contact).await.ok().flatten();
@@ -458,10 +488,7 @@ pub(in crate::api) async fn announce(
 			.await;
 		}
 	}
-	if let Err(error) = tell_discord(state, ticket, &contact, user.as_ref(), added).await
-	{
-		tracing::warn!(error = %error, "couldn't send a support request to Discord");
-	}
+	Some(contact)
 }
 
 async fn announce_updated(

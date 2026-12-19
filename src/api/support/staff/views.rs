@@ -79,8 +79,8 @@ const ACTIVITY_SQL: &str = concat!(
 	"AND NOT m.internal AND m.deleted_at IS NULL AND m.delivery = 'sent' ",
 	"AND (m.draft_state IS NULL OR m.draft_state = 'sent')) AS last_activity_at, ",
 	"(SELECT count(*) FROM support_messages m WHERE m.ticket_id = t.id ",
-	"AND m.author_kind = 'agent' AND NOT m.internal AND m.deleted_at IS NULL ",
-	"AND (m.draft_state IS NULL OR m.draft_state = 'sent')) AS agent_replies ",
+	"AND m.author_kind = 'agent' AND NOT m.internal ",
+	"AND m.delivery <> 'dropped') AS agent_replies ",
 	"FROM support_tickets t WHERE t.id = ANY($1)"
 );
 

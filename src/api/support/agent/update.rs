@@ -49,21 +49,25 @@ use crate::{
 				AgentTicketPath,
 				drafts::{self, Act},
 				fanout,
+				handoff::{Handoff, Outcome, hand_off},
+				require_category,
 				require_on,
 				triage::covered_since,
-				turns::{gathering_only, hold_turn}
+				turns::{category_stop, gathering_only, hold_turn}
 			},
 			contacts,
 			copy,
 			discord,
 			events,
 			held::LINK_APPROVAL,
+			incidents,
 			macros::MacroActions,
 			messages,
 			persona,
 			player::{announce_messages, announce_ticket},
 			releases,
 			reviews,
+			rules,
 			snooze::{self, SnoozeRelease},
 			staff::tickets::{
 				clean_language,
@@ -182,7 +186,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 On a ticket a person owns, a Solved check may only resolve it or put it \
 			 back on hold, with `agent_notes` (`409 not_agent_owned` otherwise). In \
 			 shadow and draft modes the other fields wait with the turn's draft, and \
-			 `409 reply_first` until the turn has one. In `send` mode, when the turn's \
+			 `409 reply_first` until the turn has one. An update that gives an \
+			 uncategorised ticket its category doesn't wait, unless it also changes the \
+			 status or a snooze. In `send` mode, when the turn's \
 			 reply is held for link approval, the other fields wait with it and apply \
 			 once it goes out (`waiting: link_approval`); they're dropped with it if it \
 			 never does, and if one stops passing these checks before then, only that \
@@ -225,7 +231,8 @@ fn check(settings: &Settings, fields: &mut Fields) -> SupportResult<()> {
 		&& !settings.support.categories.contains(category)
 	{
 		return Err(SupportError::invalid(format!(
-			"Unknown category {category}"
+			"Unknown category {category}. Categories: {}",
+			settings.support.categories.join(", ")
 		)));
 	}
 	if let Some(priority) = fields.priority
@@ -524,6 +531,8 @@ pub(super) async fn apply(
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.clone().into();
 	let mut changed = false;
+	let category_before = ticket.category.clone();
+	let project_before = ticket.project_ids.first().copied();
 	let by = json!({ "by": BY_AGENT, "run_id": run_id });
 	let write = |kind: &'static str, from: Value, to: Value| {
 		let mut data = json!({ "from": from, "to": to });
@@ -578,6 +587,42 @@ pub(super) async fn apply(
 		active.agent_notes_updated_at = Set(Some(now));
 		changed = true;
 	}
+	for (kind, data) in pending_events {
+		events::write(db, ticket.id, None, kind, data).await?;
+	}
+	let mut ticket = if changed {
+		active.updated_at = Set(now);
+		active.update(db).await?
+	} else {
+		ticket
+	};
+	// Before any status change, so a ticket that needs a person isn't resolved.
+	if (ticket.category != category_before
+		|| ticket.project_ids.first().copied() != project_before)
+		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.status != SupportTicketStatus::Resolved
+		&& let Some(reason) =
+			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
+	{
+		let outcome = hand_off(db, cipher, ticket, Handoff {
+			reason,
+			note: None,
+			run_id,
+			turn_id: None,
+			extra: json!({ "by": "backend" })
+		})
+		.await?;
+		return Ok(match outcome {
+			Outcome::Handed { ticket, line, .. } => Applied {
+				ticket,
+				lines: vec![*line]
+			},
+			Outcome::Stopped(ticket) | Outcome::Skipped(ticket) => Applied {
+				ticket,
+				lines: Vec::new()
+			}
+		});
+	}
 	if fields.snoozing() {
 		let until = fields.snoozed_until;
 		let release = fields.snooze_release.as_ref();
@@ -589,19 +634,12 @@ pub(super) async fn apply(
 			data
 		})
 		.await?;
+		let mut active: support_tickets::ActiveModel = ticket.into();
 		active.snoozed_until = Set(until);
 		active.snooze_release = Set(release.map(SnoozeRelease::stored));
-		changed = true;
-	}
-	for (kind, data) in pending_events {
-		events::write(db, ticket.id, None, kind, data).await?;
-	}
-	let mut ticket = if changed {
 		active.updated_at = Set(now);
-		active.update(db).await?
-	} else {
-		ticket
-	};
+		ticket = active.update(db).await?;
+	}
 	let target = if fields.snoozing() {
 		Some(SupportTicketStatus::OnHold)
 	} else {
@@ -812,6 +850,13 @@ pub(super) async fn put(
 		});
 	}
 	let mode = require_on(&settings, &ticket)?;
+	let moves = fields.status.is_some()
+		|| fields.resolution.is_some()
+		|| fields.snoozed_until.is_some()
+		|| fields.snooze_release.is_some();
+	if moves && ticket.assignment == Some(SupportAssignment::Agent) {
+		require_category(&settings, &ticket, mode)?;
+	}
 	if fields.resolution == Some(SupportResolution::SelfResolved)
 		&& !player_wrote(&txn, ticket.id).await?
 	{
@@ -825,7 +870,10 @@ pub(super) async fn put(
 	let projects_before = ticket.project_ids.clone();
 	let mut drafted = false;
 	let mut waiting = None;
-	let applied = if fields.notes_only() {
+	// Only a set category says which mode the ticket is in, so it can't wait for a
+	// draft written under another one.
+	let sorts = ticket.category.is_none() && fields.category.is_some() && !moves;
+	let applied = if fields.notes_only() || sorts {
 		apply(&txn, cipher, &settings, ticket, fields, Some(caller.run_id)).await?
 	} else {
 		match drafts::act(&txn, mode, &held.turn).await? {
@@ -884,6 +932,22 @@ pub(super) async fn put(
 	}
 	if ticket.category != category_before || ticket.project_ids != projects_before {
 		fanout::release_if_off(&state, ticket.id).await;
+	}
+	if category_before.is_none() && ticket.category.is_some() {
+		rules::run_for_first_category(&state, ticket.id).await;
+		tokio::spawn({
+			let state = state.clone();
+			async move { incidents::recheck(&state, ticket.id, None).await }
+		});
+		let solved = tickets::by_id(&state.database, ticket.id)
+			.await?
+			.is_some_and(|now| now.status == SupportTicketStatus::Resolved);
+		if solved && ticket.status != SupportTicketStatus::Resolved {
+			return Err(SupportError::conflict(
+				"closed",
+				"A rule for this category solved the ticket, so don't reply"
+			));
+		}
 	}
 	Ok(Json(Updated {
 		status: ticket.status,

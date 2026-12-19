@@ -60,7 +60,7 @@ use crate::{
 			SupportPacketTestBuild,
 			SupportResult,
 			bridge::BotReply,
-			cards::{self, Card},
+			cards,
 			contacts,
 			copy,
 			deliveries::{self, SECONDARY, SUCCESS},
@@ -815,7 +815,7 @@ pub(super) async fn press(
 	else {
 		return Ok(BotReply::text(OLDER_BUTTON));
 	};
-	let card = Card::system().on_ticket(&ticket);
+	let card = discord::system_card(db, &ticket).await?;
 	let txn = db.begin().await?;
 	let answered = match answer(
 		&txn,

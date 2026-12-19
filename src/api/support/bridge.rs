@@ -61,7 +61,12 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		agent::{assign, fanout},
+		agent::{
+			assign,
+			fanout,
+			handoff::{self, Handoff, hand_off},
+			turns::category_stop
+		},
 		attachments,
 		choices::{self, Decided, Opened, Press, Settled},
 		contacts::{self, DiscordContact},
@@ -297,8 +302,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					 connection is served. The server sends JSON items with a `type`: \
 					 `DeliverMessage`, `EditMessage`, `DeleteMessage`, \
 					 `RefreshAttachment` and `PostPanel` carry a `delivery_id`, and \
-					 each needs an ack. `DeliverMessage` and `EditMessage` carry a \
-					 whole Components V2 card in `components`, with its `flags`. `Typing` and `PointerConfigChanged` \
+					 each needs an ack. `DeliverMessage` and `EditMessage` carry \
+					 `content` and button rows in `components`, or a whole \
+					 Components V2 card in `components` when the text is over \
+					 2,000 characters; `flags` tells which. `Typing`, \
+					 `TypingStopped` and `PointerConfigChanged` \
 					 need none. The service answers each delivery with a \
 					 `SupportBridgeAck`, `{delivery_id, discord_message_id?, error?, \
 					 attachments?}`. `error` is a short code: `rate_limited`, \
@@ -1031,6 +1039,11 @@ async fn interaction(
 
 	let Some(who) = who(&state.database, &body.discord_user_id, None, false).await?
 	else {
+		if let Button::NewTicket = button {
+			return Ok(Json(InteractionResult {
+				reply: Some(BotReply::text(copy::PANEL_GREETING))
+			}));
+		}
 		return older();
 	};
 	let contact = who.contact;
@@ -1196,6 +1209,7 @@ async fn interaction(
 				return older();
 			}
 			let previous = ticket.category.clone();
+			let first = previous.is_none();
 			let mut active: support_tickets::ActiveModel = ticket.into();
 			active.category = Set(Some(category.clone()));
 			active.updated_at = Set(Utc::now().fixed_offset());
@@ -1211,6 +1225,30 @@ async fn interaction(
 			let unowned = ticket.assignment.is_none();
 			let ticket =
 				assign::on_category_pick(&txn, &all.support_agent, ticket).await?;
+			let stop = if !unowned
+				&& ticket.assignment == Some(SupportAssignment::Agent)
+				&& ticket.status != SupportTicketStatus::Resolved
+			{
+				category_stop(&txn, &all.support_agent, &ticket, first).await?
+			} else {
+				None
+			};
+			let handed = match stop {
+				Some(reason) => Some(
+					hand_off(&txn, cipher, ticket.clone(), Handoff {
+						reason,
+						note: None,
+						run_id: None,
+						turn_id: None,
+						extra: json!({ "by": "backend" })
+					})
+					.await?
+				),
+				None => None
+			};
+			let ticket = handed
+				.as_ref()
+				.map_or(ticket, |outcome| outcome.ticket().clone());
 			let bannered =
 				incidents::offer_banner(&txn, cipher, &contact, &ticket, None).await?;
 			txn.commit().await?;
@@ -1218,6 +1256,9 @@ async fn interaction(
 				state.support_runtime.stream().wake();
 			}
 			state.support_runtime.staff_events().ticket_updated(&ticket);
+			if let Some(outcome) = &handed {
+				handoff::after(&state, outcome).await;
+			}
 			if ticket.assignment == Some(SupportAssignment::Agent) {
 				if unowned {
 					state

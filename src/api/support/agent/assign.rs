@@ -43,6 +43,19 @@ pub(in crate::api) struct Plan {
 	intake: Intake
 }
 
+/// Until the ticket has the category it needs, the mode can still change, so
+/// the welcome can't promise who answers.
+fn welcome_mode(
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> AgentMode {
+	if agent.needs_category(ticket.category.as_deref()) {
+		AgentMode::Off
+	} else {
+		agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+	}
+}
+
 pub(in crate::api) async fn plan_new(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
@@ -53,8 +66,9 @@ pub(in crate::api) async fn plan_new(
 		intake: Intake::Leave
 	};
 	let mode = agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids);
+	let welcome = welcome_mode(agent, ticket);
 	match ticket.assignment {
-		Some(SupportAssignment::Agent) => return Ok(leave(mode)),
+		Some(SupportAssignment::Agent) => return Ok(leave(welcome)),
 		Some(_) => return Ok(leave(AgentMode::Off)),
 		None => {}
 	}
@@ -67,7 +81,7 @@ pub(in crate::api) async fn plan_new(
 			intake: Intake::Pause(reason)
 		},
 		None => Plan {
-			welcome: mode,
+			welcome,
 			intake: Intake::Take
 		}
 	})
@@ -78,7 +92,7 @@ pub(in crate::api) fn kept_owner_mode(
 	ticket: &support_tickets::Model
 ) -> AgentMode {
 	if ticket.assignment == Some(SupportAssignment::Agent) {
-		agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+		welcome_mode(agent, ticket)
 	} else {
 		AgentMode::Off
 	}

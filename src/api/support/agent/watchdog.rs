@@ -8,7 +8,8 @@ use entities::{
 		SupportAuthorKind,
 		SupportDraftState,
 		SupportMessageDelivery,
-		SupportTicketStatus
+		SupportTicketStatus,
+		SupportTurnOutcome
 	},
 	support_agent_turns,
 	support_attachments,
@@ -17,6 +18,7 @@ use entities::{
 	support_messages
 };
 use sea_orm::{
+	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
 	DbBackend,
@@ -26,6 +28,7 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
+	Set,
 	Statement,
 	TransactionTrait,
 	sea_query::Expr
@@ -39,13 +42,17 @@ use crate::{
 		support::{
 			SupportResult,
 			agent::{
+				fanout,
 				handoff::{self, Handoff, Outcome, hand_off},
 				pacing,
+				requests,
 				triage::{Triage, covered_since, triage},
 				turns::{lock_ticket, paused}
 			},
 			alerts,
-			messages
+			contacts,
+			messages,
+			requests as ticket_requests
 		}
 	},
 	utils::encryption::MessageCipher
@@ -129,9 +136,11 @@ pub(in crate::api) async fn sweep(
 	}
 	let mut numbers = Vec::new();
 	let mut queued = false;
+	let mut timed_out = false;
 	for row in rows {
 		match timeout_one(state, row.id, cutoff.fixed_offset(), lock).await {
 			Ok(Some(outcome)) => {
+				timed_out = true;
 				if let Outcome::Handed {
 					ticket,
 					queued: sent,
@@ -148,6 +157,9 @@ pub(in crate::api) async fn sweep(
 				tracing::warn!(id = %row.id, %error, "an agent watchdog check failed");
 			}
 		}
+	}
+	if timed_out {
+		fanout::check_breaker(state).await;
 	}
 	if !numbers.is_empty() {
 		pacing::raise(
@@ -306,6 +318,31 @@ async fn timeout_one(
 	.await?
 	{
 		return Ok(None);
+	}
+	if let Some(turn) = SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
+		.filter(support_agent_turns::Column::EndedAt.is_null())
+		.one(&txn)
+		.await?
+	{
+		if let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await? {
+			if let Some(discord_user_id) = &contact.discord_user_id {
+				state
+					.support_runtime
+					.stream()
+					.typing_stopped(discord_user_id);
+			}
+			if !turn.replied {
+				let added = requests::unannounced(&txn, &turn).await?;
+				ticket_requests::tell_discord(state, &txn, &ticket, &contact, &added)
+					.await?;
+			}
+		}
+		let mut active: support_agent_turns::ActiveModel = turn.into();
+		active.ended_at = Set(Some(now));
+		active.outcome = Set(Some(SupportTurnOutcome::Error));
+		active.failed = Set(true);
+		active.update(&txn).await?;
 	}
 	let outcome = hand_off(&txn, cipher, ticket, Handoff {
 		reason: "agent_timeout",

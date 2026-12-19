@@ -407,8 +407,8 @@ pub(super) fn hand_back_doc(op: TransformOperation) -> TransformOperation {
 			 adds a whisper for the agent's next turn. Handing back someone else's \
 			 ticket needs `ASSIGN_SUPPORT`. `409 agent_owner` when the agent already \
 			 owns it, `409 agent_off` when the agent is off for the ticket's category \
-			 or project, `409 closed` on a closed ticket, `422 too_long` for a long \
-			 whisper. Requires `MANAGE_SUPPORT`."
+			 or project or still needs the category, `409 closed` on a closed \
+			 ticket, `422 too_long` for a long whisper. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -439,8 +439,9 @@ pub(super) async fn hand_back(
 	if from.is_some_and(|owner| owner != me) && !staff.holds(perm::ASSIGN_SUPPORT) {
 		return Err(needs_assign());
 	}
-	if agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
-		== AgentMode::Off
+	if agent.needs_category(ticket.category.as_deref())
+		|| agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+			== AgentMode::Off
 	{
 		return Err(SupportError::conflict(
 			"agent_off",

@@ -61,7 +61,7 @@ use crate::{
 			SupportResult,
 			attachments,
 			bridge::BridgeToken,
-			cards::{self, CARD, COMPONENTS_V2, Card},
+			cards::{self, CARD, COMPONENTS_V2, Card, SUPPRESS_EMBEDS},
 			choices,
 			contacts,
 			copy,
@@ -152,6 +152,13 @@ impl StreamHub {
 		let _ = self.ephemeral.send(json!({
 			"type": "Typing",
 			"delivery_id": Uuid::now_v7(),
+			"discord_user_id": discord_user_id,
+		}));
+	}
+
+	pub(in crate::api) fn typing_stopped(&self, discord_user_id: &str) {
+		let _ = self.ephemeral.send(json!({
+			"type": "TypingStopped",
 			"discord_user_id": discord_user_id,
 		}));
 	}
@@ -462,40 +469,47 @@ async fn build_item(
 			None => String::new()
 		})
 	};
-	let render = |card: &Card| -> SupportResult<Value> {
-		Ok(cards::render(
-			card,
-			&content()?,
-			&open_delivery_components(cipher, payload.get("components"))?
-		))
+	let message = |card: &Card, mut body: Value| -> SupportResult<Value> {
+		let text = content()?;
+		let rows = open_delivery_components(cipher, payload.get("components"))?;
+		if card.plain {
+			body["content"] = json!(cards::plain(card, &text));
+			body["components"] = rows;
+			body["flags"] = json!(SUPPRESS_EMBEDS);
+		} else {
+			body["components"] = cards::render(card, &text, &rows);
+			body["flags"] = json!(COMPONENTS_V2);
+		}
+		Ok(body)
 	};
-	let card = || render(&Card::from_value(payload.get(CARD)));
 	Ok(match row.kind {
 		SupportDeliveryKind::Deliver => {
 			let mut card = Card::from_value(payload.get(CARD));
 			let files = card_files(state, &mut card).await?;
 			StreamItem {
 				kind: "DeliverMessage",
-				body: json!({
-					"delivery_id": row.id,
-					"discord_user_id": row.discord_user_id,
-					"flags": COMPONENTS_V2,
-					"attachments": payload.get("attachments").cloned().unwrap_or_else(|| json!([])),
-					"files": files,
-					"components": render(&card)?,
-					"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
-				})
+				body: message(
+					&card,
+					json!({
+						"delivery_id": row.id,
+						"discord_user_id": row.discord_user_id,
+						"attachments": payload.get("attachments").cloned().unwrap_or_else(|| json!([])),
+						"files": files,
+						"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
+					})
+				)?
 			}
 		}
 		SupportDeliveryKind::Edit => StreamItem {
 			kind: "EditMessage",
-			body: json!({
-				"delivery_id": row.id,
-				"discord_user_id": row.discord_user_id,
-				"discord_message_id": payload.get("discord_message_id"),
-				"flags": COMPONENTS_V2,
-				"components": card()?,
-			})
+			body: message(
+				&Card::from_value(payload.get(CARD)),
+				json!({
+					"delivery_id": row.id,
+					"discord_user_id": row.discord_user_id,
+					"discord_message_id": payload.get("discord_message_id"),
+				})
+			)?
 		},
 		SupportDeliveryKind::Delete => StreamItem {
 			kind: "DeleteMessage",
@@ -661,7 +675,7 @@ async fn sent(
 	active.status = Set(SupportDeliveryStatus::Sent);
 	active.acked_at = Set(Some(now));
 	active.last_error = Set(None);
-	if payload.get(switcher::SWITCHER).and_then(Value::as_bool) == Some(true)
+	if kind == SupportDeliveryKind::Deliver
 		&& let Some(discord_message_id) = ack.discord_message_id.as_deref()
 	{
 		let mut kept = payload.clone();
@@ -758,6 +772,17 @@ async fn sent(
 				}
 			}
 			if let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id) {
+				let pieces_left = SupportDeliveries::find()
+					.filter(support_deliveries::Column::MessageId.eq(message_id))
+					.filter(
+						support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver)
+					)
+					.filter(
+						support_deliveries::Column::Status
+							.eq(SupportDeliveryStatus::Pending)
+					)
+					.count(&txn)
+					.await?;
 				let latest_reply = SupportMessages::find()
 					.filter(support_messages::Column::TicketId.eq(ticket_id))
 					.filter(support_messages::Column::Internal.eq(false))
@@ -770,7 +795,9 @@ async fn sent(
 					.order_by_desc(support_messages::Column::Id)
 					.one(&txn)
 					.await?;
-				if latest_reply.is_some_and(|reply| reply.id == message_id) {
+				if pieces_left == 0
+					&& latest_reply.is_some_and(|reply| reply.id == message_id)
+				{
 					SupportTickets::update_many()
 						.col_expr(support_tickets::Column::PendingSince, Expr::value(now))
 						.filter(support_tickets::Column::Id.eq(ticket_id))

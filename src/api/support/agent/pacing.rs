@@ -435,6 +435,10 @@ pub(in crate::api) async fn count_paused(
 	Ok(())
 }
 
+pub(super) fn paces(category: Option<&str>) -> bool {
+	step() >= 2 && category.is_some_and(|name| PACED_CATEGORIES.contains(&name))
+}
+
 pub(in crate::api) async fn new_ticket_pause(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
@@ -443,10 +447,7 @@ pub(in crate::api) async fn new_ticket_pause(
 	if exhausted() {
 		return Ok(Some("pool_exhausted"));
 	}
-	let step = step();
-	if step >= 3
-		|| (step >= 2 && category.is_some_and(|name| PACED_CATEGORIES.contains(&name)))
-	{
+	if step() >= 3 || paces(category) {
 		return Ok(Some("pacing"));
 	}
 	if turns_last_hour(db, Utc::now()).await? >= u64::from(agent.caps.turns_per_hour) {

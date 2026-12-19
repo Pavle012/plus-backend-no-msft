@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use entities::{
@@ -53,7 +53,8 @@ use crate::{
 		persona,
 		requests,
 		settings::{AgentMode, SupportSettings},
-		staff::replies::MESSAGE_DELETED
+		staff::replies::MESSAGE_DELETED,
+		switcher::open_tickets
 	},
 	utils::encryption::MessageCipher
 };
@@ -188,6 +189,31 @@ impl<'a> Say<'a> {
 	}
 }
 
+async fn number_if_needed(
+	db: &impl ConnectionTrait,
+	card: &mut Card,
+	ticket: &support_tickets::Model
+) -> Result<(), DbErr> {
+	let others = open_tickets(db, ticket.contact_id)
+		.await?
+		.iter()
+		.any(|open| open.id != ticket.id);
+	if others {
+		card.number = Some(ticket.number);
+		card.category.clone_from(&ticket.category);
+	}
+	Ok(())
+}
+
+pub(super) async fn system_card(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<Card, DbErr> {
+	let mut card = Card::system();
+	number_if_needed(db, &mut card, ticket).await?;
+	Ok(card)
+}
+
 pub(super) async fn say(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -199,9 +225,27 @@ pub(super) async fn say(
 		&& let Some(ticket_id) = say.ticket_id
 		&& let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await?
 	{
-		card.number = Some(ticket.number);
-		card.category = ticket.category;
+		number_if_needed(db, &mut card, &ticket).await?;
 	}
+	card.plain = true;
+	let last = card.parts(say.content) - 1;
+	for part in 0..last {
+		let piece = Card {
+			part,
+			files: Vec::new(),
+			..card.clone()
+		};
+		deliveries::enqueue_message(db, cipher, Outgoing {
+			discord_user_id,
+			ticket_id: say.ticket_id,
+			message_id: say.message_id,
+			content: say.content,
+			components: json!([]),
+			extra: json!({ CARD: piece.to_value() })
+		})
+		.await?;
+	}
+	card.part = last;
 	let mut extra = say.extra;
 	extra[CARD] = card.to_value();
 	deliveries::enqueue_message(db, cipher, Outgoing {
@@ -254,6 +298,19 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 
 pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
 
+/// The Discord message a delivery became. Deliveries acked before it was kept
+/// on them only have it on the support message.
+pub(super) fn sent_as<'a>(
+	delivery: &'a support_deliveries::Model,
+	message: &'a support_messages::Model
+) -> Option<&'a str> {
+	delivery
+		.payload
+		.get("discord_message_id")
+		.and_then(Value::as_str)
+		.or(message.discord_message_id.as_deref())
+}
+
 pub(super) async fn drop_older_solved_buttons(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
@@ -280,13 +337,17 @@ pub(super) async fn drop_older_solved_buttons(
 					.one(db)
 					.await?,
 				None => None
-			} && let Some(discord_message_id) = message.discord_message_id.as_deref()
+			} && let Some(discord_message_id) = sent_as(&row, &message)
 		{
 			let latest = SupportDeliveries::find()
 				.filter(support_deliveries::Column::MessageId.eq(message.id))
 				.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Edit))
-				.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed))
-				.filter(Expr::cust("support_deliveries.payload->>'content' IS NOT NULL"))
+				.filter(
+					support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed)
+				)
+				.filter(Expr::cust(
+					"support_deliveries.payload->>'content' IS NOT NULL"
+				))
 				.order_by_desc(support_deliveries::Column::CreatedAt)
 				.one(db)
 				.await?
@@ -555,7 +616,23 @@ pub(super) async fn resend_missed(
 		let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await? else {
 			continue;
 		};
-		for (index, row) in rows.into_iter().enumerate() {
+		let last_of: HashMap<i64, Uuid> = rows
+			.iter()
+			.filter_map(|row| Some((row.message_id?, row.id)))
+			.collect();
+		let mut first = true;
+		for row in rows {
+			// Every piece of a split message holds the whole text, so one resend
+			// covers them all. The last piece has the buttons and files.
+			if row
+				.message_id
+				.is_some_and(|id| last_of.get(&id) != Some(&row.id))
+			{
+				let mut active: support_deliveries::ActiveModel = row.into();
+				active.last_error = Set(Some(RESENT.to_owned()));
+				active.update(db).await?;
+				continue;
+			}
 			let current = ticket.status != SupportTicketStatus::Closed;
 			let text = row
 				.payload
@@ -567,11 +644,12 @@ pub(super) async fn resend_missed(
 			let card = Card::from_value(row.payload.get(CARD));
 			let card = if !current {
 				card.with_note(copy::old_ticket_note(ticket.number))
-			} else if index == 0 {
+			} else if first {
 				card.with_note(copy::MISSED_REPLY)
 			} else {
 				card
 			};
+			first = false;
 			let components = if current {
 				open_delivery_components(cipher, row.payload.get("components"))?
 			} else {

@@ -864,7 +864,8 @@ async fn ask(
 		article_id: None,
 		agent_run_id: None,
 		keep_status: false,
-		offers_fix: false
+		offers_fix: false,
+		files_ask: None
 	})
 	.await?;
 	txn.commit().await?;

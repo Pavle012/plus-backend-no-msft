@@ -912,6 +912,13 @@ pub(super) fn needs_person(content: &str) -> bool {
 		.any(|word| HANDOFF_WORDS.contains(&word))
 }
 
+const GREETING_WORDS: &str =
+	"hi hii hey heyy hello helo yo sup hiya howdy good morning evening afternoon there \
+	 guys all everyone team bro man dude support help helpp pls plz please i im we need \
+	 want have got get a an some the question can could you u someone anyone somebody \
+	 anybody me here thanks thank ty hola hallo salut bonjour ola czesc merhaba privet \
+	 ayuda hilfe привет помогите";
+
 pub(super) fn is_greeting_only(
 	content: &str,
 	attachments: usize,
@@ -919,6 +926,12 @@ pub(super) fn is_greeting_only(
 ) -> bool {
 	attachments == 0
 		&& content.trim().chars().count() < 20
+		&& content
+			.to_lowercase()
+			.replace(['\'', '’'], "")
+			.split(|character: char| !character.is_alphanumeric())
+			.filter(|word| !word.is_empty())
+			.all(|word| GREETING_WORDS.split(' ').any(|known| known == word))
 		&& !needs_person(content)
 		&& !guardrails::needs_staff(content, agent)
 }
@@ -944,6 +957,10 @@ mod tests {
 		let agent = SupportAgentSettings::default();
 		assert!(is_greeting_only("hi", 0, &agent));
 		assert!(is_greeting_only("help", 0, &agent));
+		assert!(is_greeting_only("Hey, I need help!", 0, &agent));
+		assert!(is_greeting_only("👋", 0, &agent));
+		assert!(!is_greeting_only("hi my game crash", 0, &agent));
+		assert!(!is_greeting_only("my fps dying", 0, &agent));
 		assert!(!is_greeting_only("hi", 1, &agent));
 		assert!(!is_greeting_only("my account got hacked", 0, &agent));
 		assert!(!is_greeting_only("I need a human", 0, &agent));

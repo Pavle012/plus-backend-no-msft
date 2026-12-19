@@ -194,6 +194,7 @@ pub(super) async fn release_all(state: &ApiState, reason: &'static str) {
 				mode == AgentMode::Off
 			} else {
 				mode != AgentMode::Send
+					|| settings.support_agent.needs_category(category.as_deref())
 			};
 			if wanted && let Err(error) = release_one(state, id, reason).await {
 				tracing::warn!(%id, %error, "couldn't release an agent ticket");
@@ -237,7 +238,12 @@ async fn release_one(state: &ApiState, id: Uuid, reason: &str) -> SupportResult<
 		events.message(&ticket, &note);
 		return Ok(());
 	}
-	if ticket.info_gathering_since.is_none() || mode == AgentMode::Send {
+	if ticket.info_gathering_since.is_none()
+		|| (mode == AgentMode::Send
+			&& !settings
+				.support_agent
+				.needs_category(ticket.category.as_deref()))
+	{
 		return Ok(());
 	}
 	let ticket = stop_gathering(&txn, ticket, reason, json!({})).await?;

@@ -126,6 +126,7 @@ enum Released {
 }
 
 async fn release(
+	state: &ApiState,
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	settings: &Settings,
@@ -176,7 +177,7 @@ async fn release(
 			return Ok(None);
 		}
 		let delivered =
-			drafts::deliver(db, cipher, settings, ticket, message, &content, actor)
+			drafts::deliver(state, db, settings, ticket, message, &content, actor)
 				.await?;
 		return Ok(Some(Released::Draft(Box::new(delivered))));
 	}
@@ -207,12 +208,16 @@ async fn release(
 		article_id: None,
 		agent_run_id: message.agent_run_id,
 		keep_status: false,
-		offers_fix: message.offers_fix
+		offers_fix: message.offers_fix,
+		files_ask: None
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();
 	let mut lines = Vec::new();
 	for fields in queued {
+		if drafts::passed_on(&sent.ticket, &ticket) {
+			break;
+		}
 		let applied = update::apply_queued(
 			db,
 			cipher,
@@ -465,6 +470,7 @@ pub(super) async fn decide(
 	.await?;
 	let number = ticket.number;
 	let sent = release(
+		&state,
 		&txn,
 		cipher,
 		&settings,
@@ -636,7 +642,7 @@ async fn expire_one(
 		json!({ "action": "expired", "message_id": message_id, "count": expired })
 	)
 	.await?;
-	let sent = release(&txn, cipher, settings, ticket, message_id, None).await?;
+	let sent = release(state, &txn, cipher, settings, ticket, message_id, None).await?;
 	txn.commit().await?;
 	let released = sent.is_some();
 	finish(state, ticket_id, sent).await;
