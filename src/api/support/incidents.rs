@@ -1141,7 +1141,7 @@ async fn check_issues(state: &ApiState) -> SupportResult<()> {
 			continue;
 		}
 		let issue: IssueState = match github
-			.read_with_app(&state.client, &repo, &format!("issues/{number}"))
+			.read_public(&state.client, &repo, &format!("issues/{number}"))
 			.await
 		{
 			Ok(issue) => issue,
