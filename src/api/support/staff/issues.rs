@@ -20,7 +20,7 @@ use entities::{
 	support_tickets,
 	user
 };
-use regex::Regex;
+use regex::{Captures, Regex};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait,
@@ -821,7 +821,25 @@ fn scrub(text: &str) -> String {
 	let text = kept.join("\n");
 	let text = replace_all(&UUID, &text, "<uuid>");
 	let text = replace_all(&CONNECTING, &text, "${1}<server>");
-	replace_all(&HOST_PORT, &text, "<server>")
+	let Some(regex) = HOST_PORT.as_ref() else {
+		return text;
+	};
+	regex
+		.replace_all(&text, |found: &Captures<'_>| {
+			if source_line(&found[0]) {
+				found[0].to_owned()
+			} else {
+				"<server>".to_owned()
+			}
+		})
+		.into_owned()
+}
+
+fn source_line(text: &str) -> bool {
+	text.rsplit_once(':')
+		.is_some_and(|(file, _)| {
+			[".java", ".kt", ".scala"].iter().any(|end| file.ends_with(end))
+		})
 }
 
 pub(super) fn scrub_fields(fields: IssueFields) -> IssueFields {
@@ -1094,6 +1112,15 @@ mod tests {
 		assert!(scrubbed.contains("Connecting to <server>"));
 		assert!(scrubbed.contains("joined <server>"));
 		assert!(!scrubbed.contains("example"));
+	}
+
+	#[test]
+	fn the_pass_keeps_stack_frame_line_numbers() {
+		let frames = "at net.minecraft.client.Minecraft.run(Minecraft.java:842)\n\
+		              at org.polyfrost.Main.start(Main.kt:17)";
+		assert_eq!(scrub(frames), frames);
+		assert!(!personal(frames, &[]));
+		assert_eq!(scrub("lost play.example.org:25565"), "lost <server>");
 	}
 
 	#[test]
