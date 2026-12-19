@@ -171,16 +171,29 @@ pub(super) async fn land(
 			let row =
 				messages::insert(db, context.cipher, new_message(ticket.id, &message))
 					.await?;
-			let next = match ticket.status {
-				SupportTicketStatus::OnHold if ticket.incident_id.is_some() => None,
-				SupportTicketStatus::Pending if acknowledges_agent(&ticket, &message) =>
-					None,
-				_ => Some(SupportTicketStatus::Open)
+			let thanks = acknowledges_agent(&ticket, &message);
+			let next = status_after(ticket.status, ticket.incident_id.is_some(), thanks);
+			// A held ticket wakes when its snooze ends, so a thank-you leaves the snooze.
+			let ticket = if thanks && ticket.status == SupportTicketStatus::OnHold {
+				ticket
+			} else {
+				snooze::end_on_reply(db, ticket).await?
 			};
-			let ticket = snooze::end_on_reply(db, ticket).await?;
 			let ticket = tickets::touch(db, ticket, next).await?;
 			finish(db, context, added(ticket, row)).await
 		}
+	}
+}
+
+fn status_after(
+	status: SupportTicketStatus,
+	in_incident: bool,
+	thanks: bool
+) -> Option<SupportTicketStatus> {
+	match status {
+		SupportTicketStatus::OnHold if in_incident || thanks => None,
+		SupportTicketStatus::Pending if thanks => None,
+		_ => Some(SupportTicketStatus::Open)
 	}
 }
 
@@ -476,5 +489,22 @@ impl Landing {
 			Self::FollowUp(follow_up) => follow_up.lines.extend(lines),
 			Self::Refused(_) => {}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use entities::sea_orm_active_enums::SupportTicketStatus;
+
+	use super::status_after;
+
+	#[test]
+	fn a_thank_you_leaves_a_waiting_ticket_alone() {
+		let open = Some(SupportTicketStatus::Open);
+		assert_eq!(status_after(SupportTicketStatus::OnHold, false, true), None);
+		assert_eq!(status_after(SupportTicketStatus::Pending, false, true), None);
+		assert_eq!(status_after(SupportTicketStatus::OnHold, false, false), open);
+		assert_eq!(status_after(SupportTicketStatus::OnHold, true, false), None);
+		assert_eq!(status_after(SupportTicketStatus::Pending, true, false), open);
 	}
 }
