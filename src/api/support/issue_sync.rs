@@ -4,7 +4,7 @@ use std::{
 	time::{Duration, Instant}
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
@@ -52,12 +52,18 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		alerts::{self, FIXED_VERSION_UNANSWERED, GITHUB_FAILING, GITHUB_SUSPENDED},
+		alerts::{
+			self,
+			FIXED_VERSION_UNANSWERED,
+			GITHUB_FAILING,
+			GITHUB_SUSPENDED,
+			ISSUE_NOT_FILED
+		},
 		contacts,
 		copy,
 		count_comment,
 		events,
-		github::{Followed, IssueLookup, RemoteIssue},
+		github::{Followed, GitHubError, IssueLookup, RemoteIssue},
 		history,
 		incidents,
 		issue_edits,
@@ -65,6 +71,7 @@ use crate::api::{
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
 		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		staff::issue_admin::retry_filings,
 		tracker::{attach_later, force_later},
 		webhooks
 	}
@@ -79,6 +86,9 @@ const GONE_DELETED: &str = "deleted";
 const GONE_TRANSFERRED: &str = "transferred_out";
 const TICK: Duration = Duration::from_secs(60);
 const HOURLY: Duration = Duration::from_secs(60 * 60);
+const FIRST_RETRY: TimeDelta = TimeDelta::minutes(2);
+const SLOWEST_RETRY: TimeDelta = TimeDelta::hours(6);
+pub(super) const RETRY_FOR: TimeDelta = TimeDelta::days(7);
 const RECENT_CLOSE: TimeDelta = TimeDelta::days(30);
 const REASK_AFTER: TimeDelta = TimeDelta::days(7);
 const ALERT_AFTER: TimeDelta = TimeDelta::days(14);
@@ -567,7 +577,8 @@ pub(super) async fn find_or_create(
 		count_comment_id: Set(None),
 		count_comment_due_at: Set(None),
 		after_fix_at: Set(None),
-		body_ticket_id: Set(None)
+		body_ticket_id: Set(None),
+		retry_at: Set(None)
 	}
 	.insert(db)
 	.await?;
@@ -1564,6 +1575,25 @@ async fn suspension(state: &ApiState, suspended: bool) -> SupportResult<()> {
 	}
 }
 
+pub(super) fn retry_after(
+	error: &GitHubError,
+	issue: &support_issues::Model
+) -> Option<DateTime<FixedOffset>> {
+	error
+		.safe_to_retry()
+		.then(|| next_retry(issue.created_at, Utc::now().fixed_offset()))
+		.flatten()
+}
+
+/// Waits as long as the draft is old, so the gap doubles, and stops after a week.
+fn next_retry(
+	created_at: DateTime<FixedOffset>,
+	now: DateTime<FixedOffset>
+) -> Option<DateTime<FixedOffset>> {
+	let age = now - created_at;
+	(age < RETRY_FOR).then(|| now + age.clamp(FIRST_RETRY, SLOWEST_RETRY))
+}
+
 pub(super) async fn github_failed(state: &ApiState) {
 	let failures = state.support_runtime.github().note_failure();
 	if failures < FAILURES_BEFORE_ALERT {
@@ -1768,6 +1798,19 @@ async fn sweep_crashed_filings(state: &ApiState) -> SupportResult<()> {
 	Ok(())
 }
 
+async fn sweep_unfiled(state: &ApiState) -> SupportResult<()> {
+	let stuck = SupportIssues::find()
+		.filter(support_issues::Column::State.eq(SupportIssueState::Draft))
+		.filter(support_issues::Column::DraftReason.eq(GITHUB_ERROR))
+		.filter(support_issues::Column::GoneAt.is_null())
+		.one(&state.database)
+		.await?;
+	match stuck {
+		Some(_) => raise_once(state, ISSUE_NOT_FILED, json!({})).await,
+		None => clear_alerts(state, ISSUE_NOT_FILED).await
+	}
+}
+
 async fn sweep_questions(state: &ApiState) -> SupportResult<()> {
 	let db = &state.database;
 	let now = Utc::now();
@@ -1875,6 +1918,12 @@ pub(in crate::api) fn spawn_issue_sync(state: ApiState) {
 			if let Err(error) = sweep_crashed_filings(&state).await {
 				tracing::warn!(%error, "the crashed issue filing sweep failed");
 			}
+			if let Err(error) = sweep_unfiled(&state).await {
+				tracing::warn!(%error, "the unfiled issue check failed");
+			}
+			if let Err(error) = retry_filings(&state).await {
+				tracing::warn!(%error, "retrying the failed GitHub filings failed");
+			}
 			if let Err(error) = issue_edits::retry_due(&state).await {
 				tracing::warn!(%error, "the GitHub issue edit retry failed");
 			}
@@ -1891,6 +1940,7 @@ pub(in crate::api) fn spawn_issue_sync(state: ApiState) {
 
 #[cfg(test)]
 mod tests {
+	use chrono::{TimeDelta, Utc};
 	use entities::sea_orm_active_enums::SupportIssueState;
 	use serde_json::json;
 
@@ -1901,6 +1951,7 @@ mod tests {
 		closed_state,
 		closing_refs,
 		duplicate_of,
+		next_retry,
 		parse
 	};
 
@@ -1909,6 +1960,16 @@ mod tests {
 			repo: repo.to_owned(),
 			number
 		}
+	}
+
+	#[test]
+	fn filing_retries_slow_down_and_stop_after_a_week() {
+		let now = Utc::now().fixed_offset();
+		let wait = |age| next_retry(now - age, now).map(|at| at - now);
+		assert_eq!(wait(TimeDelta::zero()), Some(TimeDelta::minutes(2)));
+		assert_eq!(wait(TimeDelta::minutes(30)), Some(TimeDelta::minutes(30)));
+		assert_eq!(wait(TimeDelta::days(2)), Some(TimeDelta::hours(6)));
+		assert_eq!(wait(TimeDelta::days(7)), None);
 	}
 
 	#[test]

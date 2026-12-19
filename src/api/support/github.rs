@@ -46,7 +46,21 @@ pub(in crate::api) enum GitHubError {
 	#[error("GitHub answered {status}: {body}")]
 	Status { status: StatusCode, body: String },
 	#[error("GitHub sent an answer that couldn't be read: {0}")]
-	Shape(String)
+	Shape(String),
+	#[error(transparent)]
+	NotSent(Box<Self>)
+}
+
+impl GitHubError {
+	/// Whether the write surely didn't happen, so sending it again can't duplicate it.
+	pub(in crate::api) fn safe_to_retry(&self) -> bool {
+		match self {
+			Self::NotConfigured | Self::Signing(_) | Self::NotSent(_) => true,
+			Self::Request(error) => error.is_connect(),
+			Self::Status { status, .. } => status.is_client_error(),
+			Self::Shape(_) => false
+		}
+	}
 }
 
 struct AppKey {
@@ -592,7 +606,10 @@ impl GitHubApp {
 		title: &str,
 		body: &str
 	) -> Result<CreatedIssue, GitHubError> {
-		let token = self.installation_token(client, repo).await?;
+		let token = self
+			.installation_token(client, repo)
+			.await
+			.map_err(|error| GitHubError::NotSent(Box::new(error)))?;
 		let labels = [
 			SUPPORT_LABEL.to_owned(),
 			self.bug_label(client, repo, &token).await
@@ -854,6 +871,20 @@ mod tests {
 		repo_of_api_url,
 		signature_matches
 	};
+
+	#[test]
+	fn only_filings_github_surely_dropped_are_safe_to_retry() {
+		let status = |status| GitHubError::Status {
+			status,
+			body: String::new()
+		};
+		assert!(status(StatusCode::FORBIDDEN).safe_to_retry());
+		assert!(!status(StatusCode::SERVICE_UNAVAILABLE).safe_to_retry());
+		assert!(!status(StatusCode::BAD_GATEWAY).safe_to_retry());
+		assert!(!GitHubError::Shape(String::new()).safe_to_retry());
+		let token = GitHubError::NotSent(Box::new(status(StatusCode::BAD_GATEWAY)));
+		assert!(token.safe_to_retry());
+	}
 
 	fn sign(secret: &[u8], body: &[u8]) -> String {
 		let mut mac = Hmac::<Sha256>::new_from_slice(secret)

@@ -65,6 +65,7 @@ pub(in crate::api) const FIXED_VERSION_UNANSWERED: &str = "fixed_version_unanswe
 pub(in crate::api) const AUDIT_RUNS_FAILING: &str = "audit_runs_failing";
 pub(in crate::api) const SAFETY_THREAT: &str = "safety_threat";
 pub(in crate::api) const GITHUB_FAILING: &str = "github_failing";
+pub(in crate::api) const ISSUE_NOT_FILED: &str = "issue_not_filed";
 pub(in crate::api) const GITHUB_SUSPENDED: &str = "github_app_suspended";
 pub(in crate::api) const ESCALATION_UNREACHABLE: &str = "escalation_unreachable";
 pub(in crate::api) const ESCALATION_OVERDUE: &str = "escalation_overdue";
@@ -357,6 +358,9 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 			.to_owned(),
 		(GITHUB_FAILING, ..) =>
 			"Three GitHub filings or syncs in a row failed.".to_owned(),
+		(ISSUE_NOT_FILED, ..) => "A bug issue couldn't be filed on GitHub, so it's \
+		                          saved as a draft."
+			.to_owned(),
 		(GITHUB_SUSPENDED, ..) =>
 			"The GitHub app was suspended, so issues can't be filed or synced.".to_owned(),
 		(ESCALATION_UNREACHABLE, Some(number), _) =>

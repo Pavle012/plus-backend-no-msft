@@ -16,10 +16,11 @@ use axum::{
 	extract::{Path, Query, State},
 	http::StatusCode
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
+		SupportAssignment,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportIssueState,
@@ -77,6 +78,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::{issues::filed_today, ticket_mode},
 		alerts,
 		count_comment,
 		events,
@@ -126,6 +128,8 @@ const MAX_LISTED: u64 = 500;
 const MAX_SEARCH_CHARS: usize = 200;
 const LIST_ROUTE: &str = "GET /admin/support/issues";
 const MAX_SIMILAR: usize = 3;
+const RETRY_BATCH: u64 = 20;
+const LATER: TimeDelta = TimeDelta::hours(1);
 const SIMILAR_AT: f64 = 0.3;
 const DUPLICATE_AT: f64 = 0.6;
 const MIN_WORD_CHARS: usize = 3;
@@ -146,14 +150,8 @@ impl FilingGuard {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.insert(id)
-			.then_some(Self(id))
-	}
-
-	fn busy(id: Uuid) -> bool {
-		FILING
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.contains(&id)
+			// Built only on success: dropping a guard here would lock `FILING` again.
+			.then(|| Self(id))
 	}
 }
 
@@ -830,9 +828,12 @@ async fn edit_fields(
 	if issue.state != SupportIssueState::Draft {
 		return Err(not_draft().into());
 	}
-	if issue.draft_reason.is_none() || FilingGuard::busy(issue.id) {
+	if issue.draft_reason.is_none() {
 		return Err(filing_now().into());
 	}
+	let Some(_guard) = FilingGuard::take(issue.id) else {
+		return Err(filing_now().into());
+	};
 	let db = &state.database;
 	for ticket in linked_tickets(db, issue.id).await? {
 		staff.require(db, &ticket, Need::Manage).await?;
@@ -1007,9 +1008,10 @@ pub(super) fn file_draft_doc(op: TransformOperation) -> TransformOperation {
 			 tickets as `bug_filed`. `409 not_draft` when it's already filed, `409 \
 			 issue_filing` while it's being filed, `503 github_not_configured` without \
 			 the GitHub app, `502 github_unavailable` when GitHub fails (the draft \
-			 stays, with `draft_reason: github_error`), `500 filed_not_recorded` when \
-			 the issue was filed but its tickets couldn't be updated. Drafts filed by \
-			 staff don't count toward the daily cap. Requires `MANAGE_SUPPORT`."
+			 stays, with `draft_reason: github_error`, and is retried for a week when \
+			 GitHub surely didn't file it), `500 filed_not_recorded` when the issue was \
+			 filed but its tickets couldn't be updated. Drafts filed by staff don't \
+			 count toward the daily cap. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -1019,14 +1021,107 @@ pub(super) async fn file_draft(
 	StaffGate(staff): ManageGate,
 	Path(path): Path<IssuePath>
 ) -> Result<Json<IssueRow>, IssueError> {
+	let filed = file_saved(&state, path.id, Some(&staff)).await?;
+	Ok(Json(row(&state, &staff, filed).await?))
+}
+
+fn finished(ticket: &support_tickets::Model) -> bool {
+	matches!(
+		ticket.status,
+		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
+	)
+}
+
+fn may_retry(ticket: &support_tickets::Model, agent_draft: bool) -> bool {
+	!finished(ticket)
+		&& (!agent_draft
+			|| (ticket.assignment == Some(SupportAssignment::Agent)
+				&& ticket
+					.agent_paused_until
+					.is_none_or(|until| until <= Utc::now())))
+}
+
+fn waits_for_filing(ticket: &support_tickets::Model, agent_draft: bool) -> bool {
+	may_retry(ticket, agent_draft)
+		&& ticket.status == SupportTicketStatus::OnHold
+		&& ticket.snoozed_until.is_none()
+		&& ticket.snooze_release.is_none()
+		&& ticket.incident_id.is_none()
+		&& ticket.escalated_at.is_none()
+}
+
+pub(in crate::api::support) async fn retry_filings(
+	state: &ApiState
+) -> SupportResult<()> {
+	if !state.support_runtime.github().configured() {
+		return Ok(());
+	}
+	let db = &state.database;
+	let now = Utc::now().fixed_offset();
+	let due = SupportIssues::find()
+		.filter(support_issues::Column::State.eq(SupportIssueState::Draft))
+		.filter(support_issues::Column::DraftReason.eq(GITHUB_ERROR))
+		.filter(support_issues::Column::RetryAt.lte(now))
+		.order_by_asc(support_issues::Column::RetryAt)
+		.limit(RETRY_BATCH)
+		.all(db)
+		.await?;
+	for issue in due {
+		let tickets = linked_tickets(db, issue.id).await?;
+		let over = now - issue.created_at >= issue_sync::RETRY_FOR
+			|| tickets.iter().all(finished);
+		let next = (!over).then(|| now + LATER);
+		// Matching the old time leaves a draft alone that staff just tried to file.
+		let claimed = SupportIssues::update_many()
+			.col_expr(support_issues::Column::RetryAt, Expr::value(next))
+			.filter(support_issues::Column::Id.eq(issue.id))
+			.filter(support_issues::Column::RetryAt.eq(issue.retry_at))
+			.exec(db)
+			.await?
+			.rows_affected;
+		if claimed == 0 || over {
+			continue;
+		}
+		let agent_draft = issue.created_by.is_none();
+		if !tickets.iter().any(|ticket| may_retry(ticket, agent_draft)) {
+			continue;
+		}
+		let settings = state.settings.get();
+		let cap = u64::from(settings.support.issues.daily_cap);
+		if agent_draft
+			&& (settings.support_agent.issue_mode(issue.project_id) != AgentMode::Send
+				|| tickets
+					.iter()
+					.any(|ticket| ticket_mode(&settings, ticket) != AgentMode::Send)
+				|| filed_today(db, &issue.repo).await? >= cap)
+		{
+			continue;
+		}
+		if let Err(error) = file_saved(state, issue.id, None).await {
+			tracing::warn!(%error, issue_id = %issue.id, "retrying a GitHub filing failed");
+			// During an outage every draft would wait for its own timeout.
+			break;
+		}
+	}
+	Ok(())
+}
+
+async fn file_saved(
+	state: &ApiState,
+	issue_id: Uuid,
+	staff: Option<&SupportStaff>
+) -> Result<Uuid, IssueError> {
 	let runtime = &state.support_runtime;
 	let cipher = runtime.cipher()?;
 	let github = runtime.github();
 	if !github.configured() {
 		return Err(IssueError::NotConfigured);
 	}
+	let Some(_guard) = FilingGuard::take(issue_id) else {
+		return Err(filing_now().into());
+	};
 	let db = &state.database;
-	let issue = SupportIssues::find_by_id(path.id)
+	let issue = SupportIssues::find_by_id(issue_id)
 		.one(db)
 		.await?
 		.ok_or(SupportError::NotFound)?;
@@ -1036,13 +1131,10 @@ pub(super) async fn file_draft(
 	if issue.state != SupportIssueState::Draft || issue.number.is_some() {
 		return Err(not_draft().into());
 	}
-	if issue.draft_reason.is_none() {
+	if issue.draft_reason.is_none() || (staff.is_none() && issue.retry_at.is_none()) {
 		return Err(filing_now().into());
 	}
-	let Some(_guard) = FilingGuard::take(issue.id) else {
-		return Err(filing_now().into());
-	};
-	let repo = issue_sync::require_repo(&state, &issue.repo).await?;
+	let repo = issue_sync::require_repo(state, &issue.repo).await?;
 	let fields: IssueFields =
 		serde_json::from_value(issue.fields.clone()).map_err(|_| {
 			SupportError::invalid("The draft's fields are incomplete. Edit them first.")
@@ -1050,8 +1142,10 @@ pub(super) async fn file_draft(
 	let fields = scrub_fields(clean(fields)?);
 	check_personal(&fields, &draft_blocklist(db, issue.id).await?)?;
 	let tickets = linked_tickets(db, issue.id).await?;
-	for ticket in &tickets {
-		staff.require(db, ticket, Need::Manage).await?;
+	if let Some(staff) = staff {
+		for ticket in &tickets {
+			staff.require(db, ticket, Need::Manage).await?;
+		}
 	}
 	let first = tickets
 		.iter()
@@ -1061,25 +1155,33 @@ pub(super) async fn file_draft(
 	let rendered = render(
 		&fields,
 		Some((first.number, first.id)),
-		panel_origin(&state).as_deref()
+		panel_origin(state).as_deref()
 	);
 	let title = neutralize(&fields.title);
+	// Cleared before GitHub is called: if the result is lost, a retry could file it twice.
+	SupportIssues::update_many()
+		.col_expr(
+			support_issues::Column::RetryAt,
+			Expr::value(None::<DateTime<FixedOffset>>)
+		)
+		.filter(support_issues::Column::Id.eq(issue.id))
+		.exec(db)
+		.await?;
 	let created = match github
 		.create_issue(&state.client, &repo, &title, &rendered)
 		.await
 	{
 		Ok(created) => {
-			issue_sync::github_worked(&state).await;
+			issue_sync::github_worked(state).await;
 			created
 		}
 		Err(error) => {
 			tracing::warn!(%error, repo, "filing a draft issue on GitHub failed");
-			issue_sync::github_failed(&state).await;
-			if issue.draft_reason.as_deref() != Some(GITHUB_ERROR) {
-				let mut active: support_issues::ActiveModel = issue.clone().into();
-				active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
-				active.update(db).await?;
-			}
+			issue_sync::github_failed(state).await;
+			let mut active: support_issues::ActiveModel = issue.clone().into();
+			active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
+			active.retry_at = Set(issue_sync::retry_after(&error, &issue));
+			active.update(db).await?;
 			return Err(IssueError::GitHubUnavailable { issue_id: issue.id });
 		}
 	};
@@ -1097,17 +1199,22 @@ pub(super) async fn file_draft(
 		active.fields = Set(stored.clone());
 		active.title = Set(fields.title.clone());
 		active.body_ticket_id = Set(Some(first.id));
-		if unowned {
+		if let Some(staff) = staff.filter(|_| unowned) {
 			active.created_by = Set(Some(staff.user.id));
 		}
 		let filed = mark_filed(&txn, active.update(&txn).await?, &created).await?;
 		let mut done = Vec::new();
 		for ticket in &tickets {
 			let ticket = locked_ticket(&txn, ticket.id).await?;
-			issue_event(&txn, ticket.id, staff.user.id, &filed).await?;
+			issue_event(&txn, ticket.id, staff.map(|staff| staff.user.id), &filed)
+				.await?;
 			let (contact, user) = owner(&txn, &ticket).await?;
 			let (ticket, lines) =
-				resolve_filed(&txn, cipher, &staff, &contact, ticket).await?;
+				if staff.is_none() && !waits_for_filing(&ticket, unowned) {
+					(ticket, Vec::new())
+				} else {
+					resolve_filed(&txn, cipher, staff, &contact, ticket).await?
+				};
 			done.push((ticket, user, lines));
 		}
 		txn.commit().await?;
@@ -1133,12 +1240,12 @@ pub(super) async fn file_draft(
 		runtime.staff_events().ticket_updated(&ticket);
 		runtime.staff_events().messages(&ticket, &lines);
 		if let Some(user) = &user {
-			announce_messages(&state, user, &ticket, lines).await;
-			announce_ticket(&state, user, &ticket).await;
+			announce_messages(state, user, &ticket, lines).await;
+			announce_ticket(state, user, &ticket).await;
 		}
 	}
 	issue_sync::tracker_attach(&filed.repo, filed.number);
-	Ok(Json(row(&state, &staff, filed.id).await?))
+	Ok(filed.id)
 }
 
 pub(super) fn discard_doc(op: TransformOperation) -> TransformOperation {
@@ -1159,9 +1266,9 @@ pub(super) async fn discard(
 	Path(path): Path<IssuePath>
 ) -> SupportResult<StatusCode> {
 	let cipher = state.support_runtime.cipher()?;
-	if FilingGuard::busy(path.id) {
+	let Some(_guard) = FilingGuard::take(path.id) else {
 		return Err(filing_now());
-	}
+	};
 	let me = staff.user.id;
 	let txn = state.database.begin().await?;
 	let issue = SupportIssues::find_by_id(path.id)
@@ -1412,7 +1519,7 @@ async fn link_ticket(
 				.await
 				.map_err(|_| SupportError::NotFound)?;
 			let (ticket, lines) =
-				resolve_filed(&txn, cipher, staff, &contact, ticket).await?;
+				resolve_filed(&txn, cipher, Some(staff), &contact, ticket).await?;
 			finished = Some((ticket, user, lines));
 		}
 		SupportIssueState::ClosedCompleted =>
@@ -1497,7 +1604,20 @@ pub(super) async fn unlink(
 
 #[cfg(test)]
 mod tests {
-	use super::{DUPLICATE_AT, SIMILAR_AT, similarity, words};
+	use uuid::Uuid;
+
+	use super::{DUPLICATE_AT, FilingGuard, SIMILAR_AT, similarity, words};
+
+	#[test]
+	fn a_draft_is_filed_once_at_a_time() {
+		let id = Uuid::now_v7();
+		let guard = FilingGuard::take(id);
+		assert!(guard.is_some());
+		assert!(FilingGuard::take(id).is_none());
+		assert!(FilingGuard::take(id).is_none());
+		drop(guard);
+		assert!(FilingGuard::take(id).is_some());
+	}
 
 	#[test]
 	fn titles_match_on_shared_words() {

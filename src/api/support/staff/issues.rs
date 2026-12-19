@@ -45,9 +45,10 @@ use crate::{
 		support::{
 			SupportError,
 			contacts,
+			copy,
 			discord,
 			events,
-			github::CreatedIssue,
+			github::{CreatedIssue, GitHubError},
 			issue_sync::{self, FILING_WINDOW, GITHUB_ERROR},
 			messages,
 			player::{announce_messages, announce_ticket},
@@ -327,7 +328,7 @@ pub(super) async fn file(
 		Err(error) => {
 			tracing::warn!(%error, repo, "filing a support issue on GitHub failed");
 			issue_sync::github_failed(&state).await;
-			filer.failed(pending).await
+			filer.failed(pending, &error).await
 		}
 	}
 }
@@ -464,7 +465,10 @@ pub(in crate::api::support) async fn insert_pending(
 		count_comment_id: Set(None),
 		count_comment_due_at: Set(None),
 		after_fix_at: Set(None),
-		body_ticket_id: Set(new.body_ticket_id)
+		body_ticket_id: Set(new.body_ticket_id),
+		retry_at: Set(
+			(new.draft_reason == Some(GITHUB_ERROR)).then(|| Utc::now().fixed_offset())
+		)
 	}
 	.insert(db)
 	.await
@@ -480,6 +484,7 @@ pub(in crate::api::support) async fn mark_filed(
 	active.number = Set(i32::try_from(created.number).ok());
 	active.url = Set(Some(created.html_url.clone()));
 	active.draft_reason = Set(None);
+	active.retry_at = Set(None);
 	active.filed_at = Set(Some(Utc::now().fixed_offset()));
 	active.update(db).await
 }
@@ -487,7 +492,7 @@ pub(in crate::api::support) async fn mark_filed(
 pub(super) async fn issue_event(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
-	actor: i32,
+	actor: Option<i32>,
 	issue: &support_issues::Model
 ) -> Result<(), DbErr> {
 	let action = if issue.state == SupportIssueState::Draft {
@@ -498,7 +503,7 @@ pub(super) async fn issue_event(
 	events::write(
 		db,
 		ticket_id,
-		Some(actor),
+		actor,
 		"issue",
 		json!({
 			"action": action,
@@ -587,9 +592,9 @@ impl Filer<'_> {
 		let ticket = locked_ticket(&txn, self.ticket_id).await?;
 		let (contact, user) = owner(&txn, &ticket).await?;
 		let issue = mark_filed(&txn, pending, created).await?;
-		issue_event(&txn, ticket.id, me, &issue).await?;
+		issue_event(&txn, ticket.id, Some(me), &issue).await?;
 		let (ticket, lines) =
-			resolve_filed(&txn, cipher, self.staff, &contact, ticket).await?;
+			resolve_filed(&txn, cipher, Some(self.staff), &contact, ticket).await?;
 		txn.commit().await?;
 		Ok(Recorded {
 			issue,
@@ -601,17 +606,20 @@ impl Filer<'_> {
 
 	async fn failed(
 		&self,
-		pending: support_issues::Model
+		pending: support_issues::Model,
+		error: &GitHubError
 	) -> Result<(StatusCode, Json<IssueView>), IssueError> {
 		let me = self.staff.user.id;
 		let txn = self.state.database.begin().await?;
 		let ticket = locked_ticket(&txn, self.ticket_id).await?;
 		let (_, user) = owner(&txn, &ticket).await?;
 		let issue_id = pending.id;
+		let retry_at = issue_sync::retry_after(error, &pending);
 		let mut active: support_issues::ActiveModel = pending.into();
 		active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
+		active.retry_at = Set(retry_at);
 		let issue = active.update(&txn).await?;
-		issue_event(&txn, ticket.id, me, &issue).await?;
+		issue_event(&txn, ticket.id, Some(me), &issue).await?;
 		let held = hold(&txn, ticket, me).await?;
 		txn.commit().await?;
 
@@ -629,7 +637,7 @@ impl Filer<'_> {
 pub(super) async fn resolve_filed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	staff: &SupportStaff,
+	staff: Option<&SupportStaff>,
 	contact: &support_contacts::Model,
 	ticket: support_tickets::Model
 ) -> Result<(support_tickets::Model, Vec<support_messages::Model>), DbErr> {
@@ -640,11 +648,20 @@ pub(super) async fn resolve_filed(
 	{
 		return Ok((ticket, Vec::new()));
 	}
-	let ticket =
-		tickets::resolve(db, ticket, resolution, None, Some(staff.user.id), "staff")
-			.await?;
-	let name = public_name::shown_name(db, &staff.user).await?;
-	let (in_game, on_discord, rating) = solved_lines(resolution, &name);
+	let (actor, reason) = match staff {
+		Some(staff) => (Some(staff.user.id), "staff"),
+		None => (None, "issue_filed")
+	};
+	let ticket = tickets::resolve(db, ticket, resolution, None, actor, reason).await?;
+	let (in_game, on_discord, rating) = match staff {
+		Some(staff) =>
+			solved_lines(resolution, &public_name::shown_name(db, &staff.user).await?),
+		None => (
+			copy::BUG_FILED_SOLVED.to_owned(),
+			copy::BUG_FILED_SOLVED,
+			true
+		)
+	};
 	let line = messages::system_line(db, cipher, ticket.id, &in_game).await?;
 	discord::solved_line(db, cipher, contact, &ticket, on_discord, rating).await?;
 	Ok((ticket, vec![line]))

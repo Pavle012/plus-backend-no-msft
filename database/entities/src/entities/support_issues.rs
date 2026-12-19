@@ -40,7 +40,8 @@ pub struct Model {
 	pub count_comment_id: Option<i64>,
 	pub count_comment_due_at: Option<DateTimeWithTimeZone>,
 	pub after_fix_at: Option<DateTimeWithTimeZone>,
-	pub body_ticket_id: Option<Uuid>
+	pub body_ticket_id: Option<Uuid>,
+	pub retry_at: Option<DateTimeWithTimeZone>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

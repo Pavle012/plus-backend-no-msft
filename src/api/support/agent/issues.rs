@@ -259,7 +259,10 @@ fn agent_owned(ticket: &support_tickets::Model) -> SupportResult<()> {
 	})
 }
 
-async fn filed_today(db: &impl ConnectionTrait, repo: &str) -> Result<u64, DbErr> {
+pub(in crate::api::support) async fn filed_today(
+	db: &impl ConnectionTrait,
+	repo: &str
+) -> Result<u64, DbErr> {
 	let count = Count::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		FILED_TODAY_SQL,
@@ -660,8 +663,10 @@ pub(super) async fn file(
 			tracing::warn!(%error, repo, "the agent's GitHub filing failed");
 			issue_sync::github_failed(&state).await;
 			let txn = state.database.begin().await?;
+			let retry_at = issue_sync::retry_after(&error, &issue);
 			let mut active: support_issues::ActiveModel = issue.into();
 			active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
+			active.retry_at = Set(retry_at);
 			let issue = active.update(&txn).await?;
 			issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
 			let locked = SupportTickets::find_by_id(ticket.id)

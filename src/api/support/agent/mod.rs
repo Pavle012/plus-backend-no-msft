@@ -11,7 +11,7 @@ pub(in crate::api) mod fanout;
 mod files;
 mod gaps;
 pub(in crate::api) mod handoff;
-mod issues;
+pub(in crate::api::support) mod issues;
 mod library;
 pub(in crate::api) mod org_usage;
 pub(in crate::api) mod pacing;
