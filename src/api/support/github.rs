@@ -147,6 +147,8 @@ pub(in crate::api) struct RemoteIssue {
 	pub(in crate::api) state: String,
 	#[serde(default)]
 	pub(in crate::api) state_reason: Option<String>,
+	#[serde(default)]
+	pub(in crate::api) pull_request: Option<Value>,
 	pub(in crate::api) repository_url: String
 }
 

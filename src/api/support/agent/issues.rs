@@ -1,4 +1,4 @@
-use std::slice;
+use std::{slice, time::Duration};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -34,6 +34,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::api::{
@@ -88,6 +89,8 @@ pub(super) const ACTION: &str = "issue_linked";
 const MODE_REASON: &str = "mode";
 const CAP_REASON: &str = "cap";
 const MAX_RESULTS: usize = 20;
+const MAX_PULL_REQUESTS: usize = 5;
+const PULL_REQUEST_WAIT: Duration = Duration::from_secs(5);
 pub(super) const MAX_QUERY_CHARS: usize = 256;
 const FILED_TODAY_SQL: &str =
 	"SELECT count(*) AS n FROM support_issues WHERE agent_run_id IS NOT NULL AND \
@@ -114,9 +117,16 @@ pub(super) struct IssueHit {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct PullHit {
+	number: u64,
+	title: String
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct IssueHits {
 	repo: String,
-	items: Vec<IssueHit>
+	items: Vec<IssueHit>,
+	pull_requests: Vec<PullHit>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -218,6 +228,19 @@ fn hits(repo: &str, found: Vec<FoundIssue>) -> Vec<IssueHit> {
 				.map(|label| wrap(Source::Github, &label.name))
 				.collect(),
 			workaround: None
+		})
+		.collect()
+}
+
+fn pull_hits(repo: &str, found: Vec<FoundIssue>) -> Vec<PullHit> {
+	let suffix = format!("/repos/{}", repo.to_lowercase());
+	found
+		.into_iter()
+		.filter(|pull| pull.pull_request.is_some())
+		.filter(|pull| pull.repository_url.to_lowercase().ends_with(&suffix))
+		.map(|pull| PullHit {
+			number: pull.number,
+			title: wrap(Source::Github, &pull.title)
 		})
 		.collect()
 }
@@ -405,7 +428,9 @@ pub(super) fn search_doc(op: TransformOperation) -> TransformOperation {
 			 `labels` and `workaround` (the issue's staff-approved workaround for the \
 			 bug-filed reply, or null), never bodies or comments. Titles and labels \
 			 come wrapped as `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
-			 `:`) are dropped. `503 github_not_configured` while the GitHub app isn't \
+			 `:`) are dropped. `pull_requests` has the number and title of open pull \
+			 requests that match, at most 5: a fix may be on its way. A ticket can't be \
+			 linked to one. It's empty when that search fails. `503 github_not_configured` while the GitHub app isn't \
 			 set up, `502 github_unavailable` when GitHub can't be reached."
 		)
 		.tag("support-agent")
@@ -432,6 +457,26 @@ pub(super) async fn search(
 		)
 		.await
 		.map_err(github_error)?;
+	// Runs second and with a short limit, so it can't cost the agent the issues.
+	let pull_query = format!("repo:{repo} is:pr is:open {words}");
+	let pulls = github.search::<FoundIssue>(
+		&state.client,
+		&repo,
+		"issues",
+		&pull_query,
+		MAX_PULL_REQUESTS
+	);
+	let pulls = match timeout(PULL_REQUEST_WAIT, pulls).await {
+		Ok(Ok(page)) => pull_hits(&repo, page.items),
+		Ok(Err(error)) => {
+			tracing::warn!(%error, repo, "couldn't search the open pull requests");
+			Vec::new()
+		}
+		Err(_) => {
+			tracing::warn!(repo, "the open pull request search took too long");
+			Vec::new()
+		}
+	};
 	let mut items = hits(&repo, found.items);
 	let numbers = items
 		.iter()
@@ -444,7 +489,11 @@ pub(super) async fn search(
 			.ok()
 			.and_then(|number| workarounds.remove(&number));
 	}
-	Ok(Json(IssueHits { items, repo }))
+	Ok(Json(IssueHits {
+		items,
+		pull_requests: pulls,
+		repo
+	}))
 }
 
 pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
@@ -776,4 +825,47 @@ pub(super) async fn link(
 		.with_workaround(&state.database)
 		.await?;
 	Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::{from_value, json};
+
+	use super::{FoundIssue, hits, pull_hits};
+
+	#[test]
+	fn issues_and_pull_requests_stay_apart() {
+		let found = || -> Vec<FoundIssue> {
+			from_value(json!([
+				{
+					"number": 12,
+					"title": "Crash on start",
+					"repository_url": "https://api.github.com/repos/Polyfrost/Polydium"
+				},
+				{
+					"number": 13,
+					"title": "Fix the crash",
+					"repository_url": "https://api.github.com/repos/Polyfrost/Polydium",
+					"pull_request": {}
+				},
+				{
+					"number": 14,
+					"title": "Another repo",
+					"repository_url": "https://api.github.com/repos/Polyfrost/OneConfig",
+					"pull_request": {}
+				}
+			]))
+			.expect("the fixture parses")
+		};
+		let issues: Vec<u64> = hits("polyfrost/polydium", found())
+			.iter()
+			.map(|hit| hit.number)
+			.collect();
+		let pulls: Vec<u64> = pull_hits("polyfrost/polydium", found())
+			.iter()
+			.map(|hit| hit.number)
+			.collect();
+		assert_eq!(issues, [12]);
+		assert_eq!(pulls, [13]);
+	}
 }

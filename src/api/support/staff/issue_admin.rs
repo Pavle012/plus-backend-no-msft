@@ -923,6 +923,12 @@ pub(in crate::api::support) async fn remote_target(
 		return Err(IssueError::NotConfigured);
 	}
 	match github.issue(&state.client, repo, number).await {
+		// GitHub's issue endpoint answers with pull requests too.
+		Ok(IssueLookup::Found(remote)) if remote.pull_request.is_some() =>
+			Err(SupportError::invalid(
+				"That number is a pull request, not an issue. Link or file the issue."
+			)
+			.into()),
 		Ok(IssueLookup::Found(remote)) => remote_of(&remote).ok_or_else(|| {
 			tracing::warn!(repo, number, "GitHub sent an issue that couldn't be read");
 			IssueError::GitHubDown
