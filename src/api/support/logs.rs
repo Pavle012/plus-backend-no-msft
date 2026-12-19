@@ -36,7 +36,7 @@ use crate::api::{
 		SupportResult,
 		crashes,
 		discord,
-		projects::{crash_lines, find_word},
+		projects::crash_mod,
 		redaction,
 		rules::{self, LogRead},
 		staff::attachments::{discord_bytes, expired},
@@ -641,13 +641,7 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 }
 
 fn suspect(text: &str, ids: &[String]) -> Option<String> {
-	let lower = text.to_lowercase();
-	crash_lines(&lower).into_iter().find_map(|line| {
-		ids.iter()
-			.filter_map(|id| find_word(line, id).map(|at| (at, id)))
-			.min_by_key(|(at, _)| *at)
-			.map(|(_, id)| id.clone())
-	})
+	crash_mod(&text.to_lowercase(), ids.iter().map(String::as_str)).map(str::to_owned)
 }
 
 #[derive(Debug, Default, Serialize)]
