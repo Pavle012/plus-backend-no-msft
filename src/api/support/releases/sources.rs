@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
 	io::{Cursor, Read},
 	time::Duration
@@ -239,7 +240,7 @@ pub(super) struct GitHubRelease {
 	pub(super) html_url: Option<String>
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PackVersion {
 	Modrinth(String),
 	Tag(String)
@@ -267,6 +268,18 @@ pub(super) fn version_ref(url: &str) -> Option<(String, String)> {
 	}
 	let version = parts.next()?.to_owned();
 	(!project.is_empty() && !version.is_empty()).then_some((project, version))
+}
+
+/// Older Modrinth file URLs carry the version number where newer ones carry the ID.
+/// One such value in a lookup by ID makes Modrinth refuse the whole batch.
+fn pack_version(segment: String) -> PackVersion {
+	let id = segment.len() == 8 && segment.bytes().all(|byte| byte.is_ascii_alphanumeric());
+	if id {
+		return PackVersion::Modrinth(segment);
+	}
+	PackVersion::Tag(
+		urlencoding::decode(&segment).map_or_else(|_| segment.clone(), Cow::into_owned)
+	)
 }
 
 pub(super) fn github_ref(url: &str) -> Option<(String, String)> {
@@ -313,9 +326,9 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 		.filter_map(|file| {
 			file.downloads.iter().find_map(|url| {
 				version_ref(url)
-					.map(|(project, version_id)| PackMod {
+					.map(|(project, version)| PackMod {
 						project: file.id.clone().unwrap_or(project),
-						version: PackVersion::Modrinth(version_id)
+						version: pack_version(version)
 					})
 					.or_else(|| {
 						github_ref(url).map(|(project, tag)| PackMod {
@@ -571,7 +584,9 @@ mod tests {
 		BundledMod,
 		Facts,
 		ModrinthVersion,
+		PackVersion,
 		modrinth_out,
+		pack_version,
 		version_ref
 	};
 
@@ -633,6 +648,20 @@ mod tests {
 			Some(("5lvjfaRs".to_owned(), "sONVk6J8".to_owned()))
 		);
 		assert_eq!(version_ref("https://example.com/file.jar"), None);
+	}
+
+	#[test]
+	fn version_numbers_in_old_urls_are_not_looked_up_as_ids() {
+		assert_eq!(
+			pack_version("sONVk6J8".to_owned()),
+			PackVersion::Modrinth("sONVk6J8".to_owned())
+		);
+		for segment in ["1.1.1+1.17", "1.1.1%2B1.17"] {
+			assert_eq!(
+				pack_version(segment.to_owned()),
+				PackVersion::Tag("1.1.1+1.17".to_owned())
+			);
+		}
 	}
 
 	#[test]
