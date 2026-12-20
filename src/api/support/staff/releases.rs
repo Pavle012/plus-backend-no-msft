@@ -109,8 +109,9 @@ pub(super) fn issue_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Fires the issue's release watches on every linked ticket now. A linked \
 			 ticket without one gets one that fires at once. Tickets in an incident are \
-			 skipped; they get the incident's fix message instead. Marks the issue's \
-			 \"Fixed in which version?\" item done. An optional body `{version?, \
+			 skipped; they get the incident's fix message instead. Tracked issues that \
+			 wait on this fix's release go back to `open` and wake the agent, in an \
+			 incident too. Marks the issue's \"Fixed in which version?\" item done. An optional body `{version?, \
 			 mod_id?}` first records the version that shipped the fix on the issue \
 			 (`mod_id` is required for the OneClient bundles project). `409 no_project` \
 			 when the issue has no project. Requires `MANAGE_SUPPORT`, or `SUPPORT_DEV` \
@@ -254,6 +255,6 @@ pub(super) async fn ship_issue(
 		None => issue
 	};
 	Ok(Json(
-		releases::issue_shipped(&state, &issue, staff.user.id).await?
+		releases::issue_shipped(&state, &project, &issue, staff.user.id).await?
 	))
 }

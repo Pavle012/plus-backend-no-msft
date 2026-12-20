@@ -487,7 +487,8 @@ pub(in crate::api) struct Changes {
 pub(in crate::api) struct Applied {
 	pub(in crate::api) ticket: support_tickets::Model,
 	pub(in crate::api) lines: Vec<support_messages::Model>,
-	pub(in crate::api) requests: Vec<support_requests::Model>
+	pub(in crate::api) requests: Vec<support_requests::Model>,
+	pub(in crate::api) wake: Option<&'static str>
 }
 
 async fn routing(
@@ -587,7 +588,8 @@ pub(in crate::api) async fn apply(
 		return Ok(Applied {
 			ticket,
 			lines,
-			requests: Vec::new()
+			requests: Vec::new(),
+			wake: None
 		});
 	}
 	let mut ticket = routing(db, ticket, changes, actor, reason).await?;
@@ -601,15 +603,28 @@ pub(in crate::api) async fn apply(
 	.await?;
 	match (changes.resolution, changes.status) {
 		(Some(resolution), _) if ticket.status != SupportTicketStatus::Resolved => {
-			ticket = tickets::resolve(
-				db,
-				ticket,
-				resolution,
-				changes.resolution_detail.clone(),
-				actor,
-				reason
-			)
-			.await?;
+			let detail = changes.resolution_detail.clone();
+			let resolved = if actor.is_some() {
+				Ok(
+					tickets::resolve(db, ticket, resolution, detail, actor, reason)
+						.await?
+				)
+			} else {
+				tickets::auto_resolve(
+					db, ticket, resolution, detail, actor, reason, false
+				)
+				.await?
+			};
+			ticket = match resolved {
+				Ok(resolved) => resolved,
+				Err(kept) =>
+					return Ok(Applied {
+						ticket: kept.ticket,
+						lines,
+						requests,
+						wake: kept.wake
+					}),
+			};
 			lines.push(
 				messages::system_line(db, cipher, ticket.id, copy::MARKED_SOLVED).await?
 			);
@@ -646,7 +661,8 @@ pub(in crate::api) async fn apply(
 	Ok(Applied {
 		ticket,
 		lines,
-		requests
+		requests,
+		wake: None
 	})
 }
 
@@ -680,7 +696,8 @@ pub(in crate::api) async fn on_staff_send(
 		return Ok(Applied {
 			ticket,
 			lines: Vec::new(),
-			requests: Vec::new()
+			requests: Vec::new(),
+			wake: None
 		});
 	};
 	count_use(db, found.id).await?;
@@ -688,7 +705,8 @@ pub(in crate::api) async fn on_staff_send(
 		return Ok(Applied {
 			ticket,
 			lines: Vec::new(),
-			requests: Vec::new()
+			requests: Vec::new(),
+			wake: None
 		});
 	}
 	let suggested = rules::accept(db, ticket.id, found.id).await?;

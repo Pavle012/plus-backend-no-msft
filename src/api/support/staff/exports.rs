@@ -63,7 +63,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::regression,
+			agent::{findings, regression, tracked},
 			attachments::StoredFile,
 			contacts::display_name,
 			encrypted::{PointerText, open_sealed_or_plain},
@@ -188,14 +188,14 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			"Starts a background export for an access request and answers `202` with \
 			 `export_id`. `reason` is required, at most 500 characters. The zip holds \
 			 `data.json` (the contact, tickets, messages, bot messages sent outside a \
-			 ticket thread, edits and deletes, events, \
-			 requests, test builds, queued messages, DM choices, regression cases and \
-			 pointer replies by Discord ID, plus the contact's own text and name kept \
-			 on pointer replies to someone else's reply to them; internal notes and whispers name staff as \
-			 \"Polyfrost team\") and `files/` with the stored redacted attachments and \
-			 regression case files. Discord-only files are \
-			 listed by name. The admin gets an `alert` push when it's ready. Writes a \
-			 read log row with every ticket ID. `ADMINISTRATOR` only."
+			 ticket thread, edits and deletes, events, requests, test builds, queued \
+			 messages, DM choices, regression cases, tracked issues, the agent's \
+			 findings and pointer replies by Discord ID, plus the contact's own text \
+			 and name kept on pointer replies to someone else's reply to them; internal \
+			 notes and whispers name staff as \"Polyfrost team\") and `files/` with the \
+			 stored redacted attachments and regression case files. Discord-only files \
+			 are listed by name. The admin gets an `alert` push when it's ready. Writes \
+			 a read log row with every ticket ID. `ADMINISTRATOR` only."
 		)
 		.tag("support")
 }
@@ -1098,10 +1098,9 @@ async fn gather(
 		}
 	}
 
-	let ticket_views: Vec<Value> = tickets
-		.iter()
-		.map(|ticket| {
-			Ok(json!({
+	let mut ticket_views = Vec::with_capacity(tickets.len());
+	for ticket in &tickets {
+		ticket_views.push(json!({
 				"number": ticket.number,
 				"subject": ticket.subject,
 				"status": ticket.status,
@@ -1114,14 +1113,26 @@ async fn gather(
 				"rating": ticket.rating,
 				"client_info": ticket.client_info,
 				"log_summary": ticket.log_summary,
-				"agent_notes": open_sealed_or_plain(cipher, ticket.agent_notes.as_deref())?,
-				"created_at": ticket.created_at,
-				"first_response_at": ticket.first_response_at,
-				"resolved_at": ticket.resolved_at,
-				"closed_at": ticket.closed_at,
-			}))
+			"agent_notes": open_sealed_or_plain(cipher, ticket.agent_notes.as_deref())?,
+			"tracked_issues": tracked::of_ticket(db, cipher, ticket.id).await?,
+			"created_at": ticket.created_at,
+			"first_response_at": ticket.first_response_at,
+			"resolved_at": ticket.resolved_at,
+			"closed_at": ticket.closed_at,
+		}));
+	}
+	let findings: Vec<Value> = findings::of_contact(db, cipher, contact.id)
+		.await?
+		.into_iter()
+		.map(|finding| {
+			json!({
+				"ticket_number": finding.ticket_id.and_then(number_of),
+				"key": finding.key,
+				"finding": finding.finding,
+				"created_at": finding.created_at,
+			})
 		})
-		.collect::<SupportResult<_>>()?;
+		.collect();
 
 	let mut contact_view = Map::new();
 	contact_view.insert("display_name".to_owned(), json!(contact.display_name));
@@ -1157,6 +1168,7 @@ async fn gather(
 			"test_build_installs": installs,
 			"test_build_outcomes": outcomes,
 			"regression_cases": regression_cases,
+			"findings": findings,
 			"queued_messages": queued,
 			"dm_choices": choices,
 			"pointer_replies": pointer,

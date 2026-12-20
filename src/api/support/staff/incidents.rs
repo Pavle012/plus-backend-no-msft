@@ -707,8 +707,9 @@ pub(super) fn detach_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Detach a ticket from an incident")
 		.description(
 			"For a ticket that turns out to be something else: it leaves the incident, \
-			 goes back to `open` when it was on hold for the incident, and shows in Up \
-			 for grabs when nobody owns it. Requires `MANAGE_SUPPORT`."
+			 goes back to `open` when it was on hold only for the incident (not snoozed \
+			 or waiting on a tracked issue's release), and shows in Up for grabs when \
+			 nobody owns it. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }

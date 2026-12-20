@@ -67,6 +67,7 @@ use crate::{
 				pacing::{self, Pick},
 				requests,
 				require_on,
+				tracked,
 				triage::{self, covered_since}
 			},
 			alerts,
@@ -698,7 +699,7 @@ async fn data_loss_answered(
 	Ok(data_loss_state(db, ticket_id).await? == Some(true))
 }
 
-async fn back_to_pending(
+pub(super) async fn back_to_pending(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	started_at: DateTime<FixedOffset>
@@ -731,7 +732,7 @@ async fn back_to_pending(
 		.filter(support_messages::Column::CreatedAt.gt(started_at))
 		.count(db)
 		.await?;
-	if newer > 0 {
+	if newer > 0 || tracked::unfinished(db, ticket.id).await?.owes_work() {
 		return Ok(None);
 	}
 	let now = Utc::now().fixed_offset();
@@ -889,7 +890,7 @@ pub(super) async fn apply_stop(
 			ticket,
 			None,
 			choice,
-			By::Player,
+			By::Unanswered,
 			"solve_check_no_turn"
 		)
 		.await?;

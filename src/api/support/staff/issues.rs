@@ -256,19 +256,20 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			"Renders the issue body from the template fields, checks every field for \
 			 personal data, files it through the GitHub app with the `support` label \
 			 and the repo's own bug label (`bug` when it has none), and links the \
-			 ticket to the new `support_issues` row. Once \
-			 filed, an unsolved ticket resolves as `bug_filed` and the player is told \
-			 on Discord and in game. `repo` must be on `support.github_repos` or be a support project's \
-			 `github_repo`. `422 \
-			 personal_data` names the field to fix. `409 issue_filing` while another \
-			 filing for the same ticket is still running. `503 github_not_configured` \
-			 while the GitHub app isn't set up. When GitHub refuses or is down, the \
-			 issue is saved as a draft (`draft_reason: github_error`), an open or \
-			 pending ticket moves to `on_hold`, and the route answers `502 \
-			 github_unavailable` with the draft's `issue_id`. When the issue is filed \
-			 but the ticket can't be updated, the route answers `500 \
-			 filed_not_recorded` with the issue's `issue_id`, `number` and `url`, so \
-			 the ticket can be resolved by hand. Requires `MANAGE_SUPPORT`."
+			 ticket to the new `support_issues` row. Once filed, an unsolved ticket \
+			 without unfinished tracked issues resolves as `bug_filed` and the player \
+			 is told on Discord and in game. One that stays unsolved reopens when only \
+			 an earlier draft held it. `repo` must be on `support.github_repos` or be a \
+			 support project's `github_repo`. `422 personal_data` names the field to \
+			 fix. `409 issue_filing` while another filing for the same ticket is still \
+			 running. `503 github_not_configured` while the GitHub app isn't set up. \
+			 When GitHub refuses or is down, the issue is saved as a draft \
+			 (`draft_reason: github_error`), an open or pending ticket moves to \
+			 `on_hold`, and the route answers `502 github_unavailable` with the draft's \
+			 `issue_id`. When the issue is filed but the ticket can't be updated, the \
+			 route answers `500 filed_not_recorded` with the issue's `issue_id`, \
+			 `number` and `url`, so the ticket can be resolved by hand. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -528,7 +529,8 @@ struct Recorded {
 	issue: support_issues::Model,
 	ticket: support_tickets::Model,
 	user: Option<user::Model>,
-	lines: Vec<support_messages::Model>
+	lines: Vec<support_messages::Model>,
+	wake: Option<&'static str>
 }
 
 impl Filer<'_> {
@@ -570,6 +572,9 @@ impl Filer<'_> {
 		let runtime = &self.state.support_runtime;
 		runtime.stream().wake();
 		runtime.staff_events().ticket_updated(&recorded.ticket);
+		if let Some(wake) = recorded.wake {
+			runtime.agent_events().wake(&recorded.ticket, wake);
+		}
 		runtime
 			.staff_events()
 			.messages(&recorded.ticket, &recorded.lines);
@@ -593,14 +598,15 @@ impl Filer<'_> {
 		let (contact, user) = owner(&txn, &ticket).await?;
 		let issue = mark_filed(&txn, pending, created).await?;
 		issue_event(&txn, ticket.id, Some(me), &issue).await?;
-		let (ticket, lines) =
+		let (ticket, lines, wake) =
 			resolve_filed(&txn, cipher, Some(self.staff), &contact, ticket).await?;
 		txn.commit().await?;
 		Ok(Recorded {
 			issue,
 			ticket,
 			user,
-			lines
+			lines,
+			wake
 		})
 	}
 
@@ -634,25 +640,40 @@ impl Filer<'_> {
 	}
 }
 
-pub(super) async fn resolve_filed(
+type Filed = (
+	support_tickets::Model,
+	Vec<support_messages::Model>,
+	Option<&'static str>
+);
+
+pub(in crate::api::support) async fn resolve_filed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	staff: Option<&SupportStaff>,
 	contact: &support_contacts::Model,
 	ticket: support_tickets::Model
-) -> Result<(support_tickets::Model, Vec<support_messages::Model>), DbErr> {
+) -> Result<Filed, DbErr> {
 	let resolution = SupportResolution::BugFiled;
 	if ticket.status == SupportTicketStatus::Closed
 		|| (ticket.status == SupportTicketStatus::Resolved
 			&& ticket.resolution == Some(resolution))
 	{
-		return Ok((ticket, Vec::new()));
+		return Ok((ticket, Vec::new(), None));
 	}
 	let (actor, reason) = match staff {
 		Some(staff) => (Some(staff.user.id), "staff"),
 		None => (None, "issue_filed")
 	};
-	let ticket = tickets::resolve(db, ticket, resolution, None, actor, reason).await?;
+	let ticket =
+		match tickets::auto_resolve(db, ticket, resolution, None, actor, reason, false)
+			.await?
+		{
+			Ok(resolved) => resolved,
+			Err(kept) => {
+				let kept = issue_sync::end_hold(db, kept, actor).await?;
+				return Ok((kept.ticket, Vec::new(), kept.wake));
+			}
+		};
 	let (in_game, on_discord, rating) = match staff {
 		Some(staff) =>
 			solved_lines(resolution, &public_name::shown_name(db, &staff.user).await?),
@@ -664,7 +685,7 @@ pub(super) async fn resolve_filed(
 	};
 	let line = messages::system_line(db, cipher, ticket.id, &in_game).await?;
 	discord::solved_line(db, cipher, contact, &ticket, on_discord, rating).await?;
-	Ok((ticket, vec![line]))
+	Ok((ticket, vec![line], None))
 }
 
 pub(super) async fn locked_ticket(

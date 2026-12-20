@@ -27,6 +27,7 @@ use crate::{
 	api::{
 		settings::Settings,
 		support::{
+			agent::tracked,
 			copy,
 			discord,
 			events,
@@ -136,13 +137,18 @@ pub(super) struct Solved {
 	pub(super) ticket: support_tickets::Model,
 	pub(super) lines: Vec<support_messages::Model>,
 	pub(super) queued: bool,
-	pub(super) started: bool
+	pub(super) started: bool,
+	pub(super) wake: Option<&'static str>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum By {
+	/// The player pressed Solved. That ends every tracked issue.
 	Player,
-	Check
+	/// The player pressed Solved earlier, and neither the agent nor a person
+	/// who took over answered it since.
+	Unanswered,
+	Silence
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,8 +164,16 @@ pub(super) async fn resolve_with(
 ) -> Result<Solved, DbErr> {
 	let checked = ticket.solve_check.is_some();
 	let (resolution, detail) = tickets::player_choice(&ticket, choice.self_resolved());
-	let resolved =
-		tickets::resolve(db, ticket, resolution, detail, actor, reason).await?;
+	let resolved = if by == By::Player {
+		tickets::resolve(db, ticket, resolution, detail, actor, reason).await?
+	} else {
+		match tickets::auto_resolve(db, ticket, resolution, detail, actor, reason, true)
+			.await?
+		{
+			Ok(resolved) => resolved,
+			Err(kept) => return still_owed(db, kept, actor).await
+		}
+	};
 	if checked {
 		events::write(
 			db,
@@ -171,8 +185,8 @@ pub(super) async fn resolve_with(
 		.await?;
 	}
 	let text = match by {
-		By::Player => copy::YOU_SOLVED.to_owned(),
-		By::Check => copy::persona_solved(persona::name(&resolved))
+		By::Player | By::Unanswered => copy::YOU_SOLVED.to_owned(),
+		By::Silence => copy::persona_solved(persona::name(&resolved))
 	};
 	let line = messages::system_line(db, cipher, resolved.id, &text).await?;
 	let queued =
@@ -182,7 +196,29 @@ pub(super) async fn resolve_with(
 		ticket: resolved,
 		lines: vec![line],
 		queued: queued.is_some(),
-		started: false
+		started: false,
+		wake: None
+	})
+}
+
+async fn still_owed(
+	db: &impl ConnectionTrait,
+	kept: tracked::Reconciled,
+	actor: Option<i32>
+) -> Result<Solved, DbErr> {
+	let mut ticket = kept.ticket;
+	if ticket.solve_check.is_some() {
+		let mut active: support_tickets::ActiveModel = ticket.into();
+		active.solve_check = Set(None);
+		ticket = active.update(db).await?;
+		write_ended(db, ticket.id, actor, "tracked_issues").await?;
+	}
+	Ok(Solved {
+		ticket,
+		lines: Vec::new(),
+		queued: false,
+		started: false,
+		wake: kept.wake
 	})
 }
 
@@ -200,7 +236,8 @@ pub(super) async fn press(
 			ticket,
 			lines: Vec::new(),
 			queued: false,
-			started: false
+			started: false,
+			wake: None
 		});
 	}
 	let now = Utc::now().fixed_offset();
@@ -280,7 +317,8 @@ pub(super) async fn press(
 		ticket: updated,
 		lines: Vec::new(),
 		queued: false,
-		started: true
+		started: true,
+		wake: None
 	})
 }
 

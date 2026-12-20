@@ -312,9 +312,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			"`low_accept_rate` marks `suggest` rules with under 25% of their \
 			 suggestions accepted. `resolves` is true when the rule's `set` carries a \
 			 resolution, and `resolves_as` names it: an `auto_reply` rule resolves the \
-			 ticket as that when it fires on its own, and a suggestion resolves it \
-			 when staff send the macro with its actions. `third_party_mod` only \
-			 applies when the log shows player-added mods. Requires `VIEW_SUPPORT`."
+			 ticket as that when it fires on its own, unless the ticket has unfinished \
+			 tracked issues, and a suggestion resolves it when staff send the macro \
+			 with its actions. `third_party_mod` only applies when the log shows \
+			 player-added mods. Requires `VIEW_SUPPORT`."
 		)
 		.tag("support")
 }

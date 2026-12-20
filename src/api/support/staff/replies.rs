@@ -8,6 +8,7 @@ use chrono::Utc;
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
+		SupportAssignment,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportDeliveryKind,
@@ -44,6 +45,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			agent::tracked,
 			cards::{CARD, Card},
 			contacts,
 			copy,
@@ -273,7 +275,12 @@ async fn deliver_reply(
 	let automatic = reply.author_kind == SupportAuthorKind::Auto;
 	let gathering = reply.author_kind == SupportAuthorKind::Agent
 		&& ticket.info_gathering_since.is_some();
-	let status = next_status(previous, reply.keep_status || automatic || gathering);
+	let owes_work = ticket.assignment == Some(SupportAssignment::Agent)
+		&& tracked::unfinished(db, ticket.id).await?.owes_work();
+	let status = next_status(
+		previous,
+		reply.keep_status || automatic || gathering || owes_work
+	);
 	let first_response = ticket.first_response_at.is_none() && !automatic;
 	let asked = (reply.author_kind == SupportAuthorKind::Agent)
 		.then(|| solve_check::mark_asked(&ticket, now))

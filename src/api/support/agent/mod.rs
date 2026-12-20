@@ -9,6 +9,7 @@ pub(in crate::api) mod evals;
 pub(in crate::api) mod events;
 pub(in crate::api) mod fanout;
 mod files;
+pub(in crate::api) mod findings;
 mod gaps;
 pub(in crate::api) mod handoff;
 pub(in crate::api::support) mod issues;
@@ -22,6 +23,7 @@ mod reply;
 mod requests;
 mod screen;
 mod tickets;
+pub(in crate::api) mod tracked;
 pub(in crate::api) mod triage;
 pub(in crate::api) mod turns;
 mod update;
@@ -365,6 +367,15 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/tickets/{id}/incident",
 			post_with(releases::incident, releases::incident_doc)
+		)
+		.api_route(
+			"/agent/support/findings",
+			get_with(findings::findings, findings::findings_doc)
+				.post_with(findings::write, findings::write_doc)
+		)
+		.api_route(
+			"/agent/support/tracked-issues",
+			post_with(tracked::upsert, tracked::upsert_doc)
 		)
 		.api_route(
 			"/agent/support/kb-gaps",

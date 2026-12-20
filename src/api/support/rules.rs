@@ -1134,6 +1134,9 @@ async fn act(
 	}
 	runtime.stream().wake();
 	runtime.staff_events().ticket_updated(&applied.ticket);
+	if let Some(wake) = applied.wake {
+		runtime.agent_events().wake(&applied.ticket, wake);
+	}
 	requests::announce(state, &applied.ticket, &applied.requests).await;
 	runtime
 		.staff_events()

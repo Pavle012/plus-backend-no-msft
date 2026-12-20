@@ -49,6 +49,7 @@ use crate::api::{
 			drafts::{self, Act, draft_mode},
 			require_category,
 			require_on,
+			tracked,
 			turns::hold_turn
 		},
 		alerts,
@@ -133,7 +134,8 @@ pub(super) struct IssueHits {
 pub(super) struct AgentFileIssue {
 	turn_id: Uuid,
 	repo: String,
-	fields: IssueFields
+	fields: IssueFields,
+	key: Option<String>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -141,7 +143,8 @@ pub(super) struct AgentLinkIssue {
 	turn_id: Uuid,
 	issue_id: Option<Uuid>,
 	repo: Option<String>,
-	number: Option<i32>
+	number: Option<i32>,
+	key: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -404,12 +407,16 @@ pub(super) async fn queued(
 async fn after_hold(
 	state: &ApiState,
 	before: &support_tickets::Model,
-	ticket: &support_tickets::Model
+	ticket: &support_tickets::Model,
+	attached: bool
 ) {
-	if before.status == ticket.status {
+	let moved = before.status != ticket.status;
+	if moved || attached {
+		state.support_runtime.staff_events().ticket_updated(ticket);
+	}
+	if !moved {
 		return;
 	}
-	state.support_runtime.staff_events().ticket_updated(ticket);
 	let user = match owner(&state.database, ticket).await {
 		Ok((_, user)) => user,
 		Err(error) => {
@@ -519,7 +526,9 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 another filing for the ticket runs, `409 reply_first` in shadow and draft \
 			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
 			 not_agent_owned`, `409 category_first` as for a reply, `403` when the \
-			 agent is off for the repo's bug issues."
+			 agent is off for the repo's bug issues. `key` attaches the issue to that \
+			 tracked issue (`support_agent_issues`), creating it `open` when new, which \
+			 a resolved or closed ticket refuses (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -534,6 +543,7 @@ pub(super) async fn file(
 	let settings = state.settings.get();
 	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
+	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let ticket = SupportTickets::find_by_id(path.id)
 		.one(&state.database)
 		.await?
@@ -585,10 +595,14 @@ pub(super) async fn file(
 	})
 	.await?;
 	link_row(&txn, ticket.id, &issue, caller.run_id).await?;
+	let before = ticket.clone();
+	let ticket = match &key {
+		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		None => ticket
+	};
 
 	if let Some(reason) = draft_reason {
 		issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-		let before = ticket.clone();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) => {
 				drafts::queue(
@@ -602,7 +616,7 @@ pub(super) async fn file(
 			Act::Now => (issue_sync::hold(&txn, ticket, None).await?, false)
 		};
 		txn.commit().await?;
-		after_hold(&state, &before, &ticket).await;
+		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::tracker_attach(&issue.repo, issue.number);
 		if reason == GITHUB_ERROR {
 			return Err(IssueError::GitHubUnavailable { issue_id: issue.id });
@@ -613,6 +627,7 @@ pub(super) async fn file(
 		));
 	}
 	txn.commit().await?;
+	after_hold(&state, &before, &ticket, key.is_some()).await;
 
 	let filed = github
 		.create_issue(
@@ -625,9 +640,12 @@ pub(super) async fn file(
 	match filed {
 		Ok(created) => {
 			issue_sync::github_worked(&state).await;
-			let recorded: Result<support_issues::Model, DbErr> = async {
+			let recorded: SupportResult<support_issues::Model> = async {
 				let txn = state.database.begin().await?;
-				let issue = mark_filed(&txn, issue.clone(), &created).await?;
+				let (locked, _) = issue_sync::lock_issue(&txn, issue.id)
+					.await?
+					.ok_or(SupportError::NotFound)?;
+				let issue = mark_filed(&txn, locked, &created).await?;
 				issue_event(&txn, ticket.id, "filed", &issue, caller.run_id).await?;
 				txn.commit().await?;
 				Ok(issue)
@@ -663,21 +681,27 @@ pub(super) async fn file(
 			tracing::warn!(%error, repo, "the agent's GitHub filing failed");
 			issue_sync::github_failed(&state).await;
 			let txn = state.database.begin().await?;
-			let retry_at = issue_sync::retry_after(&error, &issue);
-			let mut active: support_issues::ActiveModel = issue.into();
+			let (locked, tickets) = issue_sync::lock_issue(&txn, issue.id)
+				.await?
+				.ok_or(SupportError::NotFound)?;
+			let retry_at = issue_sync::retry_after(&error, &locked);
+			let mut active: support_issues::ActiveModel = locked.into();
 			active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
 			active.retry_at = Set(retry_at);
 			let issue = active.update(&txn).await?;
-			issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-			let locked = SupportTickets::find_by_id(ticket.id)
-				.lock_exclusive()
-				.one(&txn)
-				.await?
-				.ok_or(SupportError::NotFound)?;
-			let before = locked.clone();
-			let held = issue_sync::hold(&txn, locked, None).await?;
+			// Staff can unlink the ticket while GitHub is called.
+			let mut held = None;
+			if let Some(before) =
+				tickets.into_iter().find(|linked| linked.id == ticket.id)
+			{
+				issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
+				let ticket = issue_sync::hold(&txn, before.clone(), None).await?;
+				held = Some((before, ticket));
+			}
 			txn.commit().await?;
-			after_hold(&state, &before, &held).await;
+			if let Some((before, ticket)) = &held {
+				after_hold(&state, before, ticket, false).await;
+			}
 			Err(IssueError::GitHubUnavailable { issue_id: issue.id })
 		}
 	}
@@ -692,17 +716,18 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 no row yet gets one, read from GitHub (`503 github_not_configured`, `502 \
 			 github_unavailable`). Linking a ticket that's already linked answers \
 			 `linked: false` and applies any missing effect below again. On a draft \
-			 issue the ticket goes `on_hold`; on an issue \
-			 closed as completed with its fixed version set, the ticket gets a release \
-			 watch. In shadow and draft modes those wait with the turn's draft \
-			 (`drafted`, `409 reply_first` until the turn has one). `409 \
-			 category_first` as for a reply. The ticket doesn't \
+			 issue the ticket goes `on_hold`; on an issue closed as completed with its \
+			 fixed version set, the ticket gets a release watch. In shadow and draft \
+			 modes those wait with the turn's draft (`drafted`, `409 reply_first` until \
+			 the turn has one). `409 category_first` as for a reply. The ticket doesn't \
 			 resolve on its own: resolve it as `bug_filed` when the issue is open. \
 			 `workaround` is the issue's staff-approved workaround for the bug-filed \
-			 reply, or null. Five \
-			 tickets linked to one issue within 24 hours raise an incident candidate. \
-			 `409 issue_gone` when the issue is gone from GitHub, `409 turn_stale`, \
-			 `409 gathering_only`, `409 not_agent_owned`."
+			 reply, or null. Five tickets linked to one issue within 24 hours raise an \
+			 incident candidate. `key` attaches the issue to that tracked issue \
+			 (`support_agent_issues`), creating it `open` when new, which a resolved or \
+			 closed ticket refuses (`409 resolved`). `409 issue_gone` when the issue is \
+			 gone from GitHub, `409 turn_stale`, `409 gathering_only`, `409 \
+			 not_agent_owned`."
 		)
 		.tag("support-agent")
 }
@@ -714,6 +739,7 @@ pub(super) async fn link(
 	Json(body): Json<AgentLinkIssue>
 ) -> Result<Json<AgentIssueResult>, IssueError> {
 	let settings = state.settings.get();
+	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let issue_id = match (body.issue_id, body.repo.as_deref(), body.number) {
 		(Some(issue_id), ..) => issue_id,
 		(None, Some(repo), Some(number)) => {
@@ -762,9 +788,13 @@ pub(super) async fn link(
 		return Err(issue_gone().into());
 	}
 	let linked = link_row(&txn, ticket.id, &issue, caller.run_id).await?;
+	let before = ticket.clone();
+	let ticket = match &key {
+		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		None => ticket
+	};
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
 	if !linked {
-		let before = ticket.clone();
 		let mut fire = Vec::new();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) if has_effect(&issue) => {
@@ -789,7 +819,7 @@ pub(super) async fn link(
 		if let Some(reported) = reported {
 			reported.announce(&state).await;
 		}
-		after_hold(&state, &before, &ticket).await;
+		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::fire_watches(&state, &fire).await;
 		let result = AgentIssueResult::of(&issue, false, drafted)
 			.with_workaround(&state.database)
@@ -797,7 +827,6 @@ pub(super) async fn link(
 		return Ok(Json(result));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
-	let before = ticket.clone();
 	let mut fire = Vec::new();
 	let (ticket, drafted) = match &act {
 		Act::Draft(draft) => {
@@ -820,10 +849,7 @@ pub(super) async fn link(
 		Some(reported) => reported.announce(&state).await,
 		None => count_comment::kick()
 	}
-	if before.status == ticket.status {
-		state.support_runtime.staff_events().ticket_updated(&ticket);
-	}
-	after_hold(&state, &before, &ticket).await;
+	after_hold(&state, &before, &ticket, true).await;
 	issue_sync::fire_watches(&state, &fire).await;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	let result = AgentIssueResult::of(&issue, true, drafted)

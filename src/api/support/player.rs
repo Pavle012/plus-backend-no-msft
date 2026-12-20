@@ -1813,6 +1813,9 @@ pub(super) async fn announce_solved(
 	if solved.started {
 		runtime.agent_events().solve_check(&solved.ticket);
 	}
+	if let Some(wake) = solved.wake {
+		runtime.agent_events().wake(&solved.ticket, wake);
+	}
 	if let Some(user) = user {
 		announce_messages(state, user, &solved.ticket, solved.lines.clone()).await;
 		announce_ticket(state, user, &solved.ticket).await;

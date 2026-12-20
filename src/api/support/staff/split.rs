@@ -56,7 +56,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		agent::assign,
+		agent::{assign, tracked},
 		bridge::announce_settled,
 		choices,
 		contacts,
@@ -70,6 +70,7 @@ use crate::api::{
 		player::{announce_messages, announce_ticket},
 		rules,
 		settings::AgentMode,
+		snooze,
 		staff::{
 			TicketPath,
 			access::{APPEAL, ManageGate, Need, StaffGate},
@@ -110,7 +111,8 @@ pub(super) fn split_doc(op: TransformOperation) -> TransformOperation {
 			 stay with the original. Splits skip the new-ticket limits and don't count \
 			 toward them. `subject` names the new ticket; without it, the subject comes \
 			 from the first player message moved, or the original ticket's subject. \
-			 `409 closed` on a closed ticket. Requires `MANAGE_SUPPORT`."
+			 Tracked issues and issue links stay with the original. `409 closed` on a \
+			 closed ticket. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -120,15 +122,18 @@ pub(super) fn merge_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Merge a ticket into another")
 		.description(
 			"Closes this ticket as `duplicate` and points the player to `into`. Its \
-			 issue links, release watches, open requests, test builds and queued \
-			 messages move to `into`. \
-			 It leaves its incident; when that incident is active and `into` is in \
-			 none, `into` joins it as if added by hand, without a Discord message. \
-			 `409 different_incident` when the two tickets are in different \
-			 incidents. `409 different_contact` unless both tickets belong to the same \
-			 contact, `409 closed` when either ticket is closed, `409 issue_filing` \
-			 while a GitHub issue for either ticket is being filed. Requires \
-			 `MANAGE_SUPPORT` on both."
+			 issue links, tracked issues, release watches, open requests, test builds \
+			 and queued messages move to `into`; a tracked issue whose key `into` \
+			 already has merges into it, keeping the less finished state (open when the \
+			 two wait on different things) and joining the titles. It leaves its \
+			 incident; when that incident is active and `into` is in none, `into` joins \
+			 it as if added by hand, without a Discord message. `409 \
+			 different_incident` when the two tickets are in different incidents. `409 \
+			 different_contact` unless both tickets belong to the same contact, `409 \
+			 closed` when either ticket is closed, `409 resolved_target` when `into` is \
+			 resolved and this ticket has tracked issues that aren't done, `409 \
+			 issue_filing` while a GitHub issue for either ticket is being filed. \
+			 Requires `MANAGE_SUPPORT` on both."
 		)
 		.tag("support")
 }
@@ -428,6 +433,7 @@ pub(super) async fn split(
 		})
 	)
 	.await?;
+	tracked::keep_on_split(&txn, original.id, ticket.id, me).await?;
 
 	let name = public_name::shown_name(&txn, &staff.user).await?;
 	let count = moved.len();
@@ -675,6 +681,21 @@ pub(super) async fn merge(
 			 again in a moment."
 		));
 	}
+	if target.status == SupportTicketStatus::Resolved
+		&& !tracked::unfinished(&txn, merged.id)
+			.await?
+			.not_done
+			.is_empty()
+	{
+		return Err(SupportError::conflict(
+			"resolved_target",
+			format!(
+				"#{} is resolved and this ticket has tracked issues that aren't done. \
+				 Reopen #{} first, or merge it into this ticket instead.",
+				target.number, target.number
+			)
+		));
+	}
 	if let (Some(from), Some(into)) = (merged.incident_id, target.incident_id)
 		&& from != into
 	{
@@ -705,6 +726,7 @@ pub(super) async fn merge(
 		.await?;
 
 	move_links(&txn, &merged, &target).await?;
+	tracked::move_on_merge(&txn, cipher, merged.id, target.id, me).await?;
 	let now = Utc::now().fixed_offset();
 	let left_incident = merged.incident_id;
 	let mut joined = None;
@@ -731,17 +753,25 @@ pub(super) async fn merge(
 	}
 	let mut active: support_tickets::ActiveModel = target.into();
 	active.updated_at = Set(now);
-	let target = active.update(&txn).await?;
+	let reconciled = tracked::reconcile(
+		&txn,
+		active.update(&txn).await?,
+		Some(me),
+		Some(tracked::WAKE_OPEN)
+	)
+	.await?;
+	let target = reconciled.ticket.clone();
 
-	let (closed, orphans) = tickets::close(&txn, merged, Some(me), "merge").await?;
-	let never_resolved = closed.resolved_at.is_none();
+	let (closed, orphans) = tickets::close(
+		&txn,
+		merged,
+		Some((SupportResolution::Duplicate, None)),
+		Some(me),
+		"merge"
+	)
+	.await?;
 	let mut active: support_tickets::ActiveModel = closed.into();
-	active.resolution = Set(Some(SupportResolution::Duplicate));
-	active.resolution_detail = Set(None);
 	active.incident_id = Set(None);
-	if never_resolved {
-		active.resolved_at = Set(Some(now));
-	}
 	let merged = active.update(&txn).await?;
 	if let Some(incident_id) = left_incident {
 		events::write(
@@ -792,6 +822,8 @@ pub(super) async fn merge(
 
 	let runtime = &state.support_runtime;
 	runtime.stream().wake();
+	// The target is announced to the player below.
+	snooze::wake_after(&state, &target, reconciled.wake, false).await;
 	choices::delete_dropped(&state, &settled.dropped_keys).await;
 	let staff_events = runtime.staff_events();
 	staff_events.ticket_updated(&merged);

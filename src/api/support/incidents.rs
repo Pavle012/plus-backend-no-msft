@@ -47,6 +47,7 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
+			agent::tracked,
 			alerts::{self, INCIDENT_FIX_UNREACHED},
 			contacts,
 			copy,
@@ -58,6 +59,7 @@ use crate::{
 			player::{SupportPlayer, announce_messages, announce_ticket},
 			releases::{self, fix_sent_filter, lock_ticket},
 			rules::{self, Facts, Mods, RuleMatch},
+			snooze,
 			solve_check,
 			staff::views::open_json,
 			tickets::{self, Release},
@@ -339,25 +341,43 @@ pub(in crate::api) async fn detach(
 	ticket: support_tickets::Model,
 	actor: Option<i32>,
 	by: &str
-) -> Result<support_tickets::Model, DbErr> {
-	let Some(incident_id) = ticket.incident_id else {
-		return Ok(ticket);
-	};
-	let previous = ticket.status;
-	let reopen = previous == SupportTicketStatus::OnHold
-		&& ticket.snoozed_until.is_none()
-		&& ticket.snooze_release.is_none();
-	let now = Utc::now().fixed_offset();
-	let unowned = ticket.assignment.is_none();
+) -> SupportResult<tracked::Reconciled> {
 	let person_owned = matches!(
 		ticket.assignment,
 		Some(SupportAssignment::Claimed | SupportAssignment::Assigned)
 	);
+	let had_incident = ticket.incident_id.is_some();
+	let mut left = leave(db, ticket, actor, by).await?;
+	if had_incident && person_owned {
+		left.ticket = ownership::release(
+			db,
+			left.ticket,
+			actor,
+			"release",
+			Some("incident_detach")
+		)
+		.await?;
+	}
+	Ok(left)
+}
+
+/// Takes the ticket out of its incident. `tracked::reconcile` reopens and wakes
+/// it for an `open` tracked issue; otherwise it reopens and wakes the agent
+/// unless it still waits on a snooze or a tracked release. Who owns it doesn't
+/// change.
+pub(in crate::api) async fn leave(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	actor: Option<i32>,
+	by: &str
+) -> SupportResult<tracked::Reconciled> {
+	let Some(incident_id) = ticket.incident_id else {
+		return Ok(tracked::Reconciled::unchanged(ticket));
+	};
+	let now = Utc::now().fixed_offset();
+	let unowned = ticket.assignment.is_none();
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.incident_id = Set(None);
-	if reopen {
-		active.status = Set(SupportTicketStatus::Open);
-	}
 	if unowned {
 		active.up_for_grabs_since = Set(Some(now));
 	}
@@ -371,21 +391,8 @@ pub(in crate::api) async fn detach(
 		json!({ "action": DETACH, "incident_id": incident_id, "by": by })
 	)
 	.await?;
-	if reopen {
-		events::write(
-			db,
-			ticket.id,
-			actor,
-			"status",
-			json!({ "from": previous, "to": SupportTicketStatus::Open, "reason": "incident_detach" })
-		)
-		.await?;
-	}
-	if person_owned {
-		return ownership::release(db, ticket, actor, "release", Some("incident_detach"))
-			.await;
-	}
-	Ok(ticket)
+	let left = tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN)).await?;
+	Ok(snooze::end_hold(db, left, actor, "incident_detach").await?)
 }
 
 pub(in crate::api) fn touch_tracker(url: Option<&str>) {
@@ -440,10 +447,12 @@ pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
 
 pub(in crate::api) async fn after_detach(
 	state: &ApiState,
-	ticket: &support_tickets::Model,
+	detached: &tracked::Reconciled,
 	incident_id: Uuid
 ) {
 	touch_incident(state, incident_id).await;
+	let ticket = &detached.ticket;
+	snooze::wake_after(state, ticket, detached.wake, false).await;
 	let runtime = &state.support_runtime;
 	runtime.staff_events().ticket_updated(ticket);
 	runtime

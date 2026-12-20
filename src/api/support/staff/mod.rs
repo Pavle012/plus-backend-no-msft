@@ -33,6 +33,7 @@ mod split;
 mod stats;
 pub(in crate::api::support) mod test_builds;
 pub(in crate::api) mod tickets;
+mod tracked;
 pub(in crate::api) mod views;
 
 use aide::axum::{
@@ -343,6 +344,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/support/tickets/{id}/release-watches/{watch_id}",
 			delete_with(releases::remove, releases::remove_doc)
+		)
+		.api_route(
+			"/admin/support/tickets/{id}/tracked-issues/{key}",
+			put_with(tracked::put, tracked::put_doc)
+				.delete_with(tracked::delete, tracked::delete_doc)
 		)
 		.api_route(
 			"/admin/support/projects/{id}/shipped",

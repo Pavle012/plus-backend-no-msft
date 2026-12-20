@@ -64,6 +64,7 @@ use crate::{
 				audit::{AuditFinding, open_finding},
 				handoff::{self, Handoff, Outcome, hand_off},
 				require_on,
+				tracked::{self, TrackedIssue},
 				triage::{self, Triage, triage},
 				turns::{data_loss_pending, hold, may_act, not_actionable}
 			},
@@ -94,18 +95,19 @@ const OTHER_REASON: &str = "other";
 
 const WORK_SQL: &str =
 	"SELECT t.id, t.number, t.category, t.project_ids, w.waiting_since, k.woke_at, \
-	 u.audit_at, t.assignment = 'agent' AS agent_owned, t.solve_check IS NOT NULL AS \
-	 checking, (t.solve_check IS NOT NULL AND t.solve_check->>'asked_at' IS NULL) AS \
-	 solve_check_unasked FROM support_tickets t LEFT JOIN LATERAL ( SELECT \
+	 k.wake, u.audit_at, t.assignment = 'agent' AS agent_owned, t.solve_check IS NOT \
+	 NULL AS checking, (t.solve_check IS NOT NULL AND t.solve_check->>'asked_at' IS \
+	 NULL) AS solve_check_unasked FROM support_tickets t LEFT JOIN LATERAL ( SELECT \
 	 MIN(m.created_at) AS waiting_since FROM support_messages m WHERE m.ticket_id = \
 	 t.id AND m.deleted_at IS NULL AND NOT m.awaiting_choice AND ((m.author_kind = \
 	 'contact' AND NOT m.internal) OR (m.to_agent AND t.assignment = 'agent')) AND \
 	 m.created_at > COALESCE(( SELECT MAX(a.started_at) FROM support_agent_turns a \
 	 WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND a.outcome IS DISTINCT FROM \
 	 'error'), '-infinity'::timestamptz) ) w ON true LEFT JOIN LATERAL ( SELECT \
-	 MIN(e.created_at) AS woke_at FROM support_events e WHERE e.ticket_id = t.id AND \
-	 e.data->>'wake' IS NOT NULL AND e.created_at > COALESCE(( SELECT MAX(a.started_at) \
-	 FROM support_agent_turns a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND \
+	 MIN(e.created_at) AS woke_at, (ARRAY_AGG(e.data->>'wake' ORDER BY e.id DESC))[1] \
+	 AS wake FROM support_events e WHERE e.ticket_id = t.id AND e.data->>'wake' IS NOT \
+	 NULL AND e.created_at > COALESCE(( SELECT MAX(a.started_at) FROM \
+	 support_agent_turns a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND \
 	 a.outcome IS DISTINCT FROM 'error'), '-infinity'::timestamptz) ) k ON true LEFT \
 	 JOIN LATERAL ( SELECT MIN(e.created_at) AS audit_at FROM support_events e WHERE \
 	 e.ticket_id = t.id AND e.kind = 'audit' AND e.created_at > COALESCE(( SELECT \
@@ -140,6 +142,7 @@ struct WorkRow {
 	project_ids: Vec<Uuid>,
 	waiting_since: Option<DateTime<FixedOffset>>,
 	woke_at: Option<DateTime<FixedOffset>>,
+	wake: Option<String>,
 	audit_at: Option<DateTime<FixedOffset>>,
 	agent_owned: bool,
 	checking: bool,
@@ -160,6 +163,8 @@ pub(super) struct WorkItem {
 	ticket_id: Uuid,
 	number: i64,
 	reason: WorkReason,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	wake: Option<String>,
 	waiting_since: Option<DateTime<FixedOffset>>,
 	ready_at: Option<DateTime<FixedOffset>>
 }
@@ -173,11 +178,13 @@ pub(super) fn work_doc(op: TransformOperation) -> TransformOperation {
 			 unanswered contact message, tickets whose Solved check hasn't asked its \
 			 question yet, agent-owned tickets with a `wake` no finished turn has \
 			 covered (`reason: wake`) and agent-owned tickets with an audit finding no \
-			 finished turn has covered (`reason: audit`), oldest first. Plain \
-			 acknowledgements don't count as waiting, except during a Solved check. \
-			 `ready_at` is when the quiet window after the player's last message ends, \
-			 or when that message was sent if it already looks complete; a turn \
-			 started before it answers `429 quiet_window`. Read it after a \
+			 finished turn has covered (`reason: audit`), oldest first. `wake` is the \
+			 latest such wake's reason, with the same values as the event stream's \
+			 `wake` event. It comes with any `reason`, since a message can wait at the \
+			 same time. Plain acknowledgements don't count as waiting, except during a \
+			 Solved check. `ready_at` is when the quiet window after the player's last \
+			 message ends, or when that message was sent if it already looks complete; \
+			 a turn started before it answers `429 quiet_window`. Read it after a \
 			 reconnect; the event stream is the normal wake-up."
 		)
 		.tag("support-agent")
@@ -238,6 +245,7 @@ pub(super) async fn work(
 				ticket_id: row.id,
 				number: row.number,
 				reason,
+				wake: row.wake,
 				waiting_since: waiting_since.or(row.woke_at).or(row.audit_at),
 				ready_at
 			});
@@ -363,6 +371,7 @@ pub(super) struct AgentTicketView {
 	requests: Vec<AgentRequest>,
 	release_watches: Vec<AgentReleaseWatch>,
 	issues: Vec<AgentIssue>,
+	tracked_issues: Vec<TrackedIssue>,
 	matching_issue: Option<AgentMatchingIssue>,
 	attachments: Vec<AgentAttachment>,
 	messages: Vec<AgentMessage>,
@@ -388,9 +397,11 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 `fingerprint` set. `issue_id` is null for a GitHub issue support hasn't \
 			 filed or linked yet; link it by `repo` and `number`. Its `workaround` is \
 			 the issue's staff-approved workaround for the bug-filed reply, or null. \
-			 `projects` names the ticket's projects, `linked` says whether the player \
-			 linked a Minecraft account, and `release_watches` lists the watches that \
-			 haven't fired yet, with the ids `remove_release_watch` takes. `409 \
+			 `tracked_issues` lists the separate problems tracked with \
+			 `support_agent_issues`, oldest first. `projects` names the ticket's \
+			 projects, `linked` says whether the player linked a Minecraft account, and \
+			 `release_watches` lists the watches that haven't fired yet, with the ids \
+			 `remove_release_watch` takes. `409 \
 			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
 			 mode is `off`."
 		)
@@ -801,6 +812,7 @@ pub(super) async fn get(
 		requests,
 		release_watches,
 		issues,
+		tracked_issues: tracked::of_ticket(db, cipher, ticket.id).await?,
 		matching_issue,
 		attachments: attachments
 			.iter()

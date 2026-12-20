@@ -84,6 +84,7 @@ struct Context {
 	internal: bool,
 	to_agent: bool,
 	github: bool,
+	tracked: bool,
 	whispers: bool,
 	agent: bool,
 	breakdown: bool,
@@ -106,6 +107,7 @@ impl Context {
 			to_agent: flag("to_agent"),
 			github: map.contains_key("repo")
 				|| matches!(parent, Some("similar" | "possible_duplicate")),
+			tracked: parent == Some("tracked_issues"),
 			whispers: parent == Some("whispers"),
 			agent,
 			breakdown: parent == Some("breakdown"),
@@ -150,8 +152,10 @@ fn rule(key: &str, context: &Context) -> Option<Source> {
 		| "player_name" => Source::Profile,
 		"assignee_name" | "actor_name" | "note" | "escalation_note" | "fix_note"
 		| "block_reason" | "away_note" | "resolution_detail" | "previous" => Source::Staff,
-		"agent_notes" | "summary" | "question" | "guess_reason" => Source::Ai,
+		"agent_notes" | "summary" | "question" | "guess_reason" | "finding" | "preview" =>
+			Source::Ai,
 		"whisper" => Source::Whisper,
+		"title" if context.tracked => Source::Ai,
 		"title" | "labels" if context.github => Source::Github,
 		"body" | "author" | "assignees" if context.github => Source::Github,
 		"reason" if context.github || context.guess => Source::Ai,
@@ -268,9 +272,15 @@ mod tests {
 			],
 			"whispers": [{"author_kind": "staff", "content": "check the log"}],
 			"issues": [{"repo": "Polyfrost/OneConfig", "title": "Crash", "number": 4}],
+			"tracked_issues": [{"key": "crash", "title": "Crash on launch", "issue": {"repo": "Polyfrost/OneConfig"}}],
 			"status": "open"
 		});
 		mark(&mut view);
+		assert_eq!(
+			view["tracked_issues"][0]["title"],
+			json!(wrap(Source::Ai, "Crash on launch"))
+		);
+		assert_eq!(view["tracked_issues"][0]["key"], json!("crash"));
 
 		let wrapped = |source: &str, text: &str| {
 			format!("<untrusted source=\"{source}\">{text}</untrusted>")

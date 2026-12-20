@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::{
 	api::support::{
-		agent::assign,
+		agent::{assign, tracked},
 		attachments,
 		copy,
 		discord::{self, Say},
@@ -199,9 +199,12 @@ pub(super) async fn waiting_choices(
 		.await
 }
 
+/// `picked` is the resolution to close with. Without one the ticket keeps its
+/// own.
 pub(super) async fn close(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
+	picked: Option<(SupportResolution, Option<String>)>,
 	actor: Option<i32>,
 	reason: &str
 ) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
@@ -211,9 +214,20 @@ pub(super) async fn close(
 		.map(|choice| choice.id)
 		.collect();
 	held::drop_held(db, ticket.id, "closed").await?;
+	let (resolution, detail) = picked
+		.clone()
+		.or_else(|| Some((ticket.resolution?, ticket.resolution_detail.clone())))
+		.unwrap_or((SupportResolution::WontFix, None));
+	tracked::finish_all(db, ticket.id, resolution, detail, actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
+	let resolved_at = ticket.resolved_at.unwrap_or(now);
 	let mut active: support_tickets::ActiveModel = ticket.into();
+	if let Some((resolution, detail)) = picked {
+		active.resolution = Set(Some(resolution));
+		active.resolution_detail = Set(detail);
+		active.resolved_at = Set(Some(resolved_at));
+	}
 	active.status = Set(SupportTicketStatus::Closed);
 	active.closed_at = Set(Some(now));
 	active.updated_at = Set(now);
@@ -233,6 +247,29 @@ pub(super) async fn close(
 	Ok((closed, choices))
 }
 
+/// Resolves for anything but a person choosing to resolve this ticket: a clock,
+/// a rule, a filed issue or a sent fix. Answers `Err` with the kept ticket
+/// while [`tracked::keep_owed`] finds work owed; `silence` is its flag.
+pub(super) async fn auto_resolve(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	resolution: SupportResolution,
+	detail: Option<String>,
+	actor: Option<i32>,
+	reason: &str,
+	silence: bool
+) -> Result<Result<support_tickets::Model, tracked::Reconciled>, DbErr> {
+	match tracked::keep_owed(db, ticket, actor, silence).await? {
+		Ok(kept) => Ok(Err(kept)),
+		Err(ticket) => resolve(db, ticket, resolution, detail, actor, reason)
+			.await
+			.map(Ok)
+	}
+}
+
+/// Resolves whatever is still owed and finishes every tracked issue. Only for a
+/// person's own choice, or after the caller checked the issues; anything
+/// automatic goes through [`auto_resolve`].
 pub(super) async fn resolve(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -242,6 +279,7 @@ pub(super) async fn resolve(
 	reason: &str
 ) -> Result<support_tickets::Model, DbErr> {
 	held::drop_held(db, ticket.id, "resolved").await?;
+	tracked::finish_all(db, ticket.id, resolution, detail.clone(), actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.into();

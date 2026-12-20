@@ -224,26 +224,31 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `info_gathering_since` set, `whisper` for whispers on agent-owned tickets, \
 			 `solve_check` with the player's `choice` when a player presses Solved and \
 			 the check starts, on any ticket, `wake` with `reason` (`hand_back`, \
-			 `category_pick`, `snooze_end`, `release`, `resume` or `discarded`) when \
-			 the agent gets a ticket, a snooze or staff pause ends, or staff discard \
-			 the agent's draft or held reply, and `incident_updated` with \
-			 `incident_id` and `action` (`join`, `detach`, `fixed`, `fix_sent`, \
-			 `update`) for agent-owned tickets in an incident, and `audit` with \
-			 `event_id` and `kind` when the daily audit finds a problem on an \
-			 agent-owned ticket. Each carries `ticket_id`, `number` and, for messages, \
-			 `message_id`; read the content through the ticket route. A `message` also \
-			 carries `triage` (`run`, or `classify` for a short message the ACK/RUN \
-			 classifier should place) and `ready_at`, when the quiet window ends and a \
-			 turn may start. A message that already looks complete (a question mark, a \
-			 file, a link, a pasted log or more than 12 words) has no quiet window, so \
-			 its `ready_at` is when it was sent. Plain acknowledgements send no event, except during a \
-			 Solved check. A greeting-only ticket sends no `ticket_created` and no \
-			 `message` while it's held; its next contact message arrives as \
-			 `message`. `resync` means events were dropped, \
-			 so read `/agent/support/work`. Only tickets whose effective mode isn't \
-			 `off` are sent. The token is checked again every minute, and the stream \
-			 ends when it's revoked or the agent is turned off. Needs an API token with \
-			 the `support_agent` scope and `SUPPORT_AGENT`, and `X-Agent-Run`."
+			 `category_pick`, `snooze_end`, `release`, `resume`, `discarded`, \
+			 `test_build_outcome` or `tracked_open`) when the agent gets a ticket, a \
+			 snooze or staff pause ends, staff discard the agent's draft or held reply, \
+			 a test build result reopens the ticket, or a tracked issue needs the agent \
+			 (`tracked_open`: a staff edit or a merge leaves one `open`, a ticket \
+			 reopens as it leaves an incident or its draft issue is filed, or something \
+			 automatic would have resolved a ticket with one `open`), and \
+			 `incident_updated` with `incident_id` and `action` (`join`, `detach`, \
+			 `fixed`, `fix_sent`, `update`) for agent-owned tickets in an incident, and \
+			 `audit` with `event_id` and `kind` when the daily audit finds a problem on \
+			 an agent-owned ticket. Each carries `ticket_id`, `number` and, for \
+			 messages, `message_id`; read the content through the ticket route. A \
+			 `message` also carries `triage` (`run`, or `classify` for a short message \
+			 the ACK/RUN classifier should place) and `ready_at`, when the quiet window \
+			 ends and a turn may start. A message that already looks complete (a \
+			 question mark, a file, a link, a pasted log or more than 12 words) has no \
+			 quiet window, so its `ready_at` is when it was sent. Plain \
+			 acknowledgements send no event, except during a Solved check. A \
+			 greeting-only ticket sends no `ticket_created` and no `message` while it's \
+			 held; its next contact message arrives as `message`. `resync` means events \
+			 were dropped, so read `/agent/support/work`. Only tickets whose effective \
+			 mode isn't `off` are sent. The token is checked again every minute, and \
+			 the stream ends when it's revoked or the agent is turned off. Needs an API \
+			 token with the `support_agent` scope and `SUPPORT_AGENT`, and \
+			 `X-Agent-Run`."
 		)
 		.tag("support-agent")
 }

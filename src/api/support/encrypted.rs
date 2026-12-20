@@ -113,6 +113,18 @@ pub(crate) const COLUMNS: &[EncryptedColumn] = &[
 		"agent_notes",
 		ColumnKind::Text
 	),
+	column(
+		"support_findings",
+		IdType::BigInt,
+		"content",
+		ColumnKind::Text
+	),
+	column(
+		"support_tracked_issues",
+		IdType::BigInt,
+		"title",
+		ColumnKind::Text
+	),
 	EncryptedColumn {
 		seal_plain: true,
 		..column("support_reviews", IdType::Uuid, "note", ColumnKind::Text)
