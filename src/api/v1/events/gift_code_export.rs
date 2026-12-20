@@ -41,7 +41,6 @@ const HEADER: &str = "code,name,group,recipient,status,redemptions,max_redemptio
 
 struct Cursor {
 	db: DatabaseConnection,
-	snapshot: Option<DatabaseTransaction>,
 	filter: CodeFilter,
 	now: DateTimeWithTimeZone,
 	after: i32,
@@ -65,7 +64,8 @@ fn export_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Streams every gift code matching the list filters as a CSV file, \
 			 oldest first, with who redeemed each first. It covers the codes \
-			 that existed when it started. Groups whose codes were still being \
+			 that existed when it started, each as it is when its row is \
+			 sent. Groups whose codes were still being \
 			 made then are left out, `X-Gift-Codes-Skipped` says how many \
 			 of those groups the filters would have included, and \
 			 asking for one by `group_id` fails. \
@@ -85,13 +85,7 @@ async fn export(
 	Query(filter): Query<CodeFilter>,
 ) -> Result<Response, EventError> {
 	let now = Utc::now().fixed_offset();
-	let snapshot = state
-		.database
-		.begin_with_config(
-			Some(IsolationLevel::RepeatableRead),
-			Some(AccessMode::ReadOnly),
-		)
-		.await?;
+	let snapshot = snapshot(&state.database).await?;
 	let group = match filter.group_id {
 		Some(id) => GiftCodeGroup::find_by_id(id).one(&snapshot).await?,
 		None => None,
@@ -119,6 +113,7 @@ async fn export(
 	} else {
 		skipped_groups(&snapshot, &filter, now, &generating).await?
 	};
+	snapshot.commit().await?;
 	let export_id = GiftCodeExport::insert(gift_code_export::ActiveModel {
 		id: ActiveValue::NotSet,
 		user_id: Set(match auth.0 {
@@ -146,7 +141,6 @@ async fn export(
 	let filename = format!("gift-codes-{name}-{}.csv", now.format("%Y-%m-%d"));
 	let cursor = Cursor {
 		db: state.database.clone(),
-		snapshot: Some(snapshot),
 		filter,
 		now,
 		after: 0,
@@ -169,6 +163,14 @@ async fn export(
 		Body::from_stream(try_unfold(cursor, next_chunk)),
 	)
 		.into_response())
+}
+
+async fn snapshot(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+	db.begin_with_config(
+		Some(IsolationLevel::RepeatableRead),
+		Some(AccessMode::ReadOnly),
+	)
+	.await
 }
 
 async fn skipped_groups(
@@ -231,20 +233,18 @@ fn exportable(cursor: &Cursor) -> Select<GiftCode> {
 }
 
 async fn next_chunk(mut cursor: Cursor) -> Result<Option<(Bytes, Cursor)>, DbErr> {
-	let Some(snapshot) = cursor.snapshot.as_ref() else {
-		return Ok(None);
-	};
+	// One per chunk: held across the download, it would pin a connection for as
+	// long as the client takes.
+	let snapshot = snapshot(&cursor.db).await?;
 	let codes = exportable(&cursor)
 		.filter(gift_code::Column::Id.gt(cursor.after))
 		.order_by_asc(gift_code::Column::Id)
 		.limit(EXPORT_CHUNK)
-		.all(snapshot)
+		.all(&snapshot)
 		.await?;
 	let Some(last) = codes.last() else {
+		snapshot.commit().await?;
 		if cursor.started {
-			if let Some(snapshot) = cursor.snapshot.take() {
-				snapshot.commit().await?;
-			}
 			GiftCodeExport::update_many()
 				.col_expr(
 					gift_code_export::Column::CompletedAt,
@@ -270,7 +270,7 @@ async fn next_chunk(mut cursor: Cursor) -> Result<Option<(Bytes, Cursor)>, DbErr
 		.collect();
 	cursor
 		.groups
-		.extend(groups_of(snapshot, missing.into_iter()).await?);
+		.extend(groups_of(&snapshot, missing.into_iter()).await?);
 
 	let chunk: Vec<i32> = codes.iter().map(|code| code.id).collect();
 	let first_redemptions: HashMap<i32, (gift_code_redemption::Model, Option<user::Model>)> =
@@ -280,11 +280,12 @@ async fn next_chunk(mut cursor: Cursor) -> Result<Option<(Bytes, Cursor)>, DbErr
 			.order_by_asc(gift_code_redemption::Column::GiftCodeId)
 			.order_by_asc(gift_code_redemption::Column::RedeemedAt)
 			.find_also_related(User)
-			.all(snapshot)
+			.all(&snapshot)
 			.await?
 			.into_iter()
 			.map(|(redemption, player)| (redemption.gift_code_id, (redemption, player)))
 			.collect();
+	snapshot.commit().await?;
 
 	let mut csv = String::new();
 	if !cursor.started {

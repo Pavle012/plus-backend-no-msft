@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::{
 	axum::{
 		ApiRouter,
@@ -11,10 +13,16 @@ use axum::{
 	http::StatusCode,
 };
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::sea_orm_active_enums::{GameLoader, SessionInviteStatus};
+use entities::{
+	game_sessions,
+	prelude::*,
+	sea_orm_active_enums::{GameLoader, SessionInviteStatus},
+	session_invites, user,
+};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, Set,
+	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+	sea_query::extension::postgres::PgFunc,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -354,50 +362,44 @@ async fn incoming(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<Json<Vec<SessionInvite>>, SessionError> {
-	use entities::{prelude::*, session_invites, user};
-
 	let rows = SessionInvites::find()
+		.find_also_related(GameSessions)
 		.filter(session_invites::Column::RecipientId.eq(player.id))
 		.filter(
 			session_invites::Column::Status
 				.is_in([SessionInviteStatus::Pending, SessionInviteStatus::Accepted]),
 		)
+		.filter(game_sessions::Column::ExpiresAt.gt(Utc::now()))
+		.order_by_asc(session_invites::Column::Id)
 		.all(&state.database)
 		.await?;
+	if rows.is_empty() {
+		return Ok(Json(Vec::new()));
+	}
 
-	let session_ids = rows.iter().map(|row| row.session_id).collect::<Vec<_>>();
-	let sessions = GameSessions::find()
-		.filter(entities::game_sessions::Column::Id.is_in(session_ids))
-		.filter(entities::game_sessions::Column::ExpiresAt.gt(Utc::now()))
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|session| (session.id, session))
-		.collect::<std::collections::HashMap<_, _>>();
-
-	let sender_ids = rows.iter().map(|row| row.sender_id).collect::<Vec<_>>();
+	let sender_ids = rows.iter().map(|(row, _)| row.sender_id).collect::<Vec<_>>();
 	let senders = User::find()
-		.filter(user::Column::Id.is_in(sender_ids))
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(sender_ids)))
 		.all(&state.database)
 		.await?
 		.into_iter()
 		.map(|user| (user.id, user))
-		.collect::<std::collections::HashMap<_, _>>();
+		.collect::<HashMap<_, _>>();
 
 	Ok(Json(
 		rows.into_iter()
-			.filter_map(|row| {
+			.filter_map(|(row, session)| {
 				let sender = senders.get(&row.sender_id)?;
-				let session = sessions.get(&row.session_id)?;
+				let session = session?;
 				Some(SessionInvite {
 					id: row.id,
 					session_id: row.session_id,
 					sender: sender.minecraft_uuid,
 					eos_product_user_id: sender.eos_product_user_id.clone(),
-					eos_session_id: session.eos_session_id.clone(),
+					eos_session_id: session.eos_session_id,
 					created_at: row.created_at,
-					status: row.status.clone(),
-					minecraft_version: session.minecraft_version.clone(),
+					status: row.status,
+					minecraft_version: session.minecraft_version,
 					loader: session.loader,
 				})
 			})

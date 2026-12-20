@@ -1,7 +1,9 @@
 use std::{
+	collections::HashMap,
 	fmt::Display,
 	hash::Hash,
 	net::{IpAddr, Ipv6Addr, SocketAddr},
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,11 +14,6 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use axum_client_ip::{ClientIp, Rejection};
-use moka::{
-	Entry,
-	future::Cache,
-	ops::compute::{CompResult, Op},
-};
 
 use crate::api::{
 	api_tokens::{ApiTokens, TOKEN_HEADER},
@@ -25,6 +22,7 @@ use crate::api::{
 
 /// The longest a repeat offender is locked out for.
 const MAX_PENALTY: Duration = Duration::from_secs(60 * 60);
+const MIN_PRUNE: usize = 1024;
 
 /// Routes that authenticate their caller themselves, such as signed webhooks.
 /// Only the requests they reject count against the caller's limit.
@@ -62,12 +60,40 @@ fn unix_now() -> u64 {
 		.as_secs()
 }
 
+#[derive(Debug, Default)]
+struct Usage {
+	/// Which window `hits` counts.
+	window: u64,
+	hits: u32,
+	penalty: Option<Penalty>,
+}
+
+impl Usage {
+	fn lockout(&self, now: u64) -> Option<Duration> {
+		let until = self.penalty?.until;
+		(now < until).then(|| Duration::from_secs(until - now))
+	}
+
+	/// A lockout is still held against its key for as long again.
+	fn matters(&self, window: u64, now: u64) -> bool {
+		self.window == window
+			|| self
+				.penalty
+				.is_some_and(|penalty| now < penalty.until + penalty.timeout)
+	}
+}
+
+#[derive(Debug)]
+struct Usages<K> {
+	keys: HashMap<K, Usage>,
+	prune_at: usize,
+}
+
 // TODO: Redis?
 #[derive(Debug, Clone)]
 pub(in crate::api) struct RateLimiter<K: LimitKey> {
 	name: &'static str,
-	hits: Cache<(K, u64), u32>,
-	penalties: Cache<K, Penalty>,
+	usages: Arc<Mutex<Usages<K>>>,
 	window: Duration,
 	limit: u32,
 	lockouts: LockoutLog,
@@ -88,10 +114,10 @@ impl<K: LimitKey> RateLimiter<K> {
 
 		RateLimiter {
 			name,
-			// Two windows, so the window being filled never evicts itself.
-			hits: Cache::builder().time_to_live(window * 2).build(),
-			// Long enough to still remember a lockout once it is forgiven.
-			penalties: Cache::builder().time_to_live(MAX_PENALTY * 2).build(),
+			usages: Arc::new(Mutex::new(Usages {
+				keys: HashMap::new(),
+				prune_at: MIN_PRUNE,
+			})),
 			window,
 			limit,
 			lockouts,
@@ -118,63 +144,54 @@ impl<K: LimitKey> RateLimiter<K> {
 		self.lockout_at(key, unix_now()).await
 	}
 
+	fn usages(&self) -> MutexGuard<'_, Usages<K>> {
+		self.usages.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
 	async fn lockout_at(&self, key: &K, now: u64) -> Option<Duration> {
-		let penalty = self.penalties.get(key).await?;
-		(now < penalty.until).then(|| Duration::from_secs(penalty.until - now))
+		self.usages().keys.get(key)?.lockout(now)
 	}
 
 	async fn check_at(&self, key: K, now: u64) -> Option<Duration> {
-		if let Some(wait) = self.lockout_at(&key, now).await {
-			return Some(wait);
-		}
+		let window = now / self.window.as_secs();
+		let penalty = {
+			let mut usages = self.usages();
+			// Amortized: the map has to double before it is scanned again.
+			if usages.keys.len() >= usages.prune_at {
+				usages.keys.retain(|_, usage| usage.matters(window, now));
+				usages.prune_at = (usages.keys.len() * 2).max(MIN_PRUNE);
+			}
 
-		let window = self.window.as_secs();
-		let hits = self
-			.hits
-			.entry((key.clone(), now / window))
-			.and_upsert_with(|entry| async move {
-				entry.map_or(1, |entry| entry.into_value().saturating_add(1))
-			})
-			.await
-			.into_value();
-		if hits <= self.limit {
-			return None;
-		}
+			let usage = usages.keys.entry(key.clone()).or_default();
+			if let Some(wait) = usage.lockout(now) {
+				return Some(wait);
+			}
+			if usage.window != window {
+				usage.window = window;
+				usage.hits = 0;
+			}
+			usage.hits = usage.hits.saturating_add(1);
+			if usage.hits <= self.limit {
+				return None;
+			}
 
-		let rest_of_window = window - now % window;
-		// Atomic, so a burst of concurrent hits doubles the lockout only once.
-		let result = self
-			.penalties
-			.entry(key.clone())
-			.and_compute_with(|entry| async move {
-				match entry.map(Entry::into_value) {
-					Some(penalty) if now < penalty.until => Op::Nop,
-					Some(penalty) if now < penalty.until + penalty.timeout => Op::Put(
-						Penalty::starting(now, rest_of_window.max(penalty.timeout * 2)),
-					),
-					_ => Op::Put(Penalty::starting(now, rest_of_window)),
+			let rest_of_window = (window + 1) * self.window.as_secs() - now;
+			let timeout = match usage.penalty {
+				Some(penalty) if now < penalty.until + penalty.timeout => {
+					rest_of_window.max(penalty.timeout * 2)
 				}
-			})
-			.await;
-
-		let penalty = match result {
-			CompResult::Inserted(entry) | CompResult::ReplacedWith(entry) => {
-				let penalty = entry.into_value();
-				self.lockouts.record(Lockout {
-					limiter: self.name,
-					key: key.to_string(),
-					timeout: Duration::from_secs(penalty.timeout),
-					limit: self.limit,
-					window: self.window,
-				});
-				penalty
-			}
-			CompResult::Unchanged(entry) | CompResult::Removed(entry) => {
-				entry.into_value()
-			}
-			CompResult::StillNone(_) => Penalty::starting(now, rest_of_window),
+				_ => rest_of_window,
+			};
+			*usage.penalty.insert(Penalty::starting(now, timeout))
 		};
 
+		self.lockouts.record(Lockout {
+			limiter: self.name,
+			key: key.to_string(),
+			timeout: Duration::from_secs(penalty.timeout),
+			limit: self.limit,
+			window: self.window,
+		});
 		Some(Duration::from_secs(penalty.until - now))
 	}
 }
@@ -374,6 +391,23 @@ mod tests {
 
 		// Other keys are untouched.
 		assert!(limiter.check_at("b", 900).await.is_none());
+	}
+
+	#[tokio::test]
+	async fn only_keys_without_a_bearing_on_later_hits_are_forgotten() {
+		let limiter =
+			RateLimiter::new("test", 1, Duration::from_secs(60), LockoutLog::default());
+		for now in [0, 0] {
+			limiter.check_at("offender".to_owned(), now).await;
+		}
+		for key in 1..super::MIN_PRUNE {
+			limiter.check_at(key.to_string(), 0).await;
+		}
+		assert!(limiter.check_at("new".to_owned(), 60).await.is_none());
+		assert_eq!(limiter.usages().keys.len(), 2);
+		assert!(limiter.check_at("offender".to_owned(), 60).await.is_none());
+		let repeated = limiter.check_at("offender".to_owned(), 60).await;
+		assert_eq!(repeated, Some(Duration::from_secs(120)));
 	}
 
 	#[tokio::test]

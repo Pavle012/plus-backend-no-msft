@@ -44,7 +44,7 @@ use uuid::Uuid;
 
 use self::{
 	kinds::EventConfig,
-	requirements::{Progress, progress},
+	requirements::{Measured, Progress, progress},
 	rewards::{Granted, Reward, deliver, grant},
 };
 use crate::api::{
@@ -413,7 +413,7 @@ async fn active(
 		.map(|claim| Ok(((claim.event_id, claim.slot), from_value(claim.granted)?)))
 		.collect::<Result<_, EventError>>()?;
 
-	let mut lifetime = HashMap::new();
+	let mut measured = Measured::new();
 	let mut views = Vec::with_capacity(events.len());
 	for event in events {
 		let config: EventConfig = from_value(event.config)?;
@@ -433,7 +433,7 @@ async fn active(
 					player.id,
 					slot.requirements,
 					window,
-					&mut lifetime,
+					&mut measured,
 				)
 				.await?,
 				slot: slot.key,
@@ -487,7 +487,7 @@ async fn claim(
 	}
 	let window = Some((slot.opens_at, now));
 	let progress =
-		progress(&state.database, player.id, slot.requirements, window, &mut HashMap::new()).await?;
+		progress(&state.database, player.id, slot.requirements, window, &mut Measured::new()).await?;
 	if !progress.iter().all(|requirement| requirement.met) {
 		return Err(EventError::RequirementsNotMet);
 	}

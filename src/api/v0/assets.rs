@@ -1,3 +1,5 @@
+use std::{sync::LazyLock, time::Duration};
+
 use aide::{
 	OperationIo,
 	axum::{
@@ -12,6 +14,8 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, Redirect},
 };
+use entities::prelude::*;
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::EntityTrait;
 use serde::{Deserialize, Serialize};
@@ -20,6 +24,14 @@ use crate::api::{
 	ApiState, permissions::{Require, perm}, state::AssetCacheError,
 	v0::cosmetics::CachedAssetInfo,
 };
+
+/// API uploads always get a new asset id, so only an edit made outside it goes stale.
+static ASSET_URLS: LazyLock<Cache<i32, String>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(10_000)
+		.time_to_live(Duration::from_secs(5 * 60))
+		.build()
+});
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
@@ -87,15 +99,19 @@ pub struct RefreshAllResponse {
 
 /// Resolve the direct url for the asset with the given id.
 async fn resolve_url(state: &ApiState, id: i32) -> Result<String, AssetError> {
-	use entities::prelude::*;
+	if let Some(url) = ASSET_URLS.get(&id).await {
+		return Ok(url);
+	}
 
 	let asset = Asset::find_by_id(id)
 		.one(&state.database)
 		.await?
 		.ok_or(AssetError::NotFound)?;
 
-	CachedAssetInfo::asset_url(Some(&asset), &state.s3_public_url)
-		.ok_or(AssetError::NotFound)
+	let url = CachedAssetInfo::asset_url(Some(&asset), &state.s3_public_url)
+		.ok_or(AssetError::NotFound)?;
+	ASSET_URLS.insert(id, url.clone()).await;
+	Ok(url)
 }
 
 fn redirect_doc(op: TransformOperation) -> TransformOperation {
@@ -188,6 +204,7 @@ async fn refresh_all_endpoint(
 	State(state): State<ApiState>,
 	_auth: Require<{ perm::MANAGE_COSMETICS }>,
 ) -> Result<Json<RefreshAllResponse>, AssetError> {
+	ASSET_URLS.invalidate_all();
 	let refresh = state.refresh_asset_cache().await?;
 
 	tracing::info!(
@@ -210,6 +227,7 @@ async fn refresh_one_endpoint(
 	_auth: Require<{ perm::MANAGE_COSMETICS }>,
 	Path(AssetPath { id }): Path<AssetPath>,
 ) -> Result<Json<CachedAssetInfo>, AssetError> {
+	ASSET_URLS.invalidate(&id).await;
 	state
 		.refresh_asset(id)
 		.await?

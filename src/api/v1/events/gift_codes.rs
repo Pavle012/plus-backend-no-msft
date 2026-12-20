@@ -17,10 +17,10 @@ use entities::{gift_code, gift_code_group, gift_code_redemption, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait,
-	JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+	JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 	RelationTrait, Select, Set, SqlErr,
 	prelude::{DateTimeWithTimeZone, Expr, Json as JsonValue},
-	sea_query::{Func, NullOrdering, SelectStatement, extension::postgres::PgExpr as _},
+	sea_query::{Func, NullOrdering, extension::postgres::PgExpr as _},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_value, to_value};
@@ -642,13 +642,6 @@ fn sorted(query: Select<GiftCode>, sort: CodeSort) -> Select<GiftCode> {
 			.order_by_desc(gift_code::Column::Id),
 		CodeSort::Code => query.order_by_asc(gift_code::Column::Code),
 	}
-}
-
-fn ids_of(select: Select<GiftCode>) -> SelectStatement {
-	select
-		.select_only()
-		.column(gift_code::Column::Id)
-		.into_query()
 }
 
 fn status_condition(status: CodeStatus, now: DateTimeWithTimeZone) -> Condition {

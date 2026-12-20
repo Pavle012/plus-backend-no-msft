@@ -480,13 +480,20 @@ async fn summarize(
 			.flat_map(|row| row.reporter_id.into_iter().chain(row.target_id)),
 	)
 	.await?;
+	let message_counts: HashMap<i32, i64> = ReportMessages::find()
+		.filter(report_messages::Column::ReportId.is_in(rows.iter().map(|row| row.id)))
+		.filter(report_messages::Column::IsContext.eq(false))
+		.select_only()
+		.column(report_messages::Column::ReportId)
+		.column_as(report_messages::Column::Id.count(), "messages")
+		.group_by(report_messages::Column::ReportId)
+		.into_tuple::<(i32, i64)>()
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.collect();
 	let mut summaries = Vec::with_capacity(rows.len());
 	for row in rows {
-		let message_count = ReportMessages::find()
-			.filter(report_messages::Column::ReportId.eq(row.id))
-			.filter(report_messages::Column::IsContext.eq(false))
-			.count(&state.database)
-			.await?;
 		summaries.push(ReportSummary {
 			id: row.id,
 			reporter: row.reporter_id.and_then(|id| users.get(&id).copied()),
@@ -501,7 +508,9 @@ async fn summarize(
 			lfg_card_id: row.lfg_card_id,
 			reason: row.reason,
 			note: row.note,
-			message_count,
+			message_count: message_counts
+				.get(&row.id)
+				.map_or(0, |count| count.unsigned_abs()),
 			created_at: row.created_at,
 		});
 	}

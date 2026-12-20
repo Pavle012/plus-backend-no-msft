@@ -24,7 +24,8 @@ use sea_orm::{
 	FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
 	RelationTrait, Select, Value,
 	sea_query::{
-		self, Alias, Asterisk, Expr, Func, SimpleExpr, extension::postgres::PgExpr,
+		self, Alias, Asterisk, Expr, Func, SimpleExpr,
+		extension::postgres::{PgExpr, PgFunc},
 	},
 };
 use serde::{Deserialize, Serialize};
@@ -350,10 +351,10 @@ async fn load_members(
 	if !page.is_empty() {
 		let mut belongs = Condition::any();
 		if !group_ids.is_empty() {
-			belongs = belongs.add(cosmetic::Column::GroupId.is_in(group_ids.clone()));
+			belongs = belongs.add(cosmetic::Column::GroupId.into_expr().eq(PgFunc::any(group_ids.clone())));
 		}
 		if !solo_ids.is_empty() {
-			belongs = belongs.add(cosmetic::Column::Id.is_in(solo_ids));
+			belongs = belongs.add(cosmetic::Column::Id.into_expr().eq(PgFunc::any(solo_ids)));
 		}
 
 		let cosmetics = Cosmetic::find()
@@ -378,7 +379,7 @@ async fn load_members(
 		HashMap::new()
 	} else {
 		CosmeticGroup::find()
-			.filter(cosmetic_group::Column::Id.is_in(group_ids))
+			.filter(cosmetic_group::Column::Id.into_expr().eq(PgFunc::any(group_ids)))
 			.all(db)
 			.await?
 			.into_iter()
@@ -509,7 +510,7 @@ async fn endpoint(
 	let sold: HashSet<i32> = Cosmetic::find()
 		.select_only()
 		.column(cosmetic::Column::Id)
-		.filter(cosmetic::Column::Id.is_in(representatives.iter().map(|c| c.id)))
+		.filter(cosmetic::Column::Id.into_expr().eq(PgFunc::any(representative_ids)))
 		.filter(super::is_sold())
 		.into_tuple()
 		.all(&state.database)

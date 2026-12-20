@@ -15,12 +15,15 @@ use std::{collections::BTreeMap, sync::LazyLock};
 use chrono::{Duration, Utc};
 use regex::Regex;
 use entities::{perf_pack, perf_profile, perf_report, prelude::*};
+use s3::error::S3Error;
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait as _, ConnectionTrait as _, EntityTrait, PaginatorTrait as _, QueryFilter as _,
 	Set, Statement, TransactionTrait as _, sea_query::OnConflict,
 };
 use serde::Deserialize;
+use tokio::task::JoinError;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{
@@ -53,7 +56,9 @@ pub enum PerfError {
 	#[error("Invalid performance report: {0}")]
 	Invalid(&'static str),
 	#[error("Unable to store profile: {0}")]
-	Storage(#[from] s3::error::S3Error),
+	Storage(#[from] S3Error),
+	#[error("Unable to store profile: {0}")]
+	Upload(#[from] JoinError),
 	#[error("A profile was already uploaded in the last 24 hours")]
 	TooSoon,
 	#[error("Profile storage is not configured")]
@@ -63,7 +68,7 @@ pub enum PerfError {
 impl IntoResponse for PerfError {
 	fn into_response(self) -> axum::response::Response {
 		let status = match self {
-			Self::Database(_) | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+			Self::Database(_) | Self::Storage(_) | Self::Upload(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			Self::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
 			Self::TooSoon => StatusCode::TOO_MANY_REQUESTS,
 			Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -372,8 +377,10 @@ async fn profile_endpoint(
 	if client != ClientKind::Game || !state.settings.get().perf.profiles_enabled {
 		return Ok(NoContent);
 	}
-	let storage = state.oneclient_sync.as_ref().ok_or(PerfError::Unavailable)?;
-	let profile = validate_profile(query, player.id, Uuid::now_v7(), body.len())?;
+	let storage = state.oneclient_sync.clone().ok_or(PerfError::Unavailable)?;
+	let id = Uuid::now_v7();
+	let profile = validate_profile(query, player.id, id, body.len())?;
+	let key = profile.s3_key.as_ref().clone();
 
 	let txn = state.database.begin().await?;
 	txn.execute(Statement::from_sql_and_values(
@@ -392,12 +399,23 @@ async fn profile_endpoint(
 		return Err(PerfError::TooSoon);
 	}
 
-	storage
-		.bucket()
-		.put_object_with_content_type(profile.s3_key.as_ref(), &body, "application/octet-stream")
-		.await?;
 	PerfProfile::insert(profile).exec_without_returning(&txn).await?;
 	txn.commit().await?;
+
+	// Spawned so a client hanging up mid-upload can't leave the row behind.
+	tokio::spawn(async move {
+		let uploaded = storage
+			.bucket()
+			.put_object_with_content_type(&key, &body, "application/octet-stream")
+			.await;
+		if uploaded.is_err()
+			&& let Err(error) = PerfProfile::delete_by_id(id).exec(&state.database).await
+		{
+			warn!(%id, "Unable to delete the row of a failed profile upload: {error}");
+		}
+		uploaded
+	})
+	.await??;
 
 	Ok(NoContent)
 }

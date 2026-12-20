@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::{
 	axum::{
 		ApiRouter,
@@ -27,11 +29,13 @@ use crate::api::{
 	},
 };
 
+/// Counting stops at 1000 a group, as a group nobody reads would otherwise cost
+/// more with every message.
 const UNREAD_FROM: &str = "FROM group_members gm \
 	 LEFT JOIN group_message_reads r ON r.group_id = gm.group_id AND r.user_id = gm.user_id \
-	 LEFT JOIN group_messages m ON m.group_id = gm.group_id AND m.deleted_at IS NULL \
-	 AND m.sender_id <> gm.user_id AND m.sent_at >= gm.joined_at \
-	 AND (r.last_read_message_id IS NULL OR m.id > r.last_read_message_id)";
+	 LEFT JOIN LATERAL (SELECT m.id FROM group_messages m WHERE m.group_id = gm.group_id \
+	 AND m.deleted_at IS NULL AND m.sender_id <> gm.user_id AND m.sent_at >= gm.joined_at \
+	 AND m.id > COALESCE(r.last_read_message_id, 0) ORDER BY m.id DESC LIMIT 1000) m ON true";
 
 const MUTED: &str = "gm.muted_until > now()";
 
@@ -96,37 +100,48 @@ async fn counts_for(
 	.await
 }
 
-pub(crate) async fn unread_in(
+pub(super) async fn unread_in(
 	db: &impl ConnectionTrait,
-	group_id: i32,
+	group_ids: Vec<i32>,
 	user_id: i32,
-) -> Result<u64, DbErr> {
+) -> Result<HashMap<i32, u64>, DbErr> {
 	Ok(
 		GroupCount::find_by_statement(Statement::from_sql_and_values(
 			db.get_database_backend(),
 			format!(
 				"SELECT gm.group_id, COUNT(m.id) AS unread, COALESCE(bool_or({MUTED}), false) \
-				 AS muted {UNREAD_FROM} WHERE gm.user_id = $1 AND gm.group_id = $2 GROUP BY \
-				 gm.group_id"
+				 AS muted {UNREAD_FROM} WHERE gm.user_id = $1 AND gm.group_id = ANY($2) GROUP \
+				 BY gm.group_id"
 			),
-			[user_id.into(), group_id.into()],
+			[user_id.into(), group_ids.into()],
 		))
-		.one(db)
+		.all(db)
 		.await?
-		.map_or(0, |row| count(row.unread)),
+		.into_iter()
+		.map(|row| (row.group_id, count(row.unread)))
+		.collect(),
 	)
 }
 
-async fn push_group(state: &ApiState, group_id: i32) -> Result<(), DbErr> {
+async fn push_group(
+	state: &ApiState,
+	group_id: i32,
+	members: Option<Vec<Uuid>>,
+) -> Result<(), DbErr> {
 	let db = &state.database;
-	let mut locked = GroupMembers::find()
-		.filter(group_members::Column::GroupId.eq(group_id))
-		.inner_join(User)
-		.select_only()
-		.column(user::Column::MinecraftUuid)
-		.into_tuple::<Uuid>()
-		.all(db)
-		.await?;
+	let mut locked = match members {
+		Some(members) => members,
+		None => {
+			GroupMembers::find()
+				.filter(group_members::Column::GroupId.eq(group_id))
+				.inner_join(User)
+				.select_only()
+				.column(user::Column::MinecraftUuid)
+				.into_tuple::<Uuid>()
+				.all(db)
+				.await?
+		}
+	};
 	// Counting reads every unread message a member has, so only do it for those
 	// who will be told.
 	state.realtime.retain_listening(&mut locked).await;
@@ -176,9 +191,17 @@ async fn push_group(state: &ApiState, group_id: i32) -> Result<(), DbErr> {
 }
 
 pub(crate) fn push_for_group(state: &ApiState, group_id: i32) {
+	spawn_push(state, group_id, None);
+}
+
+pub(super) fn push_for_members(state: &ApiState, group_id: i32, members: Vec<Uuid>) {
+	spawn_push(state, group_id, Some(members));
+}
+
+fn spawn_push(state: &ApiState, group_id: i32, members: Option<Vec<Uuid>>) {
 	let state = state.clone();
 	tokio::spawn(async move {
-		if let Err(error) = push_group(&state, group_id).await {
+		if let Err(error) = push_group(&state, group_id, members).await {
 			warn!("Unable to push unread counts for group {group_id}: {error}");
 		}
 	});

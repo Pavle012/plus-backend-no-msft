@@ -3,6 +3,7 @@
 
 use std::{
 	fmt::Write as _,
+	fs,
 	net::SocketAddr,
 	sync::atomic::{AtomicI64, Ordering},
 };
@@ -104,15 +105,17 @@ async fn render(State(state): State<ApiState>) -> String {
 		);
 	}
 
-	if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
-		gauge(
-			"process_open_fds",
-			"Open file descriptors.",
-			fds.count() as f64,
-		);
+	// Linux 6.2 and later report the count as the size; older kernels report 0.
+	let fds = fs::metadata("/proc/self/fd")
+		.map(|fds| fds.len() as f64)
+		.ok()
+		.filter(|&count| count > 0.0)
+		.or_else(|| Some(fs::read_dir("/proc/self/fd").ok()?.count() as f64));
+	if let Some(fds) = fds {
+		gauge("process_open_fds", "Open file descriptors.", fds);
 	}
 	// ponytail: assumes 4 KiB pages, true on the x86_64 hosts we run on
-	if let Some(pages) = std::fs::read_to_string("/proc/self/statm")
+	if let Some(pages) = fs::read_to_string("/proc/self/statm")
 		.ok()
 		.and_then(|statm| statm.split_whitespace().nth(1)?.parse::<f64>().ok())
 	{

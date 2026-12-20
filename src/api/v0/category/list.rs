@@ -1,3 +1,5 @@
+use std::{sync::LazyLock, time::Duration};
+
 use aide::{
 	OperationIo,
 	axum::{ApiRouter, routing::get_with},
@@ -6,6 +8,7 @@ use aide::{
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use chrono::{DateTime, FixedOffset};
 use entities::sea_orm_active_enums::TagType;
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
@@ -30,7 +33,7 @@ impl IntoResponse for ListError {
 }
 
 /// A single tag that may be applied to cosmetics.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 struct TagInfo {
 	id: i32,
 	name: String,
@@ -53,7 +56,14 @@ impl TagInfo {
 	}
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+pub(in crate::api::v0) static CATEGORIES: LazyLock<Cache<(), ListResponse>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(1)
+		.time_to_live(Duration::from_secs(60))
+		.build()
+});
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ListResponse {
 	tags: Vec<TagInfo>,
 }
@@ -75,6 +85,10 @@ async fn endpoint(
 ) -> Result<Json<ListResponse>, ListError> {
 	use entities::prelude::*;
 
+	if let Some(response) = CATEGORIES.get(&()).await {
+		return Ok(Json(response));
+	}
+
 	let tags = Tags::find()
 		.filter(entities::tags::Column::TagType.eq(TagType::Category))
 		.all(&state.database)
@@ -83,5 +97,7 @@ async fn endpoint(
 		.map(TagInfo::from_tag)
 		.collect();
 
-	Ok(Json(ListResponse { tags }))
+	let response = ListResponse { tags };
+	CATEGORIES.insert((), response.clone()).await;
+	Ok(Json(response))
 }

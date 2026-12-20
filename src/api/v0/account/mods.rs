@@ -11,6 +11,7 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, NoContent},
 };
+use chrono::{DateTime, Utc};
 use entities::{player_mod, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{
@@ -80,6 +81,21 @@ pub(in crate::api) fn valid_version(version: &str) -> bool {
 			.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
 }
 
+fn already_stored(
+	stored: Vec<player_mod::Model>,
+	reported: &BTreeMap<String, String>,
+	now: DateTime<Utc>,
+) -> bool {
+	stored
+		.iter()
+		.all(|row| row.reported_at.to_utc().date_naive() == now.date_naive())
+		&& stored
+			.into_iter()
+			.map(|row| (row.mod_id, row.version))
+			.collect::<BTreeMap<_, _>>()
+			== *reported
+}
+
 #[tracing::instrument(level = "debug", skip(state, body))]
 async fn endpoint(
 	State(state): State<ApiState>,
@@ -91,11 +107,23 @@ async fn endpoint(
 		return Ok(NoContent);
 	}
 
-	let rows: Vec<_> = body
+	let mods: BTreeMap<_, _> = body
 		.mods
 		.into_iter()
 		.filter(|(id, version)| valid_mod_id(id) && valid_version(version))
 		.take(MAX_MODS)
+		.collect();
+
+	let stored = PlayerMod::find()
+		.filter(player_mod::Column::PlayerId.eq(player.id))
+		.all(&state.database)
+		.await?;
+	if already_stored(stored, &mods, Utc::now()) {
+		return Ok(NoContent);
+	}
+
+	let rows: Vec<_> = mods
+		.into_iter()
 		.map(|(mod_id, version)| player_mod::ActiveModel {
 			player_id: Set(player.id),
 			mod_id: Set(mod_id),
@@ -120,7 +148,34 @@ async fn endpoint(
 
 #[cfg(test)]
 mod tests {
-	use super::{valid_mod_id, valid_version};
+	use std::collections::BTreeMap;
+
+	use chrono::{DateTime, Duration, Utc};
+	use entities::player_mod;
+
+	use super::{already_stored, valid_mod_id, valid_version};
+
+	#[test]
+	fn only_an_identical_report_from_today_is_skipped() {
+		let now = "2026-12-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+		let row = |id: &str, version: &str, hours| player_mod::Model {
+			player_id: 1,
+			mod_id: id.to_owned(),
+			version: version.to_owned(),
+			reported_at: (now - Duration::hours(hours)).fixed_offset(),
+		};
+		let reported = BTreeMap::from([
+			("a".to_owned(), "1".to_owned()),
+			("b".to_owned(), "2".to_owned()),
+		]);
+
+		assert!(already_stored(vec![row("b", "2", 1), row("a", "1", 1)], &reported, now));
+		assert!(!already_stored(vec![row("a", "1", 1), row("b", "2", 13)], &reported, now));
+		assert!(!already_stored(vec![row("a", "1", 1), row("b", "3", 1)], &reported, now));
+		assert!(!already_stored(vec![row("a", "1", 1)], &reported, now));
+		assert!(!already_stored(vec![], &reported, now));
+		assert!(already_stored(vec![], &BTreeMap::new(), now));
+	}
 
 	#[test]
 	fn mod_ids_follow_fabric_rules() {

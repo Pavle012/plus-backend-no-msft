@@ -6,7 +6,7 @@ pub(crate) mod unread;
 
 pub(crate) use create::get_or_create_dm_group;
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use aide::{OperationInput, OperationIo, axum::ApiRouter};
 use axum::{
@@ -15,12 +15,17 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use entities::{
-	groups,
+	dm_delegates, group_members, groups,
+	prelude::*,
+	role,
 	sea_orm_active_enums::{GroupAddsFrom, GroupKind, ImpersonationMode},
-	user,
+	user, user_role,
 };
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+	ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
+	sea_query::extension::postgres::PgFunc,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -445,26 +450,58 @@ pub(super) async fn require_membership(
 		.ok_or(GroupError::NotAMember)
 }
 
-pub(super) async fn member_and_delegate_ids(
-	state: &ApiState,
+pub(super) async fn load_members(
+	db: &impl ConnectionTrait,
 	group_id: i32,
-) -> Result<Vec<i32>, sea_orm::DbErr> {
-	use entities::{dm_delegates, prelude::*};
+) -> Result<Vec<user::Model>, DbErr> {
+	Ok(GroupMembers::find()
+		.filter(group_members::Column::GroupId.eq(group_id))
+		.find_also_related(User)
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|(_, user)| user)
+		.collect())
+}
 
-	let mut ids = member_ids(state, group_id).await?;
+/// Delegates of `members` who aren't members themselves.
+pub(super) async fn outside_delegates(
+	db: &impl ConnectionTrait,
+	members: &[user::Model],
+) -> Result<Vec<user::Model>, DbErr> {
+	let member_ids = members.iter().map(|member| member.id).collect::<Vec<_>>();
 	let delegates = DmDelegates::find()
-		.filter(dm_delegates::Column::OwnerId.is_in(ids.clone()))
-		.all(&state.database)
-		.await?;
-	// Delegates who lost the permission no longer hear their delegators' chats.
-	for row in delegates {
-		if holds_delegate_permission(state, row.delegate_id).await? {
-			ids.push(row.delegate_id);
-		}
+		.select_only()
+		.column(dm_delegates::Column::DelegateId)
+		.filter(dm_delegates::Column::OwnerId.into_expr().eq(PgFunc::any(member_ids.clone())))
+		.into_tuple::<i32>()
+		.all(db)
+		.await?
+		.into_iter()
+		.filter(|id| !member_ids.contains(id))
+		.collect::<Vec<_>>();
+	if delegates.is_empty() {
+		return Ok(Vec::new());
 	}
-	ids.sort_unstable();
-	ids.dedup();
-	Ok(ids)
+	let mut roles: HashMap<i32, Vec<role::Model>> = HashMap::new();
+	for (link, role) in UserRole::find()
+		.filter(user_role::Column::UserId.into_expr().eq(PgFunc::any(delegates)))
+		.find_also_related(Role)
+		.all(db)
+		.await?
+	{
+		roles.entry(link.user_id).or_default().extend(role);
+	}
+	// Delegates who lost the permission no longer hear their delegators' chats.
+	let allowed = roles
+		.into_iter()
+		.filter(|(_, roles)| permissions::has(permissions::union(roles), perm::ACT_AS_DELEGATE))
+		.map(|(id, _)| id)
+		.collect::<Vec<_>>();
+	User::find()
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(allowed)))
+		.all(db)
+		.await
 }
 
 pub(super) async fn member_ids(
@@ -522,46 +559,38 @@ pub(super) async fn try_consume_special_chat_cooldown(
 
 pub(super) async fn special_chat_cooldown_target(
 	state: &ApiState,
-	group: &entities::groups::Model,
+	group: &groups::Model,
 	sender_id: i32,
-) -> Result<Option<i32>, sea_orm::DbErr> {
-	use entities::prelude::*;
+) -> Result<Option<i32>, DbErr> {
+	let members = load_members(&state.database, group.id).await?;
+	Ok(cooldown_target(&state.special_chat_targets, group, &members, sender_id))
+}
 
-	if group.kind != GroupKind::Group || group.owner_id.is_some() || group.name.is_some()
-	{
-		return Ok(None);
+/// The Special Chat account `sender_id`'s messages are limited towards, if any.
+fn cooldown_target(
+	targets: &[Uuid],
+	group: &groups::Model,
+	members: &[user::Model],
+	sender_id: i32,
+) -> Option<i32> {
+	let accounts = members
+		.iter()
+		.filter(|member| targets.contains(&member.minecraft_uuid))
+		.map(|member| member.id);
+	if !is_special(group) || accounts.clone().any(|id| id == sender_id) {
+		return None;
 	}
-
-	let Some(sender) = User::find_by_id(sender_id).one(&state.database).await? else {
-		return Ok(None);
-	};
-	if state.special_chat_targets.contains(&sender.minecraft_uuid) {
-		return Ok(None);
-	}
-
-	let mut target_ids = Vec::new();
-	for member_id in member_ids(state, group.id).await? {
-		if member_id == sender_id {
-			continue;
-		}
-		let Some(member) = User::find_by_id(member_id).one(&state.database).await? else {
-			continue;
-		};
-		if state.special_chat_targets.contains(&member.minecraft_uuid) {
-			target_ids.push(member.id);
-		}
-	}
-
-	Ok(target_ids.into_iter().min())
+	accounts.min()
 }
 
 pub(super) async fn enforce_special_chat_cooldown(
 	state: &ApiState,
-	group: &entities::groups::Model,
+	group: &groups::Model,
+	members: &[user::Model],
 	sender_id: i32,
 ) -> Result<(), GroupError> {
 	let Some(cooldown_target_id) =
-		special_chat_cooldown_target(state, group, sender_id).await?
+		cooldown_target(&state.special_chat_targets, group, members, sender_id)
 	else {
 		return Ok(());
 	};

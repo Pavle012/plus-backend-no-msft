@@ -1,7 +1,10 @@
 use aide::{axum::routing::post_with, transform::TransformOperation};
 use axum::{Json, extract::State};
+use entities::{prelude::*, user};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+	ColumnTrait, EntityTrait, QueryFilter, sea_query::extension::postgres::PgFunc,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -54,12 +57,10 @@ async fn endpoint(
 	AuthenticatedPlayer(_player): AuthenticatedPlayer,
 	Json(mut body): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, PlayerError> {
-	use entities::{prelude::*, user};
-
 	body.ids.truncate(MAX_IDS);
 
 	let rows = User::find()
-		.filter(user::Column::MinecraftUuid.is_in(body.ids))
+		.filter(user::Column::MinecraftUuid.into_expr().eq(PgFunc::any(body.ids)))
 		.all(&state.database)
 		.await?;
 

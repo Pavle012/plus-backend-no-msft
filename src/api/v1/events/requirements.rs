@@ -8,6 +8,7 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+	QuerySelect,
 	prelude::DateTimeWithTimeZone,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,13 @@ pub(super) struct Requirement {
 	measure: Measure,
 	target: u32,
 }
+
+/// Where the measured activity starts and ends.
+type Window = (DateTimeWithTimeZone, DateTimeWithTimeZone);
+
+/// What was already measured for a request's player. Lifetime measures have no
+/// window.
+pub(super) type Measured = HashMap<(Measure, Option<Window>), u32>;
 
 /// What a requirement counts. New kinds of requirement are new variants.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
@@ -78,7 +86,7 @@ impl Requirement {
 		&self,
 		db: &impl ConnectionTrait,
 		player_id: i32,
-		window: Option<(DateTimeWithTimeZone, DateTimeWithTimeZone)>,
+		window: Option<Window>,
 	) -> Result<Option<u32>, DbErr> {
 		let current = match (&self.measure, window) {
 			(Measure::Playtime, Some((from, to))) => {
@@ -90,13 +98,22 @@ impl Requirement {
 							.add(play_session::Column::EndedAt.gt(from))
 							.add(play_session::Column::LastHeartbeatAt.gt(from)),
 					)
+					.select_only()
+					.column(play_session::Column::StartedAt)
+					.column(play_session::Column::EndedAt)
+					.column(play_session::Column::LastHeartbeatAt)
+					.into_tuple::<(
+						DateTimeWithTimeZone,
+						Option<DateTimeWithTimeZone>,
+						DateTimeWithTimeZone,
+					)>()
 					.all(db)
 					.await?;
 				seconds(
 					sessions
 						.into_iter()
-						.map(|session| {
-							(session.started_at, session.ended_at.unwrap_or(session.last_heartbeat_at))
+						.map(|(started_at, ended_at, last_heartbeat_at)| {
+							(started_at, ended_at.unwrap_or(last_heartbeat_at))
 						})
 						.collect(),
 					from,
@@ -168,19 +185,21 @@ pub(super) async fn progress(
 	db: &impl ConnectionTrait,
 	player_id: i32,
 	requirements: &[Requirement],
-	window: Option<(DateTimeWithTimeZone, DateTimeWithTimeZone)>,
-	lifetime: &mut HashMap<Measure, u32>,
+	window: Option<Window>,
+	measured: &mut Measured,
 ) -> Result<Vec<Progress>, DbErr> {
 	let mut progress = Vec::with_capacity(requirements.len());
 	for requirement in requirements {
-		let current = match lifetime.get(&requirement.measure) {
+		let key = (
+			requirement.measure.clone(),
+			window.filter(|_| !requirement.measure.lifetime()),
+		);
+		let current = match measured.get(&key) {
 			Some(&current) => Some(current),
 			None => {
 				let current = requirement.current(db, player_id, window).await?;
-				if let Some(current) = current
-					&& requirement.measure.lifetime()
-				{
-					lifetime.insert(requirement.measure.clone(), current);
+				if let Some(current) = current {
+					measured.insert(key, current);
 				}
 				current
 			}

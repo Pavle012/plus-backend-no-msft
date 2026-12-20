@@ -10,6 +10,7 @@ use axum::{
 };
 use sea_orm::{ColumnTrait as _, EntityTrait, QueryFilter as _};
 
+use super::list::COLLECTIONS;
 use crate::api::{ApiState, permissions::{Require, perm}};
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -68,6 +69,7 @@ async fn endpoint(
 		.collect();
 
 	let result = Collections::delete_by_id(id).exec(&state.database).await?;
+	COLLECTIONS.invalidate(&()).await;
 
 	if result.rows_affected == 0 {
 		return Err(DeleteError::NotFound);

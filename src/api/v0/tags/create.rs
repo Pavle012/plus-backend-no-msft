@@ -10,7 +10,11 @@ use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, Set};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ApiState, permissions::{Require, perm}};
+use crate::api::{
+	ApiState,
+	permissions::{Require, perm},
+	v0::category::CATEGORIES,
+};
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum CreateError {
@@ -81,6 +85,7 @@ async fn endpoint(
 	}
 	.insert(&state.database)
 	.await?;
+	CATEGORIES.invalidate(&()).await;
 
 	Ok((
 		StatusCode::CREATED,

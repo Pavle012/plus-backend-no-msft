@@ -10,18 +10,20 @@ use axum::{
 	extract::{Path, Query, State},
 	http::StatusCode,
 };
-use std::time::Duration as StdDuration;
+use std::{collections::HashMap, time::Duration as StdDuration};
 
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entities::{
-	group_message_edits, group_messages, groups,
-	prelude::{GroupMessageEdits, GroupMessages},
+	group_message_edits, group_messages, groups, parties,
+	prelude::*,
 	sea_orm_active_enums::{GroupKind, MessageDeletedBy, SessionInviteStatus},
+	session_invites, user,
 };
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
 	QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+	sea_query::extension::postgres::PgFunc,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::interval;
@@ -34,9 +36,9 @@ use crate::api::{
 	message_privacy::{open, seal, seal_if_plain},
 	v0::account::{TokenAccess, TokenStaff},
 	v0::groups::{
-		ChatPlayer, GroupError, enforce_special_chat_cooldown, load_group, member_and_delegate_ids,
-		member_ids, require_membership,
-		unread::{mark_read_up_to, push_for_group},
+		ChatPlayer, GroupError, enforce_special_chat_cooldown, load_group, load_members,
+		outside_delegates, require_membership,
+		unread::{mark_read_up_to, push_for_group, push_for_members},
 	},
 	v0::social::{are_friends, is_blocked_either_way},
 	v0::websocket::{send_to_owner, structs::ClientBoundPacket},
@@ -53,8 +55,6 @@ async fn load_invite_info(
 	state: &ApiState,
 	session_invite_id: Option<i32>,
 ) -> Result<Option<SessionInviteInfo>, GroupError> {
-	use entities::prelude::*;
-
 	let Some(id) = session_invite_id else {
 		return Ok(None);
 	};
@@ -71,20 +71,16 @@ async fn load_invite_info(
 
 async fn require_not_blocked_by_members(
 	state: &ApiState,
-	group: &entities::groups::Model,
+	group: &groups::Model,
+	members: &[user::Model],
 	player_id: i32,
 ) -> Result<(), GroupError> {
 	if group.kind != GroupKind::Dm {
 		return Ok(());
 	}
 
-	let others = member_ids(state, group.id)
-		.await?
-		.into_iter()
-		.filter(|id| *id != player_id);
-
-	for other in others {
-		if is_blocked_either_way(state, player_id, other).await? {
+	for other in members.iter().filter(|member| member.id != player_id) {
+		if is_blocked_either_way(state, player_id, other.id).await? {
 			return Err(GroupError::Blocked);
 		}
 	}
@@ -95,29 +91,19 @@ async fn require_not_blocked_by_members(
 async fn require_dm_still_open(
 	state: &ApiState,
 	group: &groups::Model,
+	members: &[user::Model],
 	player_id: i32,
 ) -> Result<(), GroupError> {
-	use entities::prelude::*;
-
 	if group.kind != GroupKind::Dm {
 		return Ok(());
 	}
 
-	let Some(peer_id) = member_ids(state, group.id)
-		.await?
-		.into_iter()
-		.find(|id| *id != player_id)
-	else {
-		return Err(GroupError::AccountUnavailable);
-	};
-	let available = User::find_by_id(peer_id)
-		.one(&state.database)
-		.await?
-		.is_some_and(|peer| !peer.blacklisted);
-	if !available {
-		return Err(GroupError::AccountUnavailable);
-	}
-	if !are_friends(state, player_id, peer_id).await? {
+	let peer = members
+		.iter()
+		.find(|member| member.id != player_id)
+		.filter(|peer| !peer.blacklisted)
+		.ok_or(GroupError::AccountUnavailable)?;
+	if !are_friends(state, player_id, peer.id).await? {
 		return Err(GroupError::NoLongerFriends);
 	}
 
@@ -256,20 +242,24 @@ pub(crate) async fn notify_members(
 	exclude: Option<i32>,
 	make_packet: impl Fn() -> ClientBoundPacket,
 ) -> Result<(), sea_orm::DbErr> {
-	use entities::{prelude::*, user};
+	let members = load_members(&state.database, group_id).await?;
+	notify_loaded(state, &members, exclude, make_packet).await
+}
 
-	let ids = member_and_delegate_ids(state, group_id)
-		.await?
-		.into_iter()
-		.filter(|id| Some(*id) != exclude)
-		.collect::<Vec<_>>();
+/// [`notify_members`] for callers that already hold the group's members.
+async fn notify_loaded(
+	state: &ApiState,
+	members: &[user::Model],
+	exclude: Option<i32>,
+	make_packet: impl Fn() -> ClientBoundPacket,
+) -> Result<(), DbErr> {
+	let delegates = outside_delegates(&state.database, members).await?;
 
-	let recipients = User::find()
-		.filter(user::Column::Id.is_in(ids))
-		.all(&state.database)
-		.await?;
-
-	for recipient in recipients {
+	for recipient in members
+		.iter()
+		.chain(&delegates)
+		.filter(|recipient| Some(recipient.id) != exclude)
+	{
 		send_to_owner(state, recipient.minecraft_uuid, &make_packet).await;
 	}
 
@@ -310,15 +300,12 @@ async fn history(
 
 async fn load_history(
 	state: &ApiState,
-	player: &entities::user::Model,
+	player: &user::Model,
 	id: i32,
 	query: HistoryQuery,
 	include_deleted: bool,
 	staff_view: bool,
 ) -> Result<Vec<GroupMessage>, GroupError> {
-	use entities::{group_messages, prelude::*, user};
-	use sea_orm::QueryOrder;
-
 	require_membership(state, id, player.id).await?;
 
 	let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE).min(MAX_PAGE_SIZE);
@@ -339,12 +326,12 @@ async fn load_history(
 
 	let sender_ids = rows.iter().map(|row| row.sender_id).collect::<Vec<_>>();
 	let senders = User::find()
-		.filter(user::Column::Id.is_in(sender_ids))
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(sender_ids)))
 		.all(&state.database)
 		.await?
 		.into_iter()
 		.map(|user| (user.id, user.minecraft_uuid))
-		.collect::<std::collections::HashMap<_, _>>();
+		.collect::<HashMap<_, _>>();
 
 	let staff_ids = rows
 		.iter()
@@ -352,10 +339,10 @@ async fn load_history(
 		.filter(|_| staff_view)
 		.collect::<Vec<_>>();
 	let staff = if staff_ids.is_empty() {
-		std::collections::HashMap::new()
+		HashMap::new()
 	} else {
 		User::find()
-			.filter(user::Column::Id.is_in(staff_ids))
+			.filter(user::Column::Id.into_expr().eq(PgFunc::any(staff_ids)))
 			.all(&state.database)
 			.await?
 			.into_iter()
@@ -368,7 +355,7 @@ async fn load_history(
 					},
 				)
 			})
-			.collect::<std::collections::HashMap<_, _>>()
+			.collect::<HashMap<_, _>>()
 	};
 
 	let invite_ids = rows
@@ -376,10 +363,10 @@ async fn load_history(
 		.filter_map(|row| row.session_invite_id)
 		.collect::<Vec<_>>();
 	let invites = if invite_ids.is_empty() {
-		std::collections::HashMap::new()
+		HashMap::new()
 	} else {
 		SessionInvites::find()
-			.filter(entities::session_invites::Column::Id.is_in(invite_ids))
+			.filter(session_invites::Column::Id.into_expr().eq(PgFunc::any(invite_ids)))
 			.all(&state.database)
 			.await?
 			.into_iter()
@@ -393,7 +380,7 @@ async fn load_history(
 					},
 				)
 			})
-			.collect::<std::collections::HashMap<_, _>>()
+			.collect::<HashMap<_, _>>()
 	};
 
 	Ok(rows
@@ -427,21 +414,18 @@ async fn load_history(
 /// Persists a message and pushes it to every member and delegate except
 /// `sent_by_id` (or `sender` when sent directly).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn deliver(
+async fn deliver(
 	state: &ApiState,
-	group: &entities::groups::Model,
-	sender: &entities::user::Model,
+	group_id: i32,
+	members: &[user::Model],
+	sender: &user::Model,
 	sent_by_id: Option<i32>,
 	sent_by_token_id: Option<i32>,
 	exclude: Option<i32>,
 	impersonation_id: Option<Uuid>,
 	content: &str,
 	idempotency_key: Option<Uuid>,
-) -> Result<entities::group_messages::Model, sea_orm::DbErr> {
-	use entities::{group_messages, prelude::*};
-
-	let group_id = group.id;
-	let txn = state.database.begin().await?;
+) -> Result<group_messages::Model, sea_orm::DbErr> {
 	let mut message = GroupMessages::insert(group_messages::ActiveModel {
 		group_id: Set(group_id),
 		sender_id: Set(sender.id),
@@ -455,13 +439,16 @@ pub(crate) async fn deliver(
 		impersonation_id: Set(impersonation_id),
 		..Default::default()
 	})
-	.exec_with_returning(&txn)
+	.exec_with_returning(&state.database)
 	.await?;
-	txn.commit().await?;
 	message.content = content.to_owned();
-	push_for_group(state, group_id);
+	push_for_members(
+		state,
+		group_id,
+		members.iter().map(|member| member.minecraft_uuid).collect(),
+	);
 
-	notify_members(state, group_id, exclude, || {
+	notify_loaded(state, members, exclude, || {
 		ClientBoundPacket::GroupMessageReceived {
 			group_id,
 			message_id: message.id,
@@ -490,8 +477,6 @@ async fn send(
 	Path(id): Path<i32>,
 	Json(body): Json<SendMessageRequest>,
 ) -> Result<(StatusCode, Json<GroupMessage>), GroupError> {
-	use entities::{group_messages, prelude::*};
-
 	if let Some(staff) = staff {
 		let via = match staff {
 			Actor::Player(_) => Via::Panel,
@@ -505,10 +490,13 @@ async fn send(
 		Some(Actor::Token(id)) => (None, Some(id)),
 		None => (None, None),
 	};
-	require_membership(&state, id, player.id).await?;
+	let members = load_members(&state.database, id).await?;
+	if !members.iter().any(|member| member.id == player.id) {
+		return Err(GroupError::NotAMember);
+	}
 	let group = load_group(&state, id).await?;
-	require_dm_still_open(&state, &group, player.id).await?;
-	require_not_blocked_by_members(&state, &group, player.id).await?;
+	require_dm_still_open(&state, &group, &members, player.id).await?;
+	require_not_blocked_by_members(&state, &group, &members, player.id).await?;
 
 	let content = body.content.trim();
 	let max = state.settings.get().chat.max_message_length;
@@ -548,11 +536,12 @@ async fn send(
 		return Err(GroupError::TooManyMessages);
 	}
 
-	enforce_special_chat_cooldown(&state, &group, player.id).await?;
+	enforce_special_chat_cooldown(&state, &group, &members, player.id).await?;
 
 	let message = deliver(
 		&state,
-		&group,
+		id,
+		&members,
 		&player,
 		staff_user.or((actual_id != player.id).then_some(actual_id)),
 		staff_token,
@@ -585,8 +574,6 @@ pub(crate) async fn load_live_message(
 	group_id: i32,
 	message_id: i64,
 ) -> Result<group_messages::Model, GroupError> {
-	use entities::prelude::*;
-
 	GroupMessages::find_by_id(message_id)
 		.one(&state.database)
 		.await?
@@ -620,11 +607,14 @@ async fn edit(
 	Path((id, message_id)): Path<(i32, i64)>,
 	Json(body): Json<EditMessageRequest>,
 ) -> Result<Json<GroupMessage>, GroupError> {
-	require_membership(&state, id, player.id).await?;
+	let members = load_members(&state.database, id).await?;
+	if !members.iter().any(|member| member.id == player.id) {
+		return Err(GroupError::NotAMember);
+	}
 	let message = load_own_message(&state, id, message_id, player.id).await?;
 	let group = load_group(&state, id).await?;
-	require_dm_still_open(&state, &group, player.id).await?;
-	require_not_blocked_by_members(&state, &group, player.id).await?;
+	require_dm_still_open(&state, &group, &members, player.id).await?;
+	require_not_blocked_by_members(&state, &group, &members, player.id).await?;
 
 	let settings = state.settings.get();
 	let window = Duration::seconds(
@@ -670,7 +660,7 @@ async fn edit(
 	message.content = content.to_owned();
 
 	let exclude = (impersonation.is_none() && actual_id != player.id).then_some(actual_id);
-	notify_members(&state, id, exclude, || ClientBoundPacket::GroupMessageEdited {
+	notify_loaded(&state, &members, exclude, || ClientBoundPacket::GroupMessageEdited {
 		group_id: id,
 		message_id: message.id,
 		content: message.content.clone(),
@@ -717,8 +707,6 @@ async fn deleter_role(
 	message: &group_messages::Model,
 	player_id: i32,
 ) -> Result<Option<MessageDeletedBy>, GroupError> {
-	use entities::{parties, prelude::*};
-
 	if message.sender_id == player_id {
 		return Ok(Some(MessageDeletedBy::Sender));
 	}
@@ -822,22 +810,20 @@ async fn mark_read(
 		return Ok(StatusCode::NO_CONTENT);
 	}
 
-	// Clients may send an id that doesn't correspond to a real row (e.g. a client-local optimistic/
-	// pending message id used before the server has acked a send). last_read_message_id has a FK to
-	// group_messages, so inserting an unknown id would 500. Clamp to the newest real message in this
-	// group instead of trusting the client-supplied id verbatim.
-	let message_id = match entities::prelude::GroupMessages::find_by_id(message_id)
-		.filter(entities::group_messages::Column::GroupId.eq(id))
+	// Clients may send an id that matches no row here, such as a local pending id. Storing one ahead
+	// of every real message would hide later ones from the unread count, so clamp to the newest.
+	let message_id = match GroupMessages::find_by_id(message_id)
+		.filter(group_messages::Column::GroupId.eq(id))
 		.one(&state.database)
 		.await?
 	{
 		Some(_) => Some(message_id),
 		None => {
-			entities::prelude::GroupMessages::find()
-				.filter(entities::group_messages::Column::GroupId.eq(id))
-				.order_by_desc(entities::group_messages::Column::Id)
+			GroupMessages::find()
+				.filter(group_messages::Column::GroupId.eq(id))
+				.order_by_desc(group_messages::Column::Id)
 				.select_only()
-				.column(entities::group_messages::Column::Id)
+				.column(group_messages::Column::Id)
 				.into_tuple::<i64>()
 				.one(&state.database)
 				.await?
