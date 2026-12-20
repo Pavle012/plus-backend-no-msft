@@ -21,7 +21,9 @@ use uuid::Uuid;
 use super::{
 	PartyError,
 	models::{PlayDestination, PlayEndReason, PlayReason, PlayResponse},
-	roster::{current_party, member_uuids, members_of, require_leader, require_party},
+	roster::{
+		current_party, lock_party, member_uuids, members_of, require_leader, require_party,
+	},
 };
 use crate::api::{
 	ApiState,
@@ -128,7 +130,7 @@ pub(in crate::api) async fn start_play_together(
 		.validate()
 		.map_err(WebsocketError::InvalidPlayTogether)?;
 
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(state, player, None).await?;
 	let (party, _) = current_party(state, player.id)
 		.await?
 		.ok_or(WebsocketError::NotInParty)?;
@@ -189,7 +191,7 @@ pub(in crate::api) async fn cancel_play_together(
 	player: &user::Model,
 	id: Uuid,
 ) -> Result<(), WebsocketError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(state, player, None).await?;
 	let (party, _) = current_party(state, player.id)
 		.await?
 		.ok_or(WebsocketError::NotInParty)?;
@@ -287,7 +289,7 @@ async fn invite_party(
 	Impersonated(impersonation): Impersonated,
 	Path(session_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<Vec<SessionInvite>>), PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	require_leader(&party, &player)?;

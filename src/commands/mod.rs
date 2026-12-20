@@ -255,6 +255,15 @@ pub(crate) struct ServeArgs {
 	/// The public base url assets are served from
 	#[bpaf(long("s3-public-url"), env("S3_PUBLIC_URL"))]
 	pub(crate) s3_public_url: String,
+	/// 32 random bytes in base64 that sign login tokens. Keep it stable across
+	/// restarts, or every client has to log in through Mojang again at once.
+	#[bpaf(
+		long("token-key"),
+		argument::<String>("KEY"),
+		map(Secret),
+		fallback_with(secret_or_empty("TOKEN_KEY"))
+	)]
+	pub(crate) token_key: Secret,
 	/// Secret salt for hashing tracked-link visitors. Falls back to the old
 	/// `ADMIN_PASSWORD` so existing unique-visitor counts carry on.
 	#[bpaf(long("link-hash-salt"), argument("ARG"), fallback_with(link_hash_salt_env))]

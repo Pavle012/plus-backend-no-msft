@@ -1,4 +1,6 @@
 #![forbid(clippy::unwrap_used, unsafe_code)]
+use std::io::{IsTerminal as _, stdout};
+
 #[cfg(target_os = "linux")]
 use tikv_jemallocator::Jemalloc;
 use tracing_subscriber::{
@@ -22,7 +24,7 @@ static GLOBAL: Jemalloc = Jemalloc;
 async fn main() {
 	// Setup logging
 	tracing_subscriber::registry()
-		.with(fmt::layer())
+		.with(fmt::layer().with_ansi(stdout().is_terminal()))
 		.with(
 			EnvFilter::try_from_default_env()
 				.unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),

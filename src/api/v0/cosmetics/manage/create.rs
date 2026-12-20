@@ -798,7 +798,7 @@ async fn endpoint(
 
 	let mut infos = group_cosmetics(
 		vec![(model, Some(asset), cover_asset, slots)],
-		groups,
+		&groups,
 		state.asset_cache.clone(),
 		state.s3_bucket.clone(),
 		&state.s3_public_url,

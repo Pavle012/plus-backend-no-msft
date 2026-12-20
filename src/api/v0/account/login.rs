@@ -14,7 +14,10 @@ use axum::{
 use chrono::{DateTime, TimeDelta, Utc};
 use entities::user;
 use schemars::JsonSchema;
+use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{AuthTime, AuthenticatedPlayer, TokenAccess, mint_token};
@@ -53,6 +56,10 @@ pub enum LoginError {
 /// How long `/refresh` keeps extending a Mojang login before `/login` is needed again.
 const REFRESH_WINDOW: TimeDelta = TimeDelta::days(7);
 const TOKEN_TTL: Duration = Duration::from_secs(60 * 60 * 2);
+const MOJANG_TIMEOUT: Duration = Duration::from_secs(10);
+static LOGIN_WRITES: Semaphore = Semaphore::const_new(8);
+/// Each one holds a connection to Mojang besides the client's own.
+static MOJANG_CHECKS: Semaphore = Semaphore::const_new(128);
 /// Mojang sends no `Retry-After`, so we pick the back-off.
 const RATE_LIMITED_RETRY_SECS: &str = "60";
 
@@ -175,6 +182,7 @@ async fn endpoint(
 	ClientCountry(country): ClientCountry,
 	Query(query): Query<LoginQuery>,
 ) -> Result<Json<LoginResponse>, LoginError> {
+	let checking = MOJANG_CHECKS.acquire().await;
 	let response = state
 		.client
 		.get("https://sessionserver.mojang.com/session/minecraft/hasJoined")
@@ -182,6 +190,7 @@ async fn endpoint(
 			("username", query.username.clone()),
 			("serverId", query.server_id),
 		])
+		.timeout(MOJANG_TIMEOUT)
 		.send()
 		.await
 		.map_err(LoginError::SessionserverAuthentication)?;
@@ -203,13 +212,16 @@ async fn endpoint(
 		.text()
 		.await
 		.map_err(LoginError::SessionserverAuthentication)?;
+	drop(checking);
 
 	let parsed: SessionserverLoginSuccess =
 		serde_json::from_str(&body).map_err(|_| LoginError::Unauthorized)?;
 	let player =
 		entities::prelude::User::get_or_create(&state.database, parsed.id).await?;
-	entities::prelude::User::set_username(&state.database, player.id, &query.username)
-		.await?;
+	if player.username.as_deref() != Some(query.username.as_str()) {
+		entities::prelude::User::set_username(&state.database, player.id, &query.username)
+			.await?;
+	}
 
 	let token = sign_in(&state, &player, query.client, country, Utc::now()).await?;
 
@@ -236,7 +248,7 @@ async fn refresh_endpoint(
 	Ok(Json(LoginResponse { token }))
 }
 
-/// Records the login analytics and mints the token; shared by `/login` and `/refresh`.
+/// Mints the token and records the login; shared by `/login` and `/refresh`.
 async fn sign_in(
 	state: &ApiState,
 	player: &user::Model,
@@ -245,8 +257,6 @@ async fn sign_in(
 	authenticated_at: DateTime<Utc>,
 ) -> Result<String, LoginError> {
 	record_first_login(&state.database, player).await?;
-	record_monthly_active_login(&state.database, player.id).await?;
-	record_daily_login(&state.database, player.id).await?;
 
 	let client_info = ClientInfo {
 		client_version: normalize_client_field(client.client_version),
@@ -259,22 +269,42 @@ async fn sign_in(
 	// Only the mod reports these, so they are what marks a token as a game client.
 	let is_game_client = !client_info.is_empty();
 
-	record_client_day(&state.database, player.id, &client_info, country.as_deref())
-		.await?;
-	record_client_info(&state.database, player.id, client_info).await?;
-
-	if let Some(country) = country {
-		record_player_geo(&state.database, player.id, &country).await?;
-	}
-
-	Ok(mint_token(
+	let token = mint_token(
 		state,
 		player.minecraft_uuid,
 		is_game_client,
 		TOKEN_TTL,
 		TokenAccess::Player,
 		Some(authenticated_at),
-	)?)
+	)?;
+	tokio::spawn(record_login(state.database.clone(), player.id, client_info, country));
+
+	Ok(token)
+}
+
+async fn record_login(
+	db: DatabaseConnection,
+	player_id: i32,
+	client: ClientInfo,
+	country: Option<String>,
+) {
+	let Ok(_permit) = LOGIN_WRITES.acquire().await else {
+		return;
+	};
+
+	let results = [
+		record_monthly_active_login(&db, player_id).await,
+		record_daily_login(&db, player_id).await,
+		record_client_day(&db, player_id, &client, country.as_deref()).await,
+		record_client_info(&db, player_id, client).await,
+		match country {
+			Some(country) => record_player_geo(&db, player_id, &country).await,
+			None => Ok(()),
+		},
+	];
+	for error in results.into_iter().filter_map(Result::err) {
+		warn!(player_id, "Unable to update login analytics: {error}");
+	}
 }
 
 #[cfg(test)]

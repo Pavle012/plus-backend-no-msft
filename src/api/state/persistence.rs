@@ -1,32 +1,42 @@
 use std::{
 	collections::{BTreeMap, HashMap},
 	hash::Hash,
+	mem,
 	sync::{Arc, Mutex, MutexGuard, PoisonError},
 	time::Duration,
 };
 
 use chrono::{DateTime, Utc};
 use entities::{
-	cosmetic, cosmetic_allowed_slot, prelude::*, sea_orm_active_enums::BodySlot,
+	cosmetic, cosmetic_allowed_slot, play_session, player_equipped_cosmetic, prelude::*,
+	sea_orm_active_enums::BodySlot, user,
 };
 use sea_orm::{
-	ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
-	QueryOrder, QuerySelect, Select,
+	ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+	QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
+	prelude::DateTimeWithTimeZone,
+	sea_query::{Expr, OnConflict, extension::postgres::PgFunc},
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::{
+	sync::{Notify, mpsc},
+	time::MissedTickBehavior,
+};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::api::{
-	state::realtime::PlaytimeSessions,
-	v0::{
-		bonuses::{BonusCatalog, record_completions},
-		outfits::{mirror_active_outfit_particle_color, mirror_active_outfit_slots},
+use crate::{
+	api::{
+		state::realtime::PlaytimeSessions,
+		v0::{
+			bonuses::{BonusCatalog, record_completions},
+			outfits::{mirror_active_outfit_particle_color, mirror_active_outfit_slots},
+		},
 	},
+	database::flush_playtime_windows,
 };
 
-/// Capacity of the persistence channels before senders start to wait.
-const PERSIST_QUEUE_SIZE: usize = 256;
+/// Writers per queue. One player's writes always go to the same one.
+const PERSIST_WORKERS: usize = 4;
 /// How often accrued playtime is committed to the database.
 const PLAYTIME_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -47,11 +57,16 @@ pub struct ParticleColorPersistence {
 
 pub trait PersistKey<K> {
 	fn key(&self) -> K;
+	fn player(&self) -> Uuid;
 }
 
 impl PersistKey<(Uuid, BodySlot)> for EquipmentPersistence {
 	fn key(&self) -> (Uuid, BodySlot) {
 		(self.player, self.slot.clone())
+	}
+
+	fn player(&self) -> Uuid {
+		self.player
 	}
 }
 
@@ -59,30 +74,40 @@ impl PersistKey<Uuid> for ParticleColorPersistence {
 	fn key(&self) -> Uuid {
 		self.player
 	}
+
+	fn player(&self) -> Uuid {
+		self.player
+	}
 }
 
 #[derive(Debug, Clone)]
 pub struct PersistQueue<T, K = Uuid> {
-	tx: mpsc::Sender<(u64, T)>,
+	workers: Vec<mpsc::UnboundedSender<(u64, T)>>,
 	order: Arc<WriteOrder<K>>,
 }
 
 impl<T: PersistKey<K>, K: Eq + Hash + Clone> PersistQueue<T, K> {
 	fn spawn<F>(
-		worker: impl FnOnce(mpsc::Receiver<(u64, T)>, Arc<WriteOrder<K>>) -> F,
+		worker: impl Fn(mpsc::UnboundedReceiver<(u64, T)>, Arc<WriteOrder<K>>) -> F,
 	) -> Self
 	where
 		F: Future<Output = ()> + Send + 'static,
 	{
-		let (tx, rx) = mpsc::channel(PERSIST_QUEUE_SIZE);
 		let order = Arc::new(WriteOrder::default());
-		tokio::spawn(worker(rx, order.clone()));
-		Self { tx, order }
+		let workers = (0..PERSIST_WORKERS)
+			.map(|_| {
+				let (tx, rx) = mpsc::unbounded_channel();
+				tokio::spawn(worker(rx, order.clone()));
+				tx
+			})
+			.collect();
+		Self { workers, order }
 	}
 
 	pub fn enqueue(&self, update: T) {
 		let seq = self.order.begin(update.key());
-		if self.tx.try_send((seq, update)).is_err() {
+		let worker = usize::from(update.player().as_bytes()[15]) % self.workers.len();
+		if self.workers[worker].send((seq, update)).is_err() {
 			self.order.finish(seq);
 		}
 	}
@@ -96,8 +121,9 @@ impl<T: PersistKey<K>, K: Eq + Hash + Clone> PersistQueue<T, K> {
 		})
 	}
 
-	pub async fn flushed(&self) {
-		self.order.flushed().await;
+	/// Waits for the writes queued so far that `concerns` picks out.
+	pub async fn flushed(&self, concerns: impl Fn(&K) -> bool) {
+		self.order.flushed(concerns).await;
 	}
 }
 
@@ -245,18 +271,19 @@ impl<K: Eq + Hash + Clone> WriteOrder<K> {
 		self.finished.notify_waiters();
 	}
 
-	fn settled_before(&self, seq: u64) -> bool {
-		self.state()
+	fn settled_before(&self, seq: u64, concerns: impl Fn(&K) -> bool) -> bool {
+		!self
+			.state()
 			.pending
-			.first_key_value()
-			.is_none_or(|(&oldest, _)| oldest >= seq)
+			.range(..seq)
+			.any(|(_, key)| concerns(key))
 	}
 
-	async fn flushed(&self) {
+	async fn flushed(&self, concerns: impl Fn(&K) -> bool) {
 		let target = self.state().next;
 		loop {
 			let finished = self.finished.notified();
-			if self.settled_before(target) {
+			if self.settled_before(target, &concerns) {
 				return;
 			}
 			finished.await;
@@ -310,14 +337,18 @@ pub(super) fn spawn_equipment_queue(
 	database: DatabaseConnection,
 	bonuses: BonusCatalog,
 ) -> PersistQueue<EquipmentPersistence, (Uuid, BodySlot)> {
-	PersistQueue::spawn(|rx, order| persist_equipment_queue(database, bonuses, rx, order))
+	PersistQueue::spawn(|rx, order| {
+		persist_equipment_queue(database.clone(), bonuses.clone(), rx, order)
+	})
 }
 
 /// Spawns the particle color writer and returns the channel feeding it.
 pub(super) fn spawn_particle_color_queue(
 	database: DatabaseConnection,
 ) -> PersistQueue<ParticleColorPersistence> {
-	PersistQueue::spawn(|rx, order| persist_particle_color_queue(database, rx, order))
+	PersistQueue::spawn(|rx, order| {
+		persist_particle_color_queue(database.clone(), rx, order)
+	})
 }
 
 /// Spawns the periodic playtime flusher for the given session map.
@@ -331,15 +362,9 @@ pub(super) fn spawn_playtime_flush(
 async fn persist_equipment_queue(
 	database: DatabaseConnection,
 	bonuses: BonusCatalog,
-	mut rx: mpsc::Receiver<(u64, EquipmentPersistence)>,
+	mut rx: mpsc::UnboundedReceiver<(u64, EquipmentPersistence)>,
 	order: Arc<WriteOrder<(Uuid, BodySlot)>>,
 ) {
-	use entities::{player_equipped_cosmetic, user};
-	use sea_orm::{
-		ActiveValue, Set, TransactionTrait,
-		sea_query::{Expr, OnConflict},
-	};
-
 	while let Some((seq, update)) = rx.recv().await {
 		let key = update.key();
 		let result = loop {
@@ -429,12 +454,9 @@ async fn persist_equipment_queue(
 
 async fn persist_particle_color_queue(
 	database: DatabaseConnection,
-	mut rx: mpsc::Receiver<(u64, ParticleColorPersistence)>,
+	mut rx: mpsc::UnboundedReceiver<(u64, ParticleColorPersistence)>,
 	order: Arc<WriteOrder<Uuid>>,
 ) {
-	use entities::user;
-	use sea_orm::{TransactionTrait, sea_query::Expr};
-
 	while let Some((seq, update)) = rx.recv().await {
 		let key = update.key();
 		let result = loop {
@@ -492,42 +514,54 @@ async fn persist_particle_color_queue(
 
 async fn flush_playtime_loop(database: DatabaseConnection, playtime: PlaytimeSessions) {
 	let mut interval = tokio::time::interval(PLAYTIME_FLUSH_INTERVAL);
+	interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 	interval.tick().await;
 
 	loop {
 		interval.tick().await;
-		let now = Utc::now();
+		flush_playtime(&database, &playtime).await;
+	}
+}
 
-		// Claim every session's outstanding window up front so the lock is
-		// released before any database work happens.
-		let (windows, session_ids): (Vec<_>, Vec<_>) = {
-			let mut guard = playtime.write().await;
-			guard
-				.values_mut()
-				.map(|session| {
-					let from = session.last_accounted_at;
-					session.last_accounted_at = now;
-					((session.player_id, from, now), session.session_row_id)
-				})
-				.unzip()
-		};
+pub(super) async fn flush_playtime(
+	database: &DatabaseConnection,
+	playtime: &PlaytimeSessions,
+) {
+	let now = Utc::now();
 
-		if windows.is_empty() {
-			continue;
+	// Claim every session's outstanding window up front so the lock is
+	// released before any database work happens.
+	let (windows, claimed): (Vec<_>, HashMap<_, _>) = {
+		let mut guard = playtime.write().await;
+		guard
+			.values_mut()
+			.map(|session| {
+				let from = mem::replace(&mut session.last_accounted_at, now);
+				((session.player_id, from, now), (session.session_row_id, from))
+			})
+			.unzip()
+	};
+
+	if windows.is_empty() {
+		return;
+	}
+
+	if let Err(error) = flush_playtime_windows(database, &windows).await {
+		warn!(
+			"Unable to flush playtime for {} sessions: {error}",
+			windows.len()
+		);
+		// Sessions still open try the same window again next time.
+		for session in playtime.write().await.values_mut() {
+			if let Some(from) = claimed.get(&session.session_row_id) {
+				session.last_accounted_at = *from;
+			}
 		}
+	}
 
-		if let Err(error) =
-			crate::database::flush_playtime_windows(&database, &windows).await
-		{
-			warn!(
-				"Unable to flush playtime for {} sessions: {error}",
-				windows.len()
-			);
-		}
-
-		if let Err(error) = heartbeat_sessions(&database, &session_ids, now).await {
-			warn!("Unable to heartbeat play sessions: {error}");
-		}
+	let session_ids = claimed.into_keys().collect();
+	if let Err(error) = heartbeat_sessions(database, session_ids, now).await {
+		warn!("Unable to heartbeat play sessions: {error}");
 	}
 }
 
@@ -535,18 +569,19 @@ async fn flush_playtime_loop(database: DatabaseConnection, playtime: PlaytimeSes
 /// last heartbeat.
 async fn heartbeat_sessions(
 	database: &DatabaseConnection,
-	session_ids: &[i64],
+	session_ids: Vec<i64>,
 	now: DateTime<Utc>,
-) -> Result<(), sea_orm::DbErr> {
-	use entities::{play_session, prelude::*};
-	use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
-
+) -> Result<(), DbErr> {
 	PlaySession::update_many()
 		.col_expr(
 			play_session::Column::LastHeartbeatAt,
-			Expr::value(sea_orm::prelude::DateTimeWithTimeZone::from(now)),
+			Expr::value(DateTimeWithTimeZone::from(now)),
 		)
-		.filter(play_session::Column::Id.is_in(session_ids.iter().copied()))
+		.filter(
+			play_session::Column::Id
+				.into_expr()
+				.eq(PgFunc::any(session_ids)),
+		)
 		.filter(play_session::Column::EndedAt.is_null())
 		.exec(database)
 		.await?;
@@ -621,8 +656,10 @@ mod tests {
 		});
 		let flush = tokio::spawn({
 			let order = order.clone();
-			async move { order.flushed().await }
+			async move { order.flushed(|_| true).await }
 		});
+		let others = order.flushed(|key| *key != player);
+		timeout(Duration::from_secs(1), others).await.unwrap();
 		settle().await;
 		order.begin(player);
 		assert!(!settled.is_finished() && !flush.is_finished());
@@ -633,8 +670,8 @@ mod tests {
 		order.finish(earlier);
 		timeout(Duration::from_secs(1), flush).await.unwrap().unwrap();
 
-		let (tx, _rx) = mpsc::channel(1);
-		let queue: PersistQueue<ParticleColorPersistence> = PersistQueue { tx, order: Arc::new(WriteOrder::default()) };
+		let (tx, _rx) = mpsc::unbounded_channel();
+		let queue: PersistQueue<ParticleColorPersistence> = PersistQueue { workers: vec![tx], order: Arc::new(WriteOrder::default()) };
 		assert!(queue.supersede(player).is_none());
 		queue.enqueue(ParticleColorPersistence { player, color: Some(1) });
 		assert!(queue.supersede(player).is_some());

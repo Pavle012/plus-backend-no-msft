@@ -1,7 +1,7 @@
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{HashMap, HashSet, hash_map::Entry},
 	sync::PoisonError,
-	time::{Duration, Instant},
+	time::{Duration, Instant as StdInstant},
 };
 
 use aide::{
@@ -31,29 +31,37 @@ use sea_orm::{
 	ActiveValue::Set,
 	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
 	QuerySelect, Statement,
-	sea_query::{Expr, OnConflict},
+	sea_query::{Expr, OnConflict, extension::postgres::PgFunc},
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::interval;
+use tokio::{
+	task::spawn_blocking,
+	time::{Instant, MissedTickBehavior, interval, interval_at},
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
 	api::{
 		ApiState,
+		state::{EncounterTracker, PairAccrual},
 		v0::{
 			account::AuthenticatedPlayer,
 			social::{
 				SocialApiError, friend_ids,
 				settings::{SocialSettingsView, load_social_settings, load_social_settings_for},
 			},
+			websocket::outbound::Subscriptions,
 		},
 	},
 	utils::pagination::{Cursor, CursorPage, Page},
 };
 
-const TICK: Duration = Duration::from_secs(15);
+const TICK: Duration = Duration::from_secs(60);
+/// Pairs recorded with one insert.
+const RECORD_BATCH: usize = 1000;
 const SWEEP: Duration = Duration::from_secs(24 * 60 * 60);
+const FIRST_SWEEP: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -96,41 +104,43 @@ fn context_rank(context: EncounterContext) -> u8 {
 	}
 }
 
-async fn together_now(
-	state: &ApiState,
-) -> (HashMap<(Uuid, Uuid), EncounterContext>, HashSet<Uuid>) {
-	let mut pairs = HashMap::new();
+type Pair = (Uuid, Uuid);
+type Group = Vec<(Uuid, Option<String>)>;
 
-	let (watching, online) = {
-		let connections = state.realtime.connections.read().await;
-		let mut watching = HashMap::<Uuid, HashSet<Uuid>>::new();
-		for connection in connections.values() {
-			if connection.acts_as_owner() {
-				watching
-					.entry(connection.owner)
-					.or_default()
-					.extend(connection.subscriptions.iter().copied());
-			}
-		}
-		let online = connections
-			.values()
-			.map(|connection| connection.owner)
-			.collect::<HashSet<_>>();
-		(watching, online)
-	};
-	for (player, watched) in &watching {
-		for other in watched {
-			if player < other
-				&& watching
-					.get(other)
-					.is_some_and(|their| their.contains(player))
-			{
-				pairs.insert((*player, *other), EncounterContext::Nearby);
+fn nearby(watched: Vec<(Uuid, Subscriptions)>) -> HashMap<Pair, EncounterContext> {
+	let mut watching = HashMap::<Uuid, Vec<Subscriptions>>::with_capacity(watched.len());
+	for (owner, subscriptions) in watched {
+		watching.entry(owner).or_default().push(subscriptions);
+	}
+	let mut pairs = HashMap::new();
+	for (player, sets) in &watching {
+		for set in sets {
+			let others = set
+				.lock()
+				.iter()
+				.copied()
+				.filter(|other| player < other)
+				.collect::<Vec<_>>();
+			for other in others {
+				let mutual = watching
+					.get(&other)
+					.is_some_and(|theirs| theirs.iter().any(|set| set.lock().contains(player)));
+				if mutual {
+					pairs.insert((*player, other), EncounterContext::Nearby);
+				}
 			}
 		}
 	}
+	pairs
+}
 
-	for group in state.party.encounter_groups().await {
+fn together(
+	watched: Vec<(Uuid, Subscriptions)>,
+	groups: Vec<Group>,
+	online: &HashSet<Uuid>,
+) -> HashMap<Pair, EncounterContext> {
+	let mut pairs = nearby(watched);
+	for group in groups {
 		let members = group
 			.into_iter()
 			.filter(|(player, _)| online.contains(player))
@@ -150,148 +160,205 @@ async fn together_now(
 			}
 		}
 	}
+	pairs
+}
 
-	(pairs, online)
+/// Pairs that have now been together for `threshold`. Time apart counts back
+/// down, so pairs that moved on are forgotten.
+fn accrue(
+	tracker: &mut EncounterTracker,
+	together: HashMap<Pair, EncounterContext>,
+	online: &HashSet<Uuid>,
+	now: StdInstant,
+	threshold: Duration,
+) -> Vec<(Pair, EncounterContext)> {
+	let elapsed = tracker
+		.last_tick
+		.map_or(TICK, |last| now.duration_since(last))
+		.min(TICK * 2);
+	tracker.last_tick = Some(now);
+	tracker.pairs.retain(|pair, accrual| {
+		if !online.contains(&pair.0) || !online.contains(&pair.1) {
+			return false;
+		}
+		if !accrual.recorded && !together.contains_key(pair) {
+			accrual.together = accrual.together.saturating_sub(elapsed);
+			return !accrual.together.is_zero();
+		}
+		true
+	});
+
+	let mut reached = Vec::new();
+	for (pair, context) in together {
+		match tracker.pairs.entry(pair) {
+			Entry::Vacant(entry) => {
+				entry.insert(PairAccrual::default());
+			}
+			Entry::Occupied(mut entry) => {
+				let accrual = entry.get_mut();
+				accrual.together += elapsed;
+				// Ticks drift, and one a moment early should still count.
+				if !accrual.recorded && accrual.together + TICK / 2 >= threshold {
+					reached.push((pair, context));
+				}
+			}
+		}
+	}
+	reached
 }
 
 async fn tick(state: &ApiState) {
 	let settings = state.settings.get();
+	let tracker = state.realtime.encounters.clone();
 	if !settings.social.encounters_enabled {
-		let mut tracker = state
-			.realtime
-			.encounters
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
+		let mut tracker = tracker.lock().unwrap_or_else(PoisonError::into_inner);
 		tracker.pairs.clear();
 		tracker.last_tick = None;
 		return;
 	}
 	let threshold = Duration::from_secs(settings.social.encounter_threshold_secs);
-	let (together, online) = together_now(state).await;
-
-	let reached = {
-		let mut tracker = state
-			.realtime
-			.encounters
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
-		let now = Instant::now();
-		let elapsed = tracker
-			.last_tick
-			.map_or(TICK, |last| now.duration_since(last))
-			.min(TICK * 2);
-		tracker.last_tick = Some(now);
-		tracker
-			.pairs
-			.retain(|(a, b), _| online.contains(a) && online.contains(b));
-
-		let mut reached = Vec::new();
-		for (pair, context) in together {
-			let accrual = tracker.pairs.entry(pair).or_default();
-			accrual.together += elapsed;
-			if !accrual.recorded && accrual.together >= threshold {
-				reached.push((pair, context));
-			}
-		}
-		reached
+	let (watched, online) = {
+		let connections = state.realtime.connections.read().await;
+		let watched = connections
+			.values()
+			.filter(|connection| connection.acts_as_owner())
+			.map(|connection| (connection.owner, connection.subscriptions.clone()))
+			.collect::<Vec<_>>();
+		let online = connections
+			.values()
+			.map(|connection| connection.owner)
+			.collect::<HashSet<_>>();
+		(watched, online)
 	};
+	let groups = state.party.encounter_groups().await;
 
-	for ((a, b), context) in reached {
-		let recorded = record(state, a, b, context).await.unwrap_or_else(|error| {
-			warn!("Unable to record an encounter: {error}");
-			false
+	let reached = spawn_blocking(move || {
+		let together = together(watched, groups, &online);
+		let mut tracker = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+		accrue(&mut tracker, together, &online, StdInstant::now(), threshold)
+	})
+	.await
+	.unwrap_or_default();
+
+	for batch in reached.chunks(RECORD_BATCH) {
+		let recorded = record(&state.database, batch).await.unwrap_or_else(|error| {
+			warn!("Unable to record encounters: {error}");
+			HashSet::new()
 		});
 		let mut tracker = state
 			.realtime
 			.encounters
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
-		if let Some(accrual) = tracker.pairs.get_mut(&(a, b)) {
-			if recorded {
-				accrual.recorded = true;
-			} else {
-				accrual.together = Duration::ZERO;
+		for (pair, _) in batch {
+			if let Some(accrual) = tracker.pairs.get_mut(pair) {
+				if recorded.contains(pair) {
+					accrual.recorded = true;
+				} else {
+					accrual.together = Duration::ZERO;
+				}
 			}
 		}
 	}
 }
 
 async fn record(
-	state: &ApiState,
-	a: Uuid,
-	b: Uuid,
-	context: EncounterContext,
-) -> Result<bool, DbErr> {
-	let db = &state.database;
-	let users = User::find()
-		.filter(user::Column::MinecraftUuid.is_in([a, b]))
+	db: &impl ConnectionTrait,
+	pairs: &[((Uuid, Uuid), EncounterContext)],
+) -> Result<HashSet<(Uuid, Uuid)>, DbErr> {
+	let players = pairs
+		.iter()
+		.flat_map(|((a, b), _)| [*a, *b])
+		.collect::<HashSet<_>>();
+	let ids = User::find()
+		.select_only()
+		.column(user::Column::MinecraftUuid)
+		.column(user::Column::Id)
+		.filter(
+			user::Column::MinecraftUuid
+				.into_expr()
+				.eq(PgFunc::any(players.into_iter().collect::<Vec<_>>())),
+		)
 		.filter(user::Column::Blacklisted.eq(false))
+		.into_tuple::<(Uuid, i32)>()
 		.all(db)
-		.await?;
-	let [first, second] = &users[..] else {
-		return Ok(false);
-	};
-	let (a_id, b_id) = (first.id, second.id);
+		.await?
+		.into_iter()
+		.collect::<HashMap<_, _>>();
+	let all_ids = ids.values().copied().collect::<Vec<_>>();
 
 	let blocked = Blocks::find()
 		.filter(
-			Condition::any()
-				.add(
-					blocks::Column::BlockerId
-						.eq(a_id)
-						.and(blocks::Column::BlockedId.eq(b_id)),
-				)
-				.add(
-					blocks::Column::BlockerId
-						.eq(b_id)
-						.and(blocks::Column::BlockedId.eq(a_id)),
-				),
+			blocks::Column::BlockerId
+				.into_expr()
+				.eq(PgFunc::any(all_ids.clone())),
 		)
-		.one(db)
+		.filter(
+			blocks::Column::BlockedId
+				.into_expr()
+				.eq(PgFunc::any(all_ids.clone())),
+		)
+		.all(db)
 		.await?
-		.is_some();
-	if blocked {
-		return Ok(false);
-	}
-	let settings = load_social_settings_for(db, [a_id, b_id]).await?;
+		.into_iter()
+		.map(|block| (block.blocker_id, block.blocked_id))
+		.collect::<HashSet<_>>();
+	let settings = load_social_settings_for(db, all_ids).await?;
 	let records = |id: i32| {
 		settings
 			.get(&id)
 			.is_none_or(|settings| settings.record_encounters)
 	};
-	if !records(a_id) || !records(b_id) {
-		return Ok(false);
-	}
 
 	let now: DateTime<FixedOffset> = Utc::now().into();
-	PlayerEncounters::insert_many([(a_id, b_id), (b_id, a_id)].map(
-		|(user_id, other_id)| player_encounters::ActiveModel {
-			user_id: Set(user_id),
-			other_id: Set(other_id),
-			first_at: Set(now),
-			last_at: Set(now),
-			count: Set(1),
-			context: Set(context),
-		},
-	))
-	.on_conflict(
-		OnConflict::columns([
-			player_encounters::Column::UserId,
-			player_encounters::Column::OtherId,
-		])
-		.update_columns([
-			player_encounters::Column::LastAt,
-			player_encounters::Column::Context,
-		])
-		.value(
-			player_encounters::Column::Count,
-			Expr::cust("player_encounters.count + 1"),
+	let mut recorded = HashSet::new();
+	let mut rows = Vec::new();
+	for ((a, b), context) in pairs {
+		let (Some(&a_id), Some(&b_id)) = (ids.get(a), ids.get(b)) else {
+			continue;
+		};
+		if blocked.contains(&(a_id, b_id))
+			|| blocked.contains(&(b_id, a_id))
+			|| !records(a_id)
+			|| !records(b_id)
+			|| !recorded.insert((*a, *b))
+		{
+			continue;
+		}
+		rows.extend([(a_id, b_id), (b_id, a_id)].map(|(user_id, other_id)| {
+			player_encounters::ActiveModel {
+				user_id: Set(user_id),
+				other_id: Set(other_id),
+				first_at: Set(now),
+				last_at: Set(now),
+				count: Set(1),
+				context: Set(*context),
+			}
+		}));
+	}
+	if rows.is_empty() {
+		return Ok(recorded);
+	}
+
+	PlayerEncounters::insert_many(rows)
+		.on_conflict(
+			OnConflict::columns([
+				player_encounters::Column::UserId,
+				player_encounters::Column::OtherId,
+			])
+			.update_columns([
+				player_encounters::Column::LastAt,
+				player_encounters::Column::Context,
+			])
+			.value(
+				player_encounters::Column::Count,
+				Expr::cust("player_encounters.count + 1"),
+			)
+			.to_owned(),
 		)
-		.to_owned(),
-	)
-	.exec_without_returning(db)
-	.await?;
-	Ok(true)
+		.exec_without_returning(db)
+		.await?;
+	Ok(recorded)
 }
 
 pub(super) fn forget_accrual(state: &ApiState, player: Uuid) {
@@ -308,13 +375,14 @@ pub(in crate::api) fn spawn_encounter_tracker(state: ApiState) {
 	let ticker = state.clone();
 	tokio::spawn(async move {
 		let mut interval = interval(TICK);
+		interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 		loop {
 			interval.tick().await;
 			tick(&ticker).await;
 		}
 	});
 	tokio::spawn(async move {
-		let mut interval = interval(SWEEP);
+		let mut interval = interval_at(Instant::now() + FIRST_SWEEP, SWEEP);
 		loop {
 			interval.tick().await;
 			if let Err(error) = sweep(&state).await {
@@ -678,4 +746,43 @@ async fn forget(
 		.exec(&state.database)
 		.await?;
 	Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn an_encounter_takes_time_together_and_counts_once() {
+		let [a, b] = [1, 2].map(Uuid::from_u128);
+		let pair = (a, b);
+		let online = HashSet::from([a, b]);
+		let mut tracker = EncounterTracker::default();
+		let start = StdInstant::now();
+		let tick = |tracker: &mut EncounterTracker, minute: u32, mutual: bool| {
+			let theirs = if mutual { vec![a] } else { Vec::new() };
+			let watched = vec![(a, [b].into_iter().collect()), (b, theirs.into_iter().collect())];
+			let together = together(watched, Vec::new(), &online);
+			accrue(tracker, together, &online, start + TICK * minute, TICK * 3)
+		};
+		for (minute, mutual, reached) in [
+			(0, true, false),
+			(1, true, false),
+			(2, true, false),
+			(3, false, false),
+			(4, true, false),
+			(5, true, true),
+		] {
+			let found = tick(&mut tracker, minute, mutual);
+			assert_eq!(found == [(pair, EncounterContext::Nearby)], reached, "minute {minute}");
+		}
+		let mut strangers = EncounterTracker::default();
+		tick(&mut strangers, 0, true);
+		tick(&mut strangers, 1, false);
+		assert!(strangers.pairs.is_empty());
+
+		tracker.pairs.get_mut(&pair).unwrap().recorded = true;
+		assert!(tick(&mut tracker, 6, false).is_empty());
+		assert!(tick(&mut tracker, 7, true).is_empty());
+	}
 }

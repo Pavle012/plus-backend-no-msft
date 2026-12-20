@@ -26,7 +26,7 @@ use super::{
 	PartyError,
 	models::{Party, PartyLeftReason},
 	roster::{
-		Member, broadcast, create_party, current_party, disband, find_member,
+		Member, broadcast, create_party, current_party, disband, find_member, lock_party,
 		party_view_in_sync, remove_member, require_leader, require_party, room_name,
 		touch,
 	},
@@ -183,7 +183,7 @@ async fn create(
 	body: Option<Json<SettingsBody>>,
 ) -> Result<(StatusCode, Json<Party>), PartyError> {
 	let Json(body) = body.unwrap_or_default();
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	if current_party(&state, player.id).await?.is_some() {
 		return Err(PartyError::AlreadyInParty);
@@ -209,7 +209,7 @@ async fn settings(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Json(body): Json<SettingsBody>,
 ) -> Result<Json<Party>, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	require_leader(&party, &player)?;
@@ -236,7 +236,7 @@ async fn leave(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	remove_member(&state, &party, &player, PartyLeftReason::Left).await?;
@@ -249,7 +249,7 @@ async fn disband_party(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	require_leader(&party, &player)?;
@@ -264,7 +264,7 @@ async fn transfer(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Json(body): Json<LeaderBody>,
 ) -> Result<Json<Party>, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	require_leader(&party, &player)?;
@@ -291,7 +291,7 @@ async fn kick(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(target): Path<Uuid>,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	require_leader(&party, &player)?;
@@ -344,7 +344,7 @@ async fn hard_mute(
 	Path(target): Path<Uuid>,
 	Json(body): Json<HardMuteBody>,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, (membership, user)) = led_member(&state, &player, target).await?;
 
@@ -375,7 +375,7 @@ async fn soundboard_mute(
 	Path(target): Path<Uuid>,
 	Json(body): Json<SoundboardMuteBody>,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, (membership, _)) = led_member(&state, &player, target).await?;
 

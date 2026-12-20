@@ -14,7 +14,7 @@ mod view;
 
 use std::{
 	collections::{BTreeMap, HashMap},
-	sync::Arc,
+	sync::{Arc, atomic::Ordering},
 	time::Duration,
 };
 
@@ -22,7 +22,7 @@ use aide::axum::ApiRouter;
 use axum::http::{HeaderValue, header};
 use entities::{
 	asset, cosmetic, cosmetic_group, player_owned_cosmetic,
-	prelude::{Asset, CosmeticGroup, CosmeticGroupAllowedSlot},
+	prelude::{Asset, Cosmetic, CosmeticAllowedSlot, CosmeticGroup, CosmeticGroupAllowedSlot},
 	product_settings, role,
 	sea_orm_active_enums::{BodySlot, CosmeticType},
 	user_role,
@@ -30,11 +30,15 @@ use entities::{
 use moka::future::Cache;
 use s3::{Bucket, error::S3Error};
 use sea_orm::{
-	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-	sea_query::{Expr, ExprTrait as _, Query, SelectStatement},
+	ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+	QueryFilter,
+	sea_query::{
+		Expr, ExprTrait as _, Query, SelectStatement, extension::postgres::PgFunc,
+	},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::time::sleep;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::{
@@ -46,6 +50,9 @@ use crate::{
 };
 
 const CATALOG_UPDATE_DELAY: Duration = Duration::from_secs(3);
+/// Clients refetch the catalogue when told, so they are told in waves.
+const CATALOG_UPDATE_WAVE: usize = 1000;
+const CATALOG_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
@@ -183,16 +190,31 @@ pub(in crate::api) fn spawn_catalog_notifier(realtime: RealtimeState) -> Debounc
 		let realtime = realtime.clone();
 		async move {
 			let version = chrono::Utc::now().timestamp_millis();
-			let connections = realtime.connections.read().await;
-			for connection in connections.values() {
-				let _ = connection.tx.send(ClientBoundPacket::CatalogUpdated { version });
+			let senders = realtime
+				.connections
+				.read()
+				.await
+				.values()
+				.map(|connection| connection.tx.clone())
+				.collect::<Vec<_>>();
+			for wave in senders.chunks(CATALOG_UPDATE_WAVE) {
+				for tx in wave {
+					let _ = tx.send(ClientBoundPacket::CatalogUpdated { version });
+				}
+				sleep(CATALOG_UPDATE_INTERVAL).await;
 			}
 		}
 	})
 }
 
-pub(in crate::api) fn notify_catalog_updated(state: &ApiState) {
+fn forget_catalog(state: &ApiState) {
+	state.catalog_generation.fetch_add(1, Ordering::Relaxed);
 	state.cosmetics_list.invalidate_all();
+	state.cosmetics_catalog.invalidate_all();
+}
+
+pub(in crate::api) fn notify_catalog_updated(state: &ApiState) {
+	forget_catalog(state);
 	state.catalog_updates.trigger();
 }
 
@@ -222,6 +244,19 @@ pub(in crate::api) fn owned_ids(player_id: i32) -> SelectStatement {
 /// Matches cosmetics the player owns, or every cosmetic, hidden ones included,
 /// while one of their roles has `EQUIP_ANY_COSMETIC`.
 pub(in crate::api) fn may_wear(player_id: i32) -> Condition {
+	let privileged = Query::select()
+		.column(user_role::Column::UserId)
+		.from(user_role::Entity)
+		.cond_where(may_wear_anything(player_id))
+		.to_owned();
+
+	Condition::any()
+		.add(cosmetic::Column::Id.in_subquery(owned_ids(player_id)))
+		.add(Expr::exists(privileged))
+}
+
+/// Matches the player's roles with `EQUIP_ANY_COSMETIC`.
+fn may_wear_anything(player_id: i32) -> Condition {
 	let privileged_roles = Query::select()
 		.column(role::Column::Id)
 		.from(role::Entity)
@@ -231,16 +266,10 @@ pub(in crate::api) fn may_wear(player_id: i32) -> Condition {
 				.ne(0),
 		)
 		.to_owned();
-	let privileged = Query::select()
-		.column(user_role::Column::UserId)
-		.from(user_role::Entity)
-		.and_where(user_role::Column::UserId.eq(player_id))
-		.and_where(user_role::Column::RoleId.in_subquery(privileged_roles))
-		.to_owned();
 
-	Condition::any()
-		.add(cosmetic::Column::Id.in_subquery(owned_ids(player_id)))
-		.add(Expr::exists(privileged))
+	Condition::all()
+		.add(user_role::Column::UserId.eq(player_id))
+		.add(user_role::Column::RoleId.in_subquery(privileged_roles))
 }
 
 /// Matches cosmetics sold under a storefront product and not taken off sale.
@@ -325,7 +354,7 @@ pub(super) async fn load_assets<C: ConnectionTrait>(
 	}
 
 	Ok(Asset::find()
-		.filter(asset::Column::Id.is_in(ids))
+		.filter(asset::Column::Id.into_expr().eq(PgFunc::any(ids)))
 		.all(db)
 		.await?
 		.into_iter()
@@ -347,7 +376,7 @@ pub(super) async fn preview_urls(
 	}
 
 	Ok(Asset::find()
-		.filter(asset::Column::Id.is_in(ids))
+		.filter(asset::Column::Id.into_expr().eq(PgFunc::any(ids)))
 		.all(&state.database)
 		.await?
 		.into_iter()
@@ -364,6 +393,58 @@ pub(super) type CosmeticRow = (
 	Option<asset::Model>,
 	Vec<BodySlot>,
 );
+
+/// Every cosmetic, hidden ones included.
+#[derive(Debug)]
+pub(in crate::api) struct Catalog {
+	rows: HashMap<i32, CosmeticRow>,
+	groups: Groups,
+}
+
+impl Catalog {
+	async fn of(state: &ApiState) -> Result<Arc<Self>, Arc<DbErr>> {
+		state
+			.cosmetics_catalog
+			.try_get_with(
+				state.catalog_generation.load(Ordering::Relaxed),
+				Self::load(&state.database),
+			)
+			.await
+	}
+
+	/// The catalog once it has all of `ids`, which must exist.
+	async fn with(state: &ApiState, ids: &[i32]) -> Result<Arc<Self>, Arc<DbErr>> {
+		let catalog = Self::of(state).await?;
+		if ids.iter().all(|id| catalog.rows.contains_key(id)) {
+			return Ok(catalog);
+		}
+		forget_catalog(state);
+		Self::of(state).await
+	}
+
+	async fn load(db: &DatabaseConnection) -> Result<Arc<Self>, DbErr> {
+		let cosmetics =
+			Cosmetic::find().find_with_related(CosmeticAllowedSlot).all(db).await?;
+		let assets = load_assets(db, cosmetics.iter().map(|(c, _)| c)).await?;
+		let asset = |id: Option<i32>| id.and_then(|id| assets.get(&id).cloned());
+		let rows = cosmetics
+			.into_iter()
+			.map(|(cosmetic, slots)| {
+				let (main, cover) = (asset(cosmetic.asset_id), asset(cosmetic.cover_asset_id));
+				let slots = slots.into_iter().map(|allowed| allowed.slot).collect();
+				(cosmetic.id, (cosmetic, main, cover, slots))
+			})
+			.collect();
+		Ok(Arc::new(Self {
+			rows,
+			groups: load_groups(db).await?,
+		}))
+	}
+
+	fn rows(&self, ids: &[i32]) -> Vec<CosmeticRow> {
+		ids.iter().filter_map(|id| self.rows.get(id).cloned()).collect()
+	}
+}
 
 pub(super) type Groups = HashMap<i32, (cosmetic_group::Model, Vec<BodySlot>)>;
 
@@ -396,7 +477,7 @@ impl CosmeticInfo {
 
 pub(super) async fn group_cosmetics(
 	cosmetics: Vec<CosmeticRow>,
-	groups: Groups,
+	groups: &Groups,
 	cache: Cache<i32, CachedAssetInfo>,
 	s3_bucket: Arc<Bucket>,
 	public_url: &str,
@@ -416,7 +497,7 @@ pub(super) async fn group_cosmetics(
 		variants.push((cosmetic, allowed_slots, variant));
 	}
 
-	Ok(bucket_variants(variants, &groups))
+	Ok(bucket_variants(variants, groups))
 }
 
 fn bucket_variants(

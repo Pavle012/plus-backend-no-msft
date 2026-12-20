@@ -6,11 +6,12 @@ use aide::{
 };
 use axum::{Json, extract::State, response::NoContent};
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::{player_custom_status, prelude::*};
+use entities::{player_custom_status, prelude::*, user};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-	sea_query::OnConflict,
+	QuerySelect, TransactionTrait,
+	sea_query::{OnConflict, extension::postgres::PgFunc},
 };
 use serde::Deserialize;
 use tokio::time::interval;
@@ -40,11 +41,15 @@ struct CustomStatusBody {
 	expires_at: Option<DateTime<Utc>>,
 }
 
-fn from_row(row: player_custom_status::Model) -> CustomStatus {
-	CustomStatus {
-		text: row.text,
-		expires_at: row.expires_at.map(|at| at.with_timezone(&Utc)),
-	}
+pub(crate) fn live(
+	text: String,
+	expires_at: Option<DateTime<FixedOffset>>,
+) -> Option<CustomStatus> {
+	let custom_status = CustomStatus {
+		text,
+		expires_at: expires_at.map(|at| at.with_timezone(&Utc)),
+	};
+	custom_status.is_live(Utc::now()).then_some(custom_status)
 }
 
 pub(crate) async fn load(
@@ -54,8 +59,7 @@ pub(crate) async fn load(
 	Ok(PlayerCustomStatus::find_by_id(user_id)
 		.one(db)
 		.await?
-		.map(from_row)
-		.filter(|custom_status| custom_status.is_live(Utc::now())))
+		.and_then(|row| live(row.text, row.expires_at)))
 }
 
 fn view_doc(op: TransformOperation) -> TransformOperation {
@@ -218,32 +222,41 @@ pub(in crate::api) fn spawn_custom_status_sweeper(state: ApiState) {
 
 async fn sweep(state: &ApiState) -> Result<(), DbErr> {
 	let now = Utc::now();
-	PlayerCustomStatus::delete_many()
+	let txn = state.database.begin().await?;
+	let users = PlayerCustomStatus::delete_many()
 		.filter(
 			player_custom_status::Column::ExpiresAt
 				.lte(DateTime::<FixedOffset>::from(now)),
 		)
-		.exec(&state.database)
+		.exec_with_returning(&txn)
+		.await?
+		.into_iter()
+		.map(|status| status.user_id)
+		.collect::<Vec<_>>();
+	if users.is_empty() {
+		return Ok(());
+	}
+	let mut players = User::find()
+		.select_only()
+		.column(user::Column::MinecraftUuid)
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(users)))
+		.into_tuple::<Uuid>()
+		.all(&txn)
 		.await?;
+	txn.commit().await?;
 
-	let expired = {
+	{
 		let mut runtimes = state.realtime.player_runtime.write().await;
-		runtimes
-			.iter_mut()
-			.filter_map(|(player, runtime)| {
-				if runtime
+		players.retain(|player| {
+			runtimes.get_mut(player).is_some_and(|runtime| {
+				runtime
 					.custom_status
-					.as_ref()
-					.is_none_or(|custom_status| custom_status.is_live(now))
-				{
-					return None;
-				}
-				runtime.custom_status = None;
-				Some(*player)
+					.take_if(|custom_status| !custom_status.is_live(now))
+					.is_some()
 			})
-			.collect::<Vec<_>>()
-	};
-	for player in expired {
+		});
+	}
+	for player in players {
 		presence_changed(state, player, PresenceCause::Override).await;
 	}
 	Ok(())

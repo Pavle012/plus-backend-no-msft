@@ -21,7 +21,7 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-	sea_query::OnConflict,
+	sea_query::{OnConflict, extension::postgres::PgFunc},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -116,7 +116,11 @@ pub(crate) async fn load_social_settings_for(
 		return Ok(HashMap::new());
 	}
 	Ok(SocialSettings::find()
-		.filter(social_settings::Column::UserId.is_in(user_ids))
+		.filter(
+			social_settings::Column::UserId
+				.into_expr()
+				.eq(PgFunc::any(user_ids)),
+		)
 		.all(db)
 		.await?
 		.into_iter()

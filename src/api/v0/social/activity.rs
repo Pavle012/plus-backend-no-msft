@@ -56,16 +56,6 @@ pub(crate) async fn last_seen_of(
 		.collect())
 }
 
-pub(crate) async fn shows_activity(
-	db: &impl ConnectionTrait,
-	user_id: i32,
-) -> Result<bool, DbErr> {
-	Ok(PlayerProfiles::find_by_id(user_id)
-		.one(db)
-		.await?
-		.is_none_or(|profile| profile.show_recent_activity))
-}
-
 fn host_of(server: &str) -> Option<String> {
 	let server = server.trim();
 	if server.is_empty() || server.len() > MAX_HOST_LEN + 8 {
@@ -335,14 +325,18 @@ pub(crate) async fn owner_disconnected(state: &ApiState, owner: Uuid) {
 }
 
 fn remember_ended(state: &ApiState, owner: Uuid, ended: Option<EndedActivity>) {
-	let window = Duration::from_secs(state.settings.get().social.online_debounce_secs);
+	let Some(ended) = ended else {
+		return;
+	};
 	let mut presence = state.realtime.friend_presence.lock();
-	presence
-		.ended_activities
-		.retain(|_, ended| ended.ended_at.elapsed() < window);
-	if let Some(ended) = ended {
-		presence.ended_activities.insert(owner, ended);
+	if presence.ended_activities.len() == presence.ended_activities.capacity() {
+		let window = Duration::from_secs(state.settings.get().social.online_debounce_secs);
+		let now = Instant::now();
+		presence
+			.ended_activities
+			.retain(|_, ended| now.duration_since(ended.ended_at) < window);
 	}
+	presence.ended_activities.insert(owner, ended);
 }
 
 pub(crate) async fn set_visible(state: &ApiState, owner: Uuid, show_activity: bool) {

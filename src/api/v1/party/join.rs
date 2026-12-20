@@ -25,7 +25,7 @@ use super::{
 	PartyError,
 	models::{HostedJoinRequest, HostedJoinResult},
 	play::session_error,
-	roster::{connected, current_party, require_party},
+	roster::{connected, current_party, lock_party, require_party},
 };
 use crate::api::{
 	ApiState,
@@ -227,7 +227,7 @@ pub(in crate::api) async fn request_hosted_join(
 		return Err(PartyError::RateLimited(wait));
 	}
 
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(state, player, None).await?;
 	let (party, _) = require_party(state, player.id).await?;
 	let session = load_session(state, session_id)
 		.await
@@ -313,7 +313,7 @@ pub(in crate::api) async fn respond_to_hosted_join(
 	allow: bool,
 	impersonation: Option<Impersonation>,
 ) -> Result<(), PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(state, host, None).await?;
 	let request = state
 		.party
 		.joins

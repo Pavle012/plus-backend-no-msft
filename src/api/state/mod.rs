@@ -7,8 +7,17 @@ mod perf_regression;
 mod persistence;
 mod realtime;
 
-use std::{collections::HashSet, net::IpAddr, ops::Deref, sync::Arc, time::Duration};
+use std::{
+	collections::HashSet,
+	fs,
+	net::IpAddr,
+	ops::Deref,
+	sync::{Arc, atomic::AtomicU64},
+	time::Duration,
+};
 
+use axum::body::Bytes;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use entities::prelude::*;
 use migrations::{Migrator, MigratorTrait};
 use moka::future::Cache;
@@ -19,6 +28,7 @@ use pasetors::{
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use s3::{Bucket, creds::Credentials};
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, EntityTrait};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 pub(in crate::api) use self::{
@@ -32,14 +42,15 @@ pub(in crate::api) use self::{
 	},
 	realtime::{
 		ActiveEmote, Activity, ActivityKind, ClientFeature, ConnectionCounts,
-		ConnectionId, CustomStatus, EndedActivity, PlayerRuntimeState, PlaytimeSession,
-		PresenceView,
+		ConnectionId, CustomStatus, EncounterTracker, EndedActivity, PairAccrual,
+		PlayerLocks, PlayerRuntimeState, PlaytimeSession, PresenceView,
 		RealtimeConnection, RealtimeState, effective_status, holds_game_connection,
 		shows_badge, visible_custom_status,
 	},
 };
 use uuid::Uuid;
 
+use self::persistence::flush_playtime;
 use crate::{
 	api::{
 		api_tokens::ApiTokens,
@@ -53,13 +64,14 @@ use crate::{
 		v0::{
 			account::links::{self, DiscordOAuth},
 			bonuses::{self, BonusCatalog},
-			cosmetics::{CachedAssetInfo, CosmeticInfo, spawn_catalog_notifier},
+			cosmetics::{CachedAssetInfo, Catalog, spawn_catalog_notifier},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
+			websocket::sessions_closed,
 		},
 		v1::SyncStorage,
 		v1::party::PartyRuntime,
 	},
-	commands::ServeArgs,
+	commands::{Secret, ServeArgs},
 	paynow::PayNowClient,
 	store::pricing::RegionCache,
 	utils::{debounce::Debouncer, pending_codes::PendingCodes},
@@ -67,6 +79,11 @@ use crate::{
 
 /// How long to wait for a free database connection before giving up.
 const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A new connection starts with no prepared statements, so keep them a while.
+const DATABASE_IDLE_TIMEOUT: Duration = HOUR;
+const DATABASE_MAX_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// Files kept back from websockets for requests, the database and object storage.
+const RESERVED_FILES: usize = 2048;
 /// How long a player must wait between global chat messages.
 /// Filters are a closed set (type x sort_by x sort), so this never evicts.
 const COSMETICS_LIST_ENTRIES: u64 = 256;
@@ -131,6 +148,8 @@ const BONUS_PREVIEW_WINDOW: Duration = Duration::from_secs(60);
 const BONUS_PREVIEWS_PER_WINDOW: u32 = 30;
 const COLOR_SLOT_SCANS: u64 = 10_000;
 const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_IDLE_PER_HOST: usize = 32;
 
 const USER_AGENT: &str = "PolyPlus Backend";
 
@@ -156,6 +175,11 @@ pub(super) struct ApiStateInner {
 	pub(super) s3_public_url: Arc<str>,
 	pub(super) asset_cache: Cache<i32, CachedAssetInfo>,
 	pub(super) realtime: RealtimeState,
+	/// Websockets that may be open at once, so files are left for the rest.
+	pub(super) socket_slots: Arc<Semaphore>,
+	/// Clients being set up at once, so a reconnect storm leaves database
+	/// connections for everyone else.
+	pub(super) connect_permits: Semaphore,
 	pub(super) impersonations: Impersonations,
 	pub(super) equipment_persist: PersistQueue<
 		EquipmentPersistence,
@@ -208,7 +232,10 @@ pub(super) struct ApiStateInner {
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
 	/// `/cosmetics` results keyed by their filters. Dropped on catalog changes;
 	/// the TTL picks up purchase counts for popularity sorting.
-	pub(super) cosmetics_list: Cache<String, Arc<Vec<CosmeticInfo>>>,
+	pub(super) cosmetics_list: Cache<String, Bytes>,
+	pub(super) cosmetics_catalog: Cache<u64, Arc<Catalog>>,
+	/// Part of both keys, so that a load an edit overtook is never served.
+	pub(super) catalog_generation: AtomicU64,
 	pub(super) pricing_regions: RegionCache,
 	pub(super) social_settings_limit: RateLimiter<i32>,
 	pub(super) profile_edit_limit: RateLimiter<i32>,
@@ -268,14 +295,20 @@ impl ApiState {
 			perf_regression::spawn_profile_prune(database.clone(), storage.clone());
 		}
 
+		let sockets = max_sockets();
+		info!(sockets, "Websockets allowed at once");
+
 		ApiState(Arc::new(ApiStateInner {
 			paynow: PayNowApiState::new(args),
 			client: build_http_client(),
 			asset_client: build_asset_client(),
-			paseto_key: SymmetricKey::generate()
-				.expect("Unable to generate paseto signing key"),
+			paseto_key: token_key(&args.token_key),
 			asset_cache,
 			realtime,
+			socket_slots: Arc::new(Semaphore::new(sockets)),
+			connect_permits: Semaphore::new(
+				usize::try_from(args.database_max_connections / 2).unwrap_or(1).max(1),
+			),
 			impersonations: Impersonations::default(),
 			equipment_persist: persistence::spawn_equipment_queue(
 				database.clone(),
@@ -430,6 +463,8 @@ impl ApiState {
 				.max_capacity(COSMETICS_LIST_ENTRIES)
 				.time_to_live(COSMETICS_LIST_TTL)
 				.build(),
+			cosmetics_catalog: Cache::builder().time_to_live(COSMETICS_LIST_TTL).build(),
+			catalog_generation: AtomicU64::default(),
 			pricing_regions: RegionCache::new(),
 			social_settings_limit: lockouts.limiter(
 				"social_settings",
@@ -457,6 +492,15 @@ impl ApiState {
 			database,
 			catalog_updates,
 		}))
+	}
+
+	pub(super) async fn save_pending(&self) {
+		tokio::join!(
+			self.equipment_persist.flushed(|_| true),
+			self.particle_color_persist.flushed(|_| true),
+			flush_playtime(&self.database, &self.realtime.playtime),
+			sessions_closed(),
+		);
 	}
 
 	pub(super) async fn refresh_asset_cache(
@@ -510,6 +554,9 @@ async fn connect_database(
 
 		opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
 		opts.max_connections(max_connections);
+		opts.min_connections(max_connections / 2);
+		opts.idle_timeout(DATABASE_IDLE_TIMEOUT);
+		opts.max_lifetime(DATABASE_MAX_LIFETIME);
 		// sqlx already pings every connection as it returns to the pool.
 		opts.test_before_acquire(false);
 		opts.sqlx_logging(false);
@@ -574,9 +621,37 @@ fn connect_s3_bucket(args: &ServeArgs) -> Arc<Bucket> {
 	.into()
 }
 
+/// Without a configured key every restart signs everyone out at once.
+fn token_key(configured: &Secret) -> SymmetricKey<V4> {
+	if configured.is_empty() {
+		return SymmetricKey::generate().expect("Unable to generate paseto signing key");
+	}
+	STANDARD
+		.decode(configured.expose())
+		.ok()
+		.and_then(|key| SymmetricKey::from(&key).ok())
+		.expect("TOKEN_KEY must be 32 random bytes in base64")
+}
+
+fn max_sockets() -> usize {
+	fs::read_to_string("/proc/self/limits")
+		.ok()
+		.and_then(|limits| open_file_limit(&limits))
+		.map_or(Semaphore::MAX_PERMITS, |limit| {
+			limit.saturating_sub(RESERVED_FILES).max(limit / 2)
+		})
+}
+
+fn open_file_limit(limits: &str) -> Option<usize> {
+	let (_, line) = limits.split_once("Max open files")?;
+	line.split_whitespace().next()?.parse().ok()
+}
+
 fn build_http_client() -> Client {
 	ClientBuilder::new()
 		.https_only(true)
+		.timeout(HTTP_TIMEOUT)
+		.pool_max_idle_per_host(HTTP_IDLE_PER_HOST)
 		.user_agent(USER_AGENT)
 		.build()
 		.expect("Unable to build reqwest client")
@@ -669,4 +744,17 @@ async fn refresh_asset_cache(
 	}
 
 	Ok(refresh)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::open_file_limit;
+
+	#[test]
+	fn the_soft_open_file_limit_is_read_from_proc() {
+		let limits = "Max processes             63432  63432  processes\n\
+		              Max open files            65536  524288 files\n";
+		assert_eq!(open_file_limit(limits), Some(65536));
+		assert_eq!(open_file_limit("Max open files  unlimited  unlimited files"), None);
+	}
 }

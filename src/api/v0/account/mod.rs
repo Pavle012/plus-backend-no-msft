@@ -6,6 +6,8 @@ mod perf;
 mod shared_emotes;
 mod status;
 
+use std::sync::Arc;
+
 use aide::{OperationInput, axum::ApiRouter, openapi::SecurityRequirement};
 use axum::{
 	extract::FromRequestParts,
@@ -321,14 +323,26 @@ fn mint_with(
 	local::encrypt(&state.paseto_key, &claims, None, PASETO_IMPLICIT_ASSERT)
 }
 
+#[derive(Clone)]
+struct ValidatedClaims {
+	token: Arc<str>,
+	claims: Arc<Claims>,
+}
+
 /// Decrypts and validates the request's token, handing back its claims.
 fn token_claims(
-	parts: &Parts,
+	parts: &mut Parts,
 	state: &ApiState,
-) -> Result<Claims, (StatusCode, &'static str)> {
+) -> Result<Arc<Claims>, (StatusCode, &'static str)> {
 	let token = request_token(parts, state)?;
 
-	local::decrypt(
+	if let Some(validated) = parts.extensions.get::<ValidatedClaims>()
+		&& *validated.token == *token
+	{
+		return Ok(validated.claims.clone());
+	}
+
+	let claims = local::decrypt(
 		&state.paseto_key,
 		&UntrustedToken::<Local, V4>::try_from(token)
 			.map_err(|_| INVALID_AUTHORIZATION_ERR)?,
@@ -339,7 +353,15 @@ fn token_claims(
 	.map_err(|_| INVALID_AUTHORIZATION_ERR)?
 	.payload_claims()
 	.cloned()
-	.ok_or(MISSING_AUTHORIZATION_ERR)
+	.map(Arc::new)
+	.ok_or(MISSING_AUTHORIZATION_ERR)?;
+
+	let token = token.into();
+	parts.extensions.insert(ValidatedClaims {
+		token,
+		claims: claims.clone(),
+	});
+	Ok(claims)
 }
 
 fn full_path(parts: &Parts) -> &str {
@@ -495,9 +517,8 @@ impl FromRequestParts<ApiState> for TokenAccess {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		Ok(Self::from_claims(
-			&token_claims(parts, state).map_err(IntoResponse::into_response)?,
-		))
+		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		Ok(Self::from_claims(&claims))
 	}
 }
 
@@ -595,6 +616,8 @@ impl FromRequestParts<ApiState> for AuthenticatedPlayer {
 				)
 					.into_response()
 			})?;
+
+		state.realtime.welcome_stranger(uuid).await;
 
 		if player.blacklisted {
 			return Err(BLACKLISTED_ERR.into_response());

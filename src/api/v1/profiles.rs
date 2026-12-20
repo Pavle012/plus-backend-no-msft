@@ -18,7 +18,8 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveValue::Set, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter,
+	ActiveValue::Set, ColumnTrait, Condition, EntityTrait, JoinType, PaginatorTrait,
+	QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationDef,
 	sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
@@ -241,11 +242,13 @@ async fn view(
 	}
 
 	let db = &state.database;
-	let target = User::find()
+	let (target, profile) = User::find()
+		.select_also(PlayerProfiles)
+		.join(JoinType::LeftJoin, profile_of_user())
 		.filter(user::Column::MinecraftUuid.eq(player))
 		.one(db)
 		.await?
-		.filter(|target| !target.blacklisted)
+		.filter(|(target, _)| !target.blacklisted)
 		.ok_or(SocialApiError::NotFound)?;
 	let is_self = target.id == viewer.id;
 
@@ -271,16 +274,18 @@ async fn view(
 		}
 	}
 
-	let friendship = Relationships::find()
-		.filter(relationships::Column::UserAId.eq(viewer.id.min(target.id)))
-		.filter(relationships::Column::UserBId.eq(viewer.id.max(target.id)))
-		.one(db)
-		.await?
-		.filter(|_| !is_self);
+	let friendship = if is_self {
+		None
+	} else {
+		Relationships::find()
+			.filter(relationships::Column::UserAId.eq(viewer.id.min(target.id)))
+			.filter(relationships::Column::UserBId.eq(viewer.id.max(target.id)))
+			.one(db)
+			.await?
+	};
 	let is_friend = friendship.is_some();
 
-	let settings =
-		ProfileSettings::of(PlayerProfiles::find_by_id(target.id).one(db).await?);
+	let settings = ProfileSettings::of(profile);
 	if !allows(settings.visibility, is_self, is_friend) {
 		return Err(SocialApiError::NotFound);
 	}
@@ -356,7 +361,8 @@ async fn view(
 				.player_runtime
 				.read()
 				.await
-				.get(&target.minecraft_uuid),
+				.get(&target.minecraft_uuid)
+				.map(Box::as_ref),
 		)
 		.activity
 		.map(|activity| Activity {
@@ -397,6 +403,13 @@ async fn view(
 	}))
 }
 
+fn profile_of_user() -> RelationDef {
+	User::belongs_to(PlayerProfiles)
+		.from(user::Column::Id)
+		.to(player_profiles::Column::UserId)
+		.into()
+}
+
 async fn mutual_friends(
 	state: &ApiState,
 	viewer_id: i32,
@@ -414,26 +427,27 @@ async fn mutual_friends(
 		});
 	}
 
-	let hidden = PlayerProfiles::find()
-		.filter(player_profiles::Column::UserId.is_in(common.clone()))
-		.filter(player_profiles::Column::ShowInMutualFriends.eq(false))
+	let shown = User::find()
+		.join(JoinType::LeftJoin, profile_of_user())
+		.filter(user::Column::Id.is_in(common))
+		.filter(
+			player_profiles::Column::ShowInMutualFriends
+				.is_null()
+				.or(player_profiles::Column::ShowInMutualFriends.eq(true)),
+		)
+		.order_by_asc(user::Column::Id)
+		.select_only()
+		.column(user::Column::MinecraftUuid)
+		.column(user::Column::Blacklisted)
+		.into_tuple::<(Uuid, bool)>()
 		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|row| row.user_id)
-		.collect::<HashSet<_>>();
-	let shown = common
-		.into_iter()
-		.filter(|id| !hidden.contains(id))
-		.collect::<BTreeSet<_>>();
+		.await?;
 
-	let heads = User::find()
-		.filter(user::Column::Id.is_in(shown.iter().copied().take(MUTUAL_FRIENDS_SHOWN)))
-		.filter(user::Column::Blacklisted.eq(false))
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|user| user.minecraft_uuid)
+	let heads = shown
+		.iter()
+		.take(MUTUAL_FRIENDS_SHOWN)
+		.filter(|(_, blacklisted)| !blacklisted)
+		.map(|(player, _)| *player)
 		.collect();
 	Ok(MutualFriends {
 		count: shown.len() as u64,
@@ -446,29 +460,16 @@ async fn shared_groups(
 	viewer_id: i32,
 	target_id: i32,
 ) -> Result<Vec<SharedGroup>, SocialApiError> {
-	let viewer_groups = GroupMembers::find()
-		.filter(group_members::Column::UserId.eq(viewer_id))
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|member| member.group_id)
-		.collect::<Vec<_>>();
-	if viewer_groups.is_empty() {
-		return Ok(Vec::new());
-	}
-	let shared = GroupMembers::find()
-		.filter(group_members::Column::UserId.eq(target_id))
-		.filter(group_members::Column::GroupId.is_in(viewer_groups))
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|member| member.group_id)
-		.collect::<Vec<_>>();
-	if shared.is_empty() {
-		return Ok(Vec::new());
-	}
+	let groups_with = |user_id: i32| {
+		GroupMembers::find()
+			.filter(group_members::Column::UserId.eq(user_id))
+			.select_only()
+			.column(group_members::Column::GroupId)
+			.into_query()
+	};
 	Ok(Groups::find()
-		.filter(groups::Column::Id.is_in(shared))
+		.filter(groups::Column::Id.in_subquery(groups_with(viewer_id)))
+		.filter(groups::Column::Id.in_subquery(groups_with(target_id)))
 		.filter(groups::Column::Kind.eq(GroupKind::Group))
 		.all(&state.database)
 		.await?

@@ -250,11 +250,10 @@ async fn player_cosmetics(
 
 	let equipped = PlayerEquippedCosmetic::find()
 		.filter(player_equipped_cosmetic::Column::PlayerId.eq(player.id))
-		.find_also_related(Cosmetic)
 		.all(db)
 		.await?
 		.into_iter()
-		.filter_map(|(row, cosmetic)| cosmetic.map(|_| (row.slot, row.cosmetic_id)))
+		.map(|row| (row.slot, row.cosmetic_id))
 		.collect();
 
 	let discoveries = PlayerSetDiscovery::find()
@@ -282,7 +281,9 @@ async fn player_cosmetics(
 			.one(db)
 			.await?
 	);
-	let live = live_state(state.realtime.player_runtime.read().await.get(&uuid));
+	let live = live_state(
+		state.realtime.player_runtime.read().await.get(&uuid).map(Box::as_ref),
+	);
 
 	Ok(Json(PlayerCosmeticsResponse {
 		uuid,

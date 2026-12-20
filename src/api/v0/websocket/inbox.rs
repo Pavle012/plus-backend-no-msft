@@ -1,11 +1,13 @@
-use std::{collections::VecDeque, io, time::Duration};
+use std::{collections::VecDeque, io, mem, time::Duration};
 
 use axum::extract::ws::{Message, WebSocket};
-use futures::{Stream, StreamExt as _};
+use futures::{SinkExt as _, Stream, StreamExt as _};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout};
 
+use super::outbound::{Outbound, PacketReceiver, write_queued};
+
 const PING_EVERY: Duration = Duration::from_secs(20);
-/// Silent for this many pings, 60 seconds in all, and the client is gone.
+/// Silent for this many pings, 80 seconds at most, and the client is gone.
 const MAX_UNANSWERED: u32 = 2;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages held while a connection is set up. Past this they wait in the socket.
@@ -24,6 +26,7 @@ pub(super) struct Inbox {
 	queued: VecDeque<Message>,
 	pings: Interval,
 	unanswered: u32,
+	heard: bool,
 }
 
 impl Inbox {
@@ -34,6 +37,7 @@ impl Inbox {
 			queued: VecDeque::new(),
 			pings,
 			unanswered: 0,
+			heard: false,
 		}
 	}
 
@@ -49,7 +53,7 @@ impl Inbox {
 		tokio::select! {
 			biased;
 			message = socket.next() => {
-				self.unanswered = 0;
+				self.heard = true;
 				message.map_or(Incoming::Closed, Incoming::Message)
 			}
 			_ = self.pings.tick() => Incoming::PingDue,
@@ -58,11 +62,22 @@ impl Inbox {
 
 	/// Whether the client is still there as far as anyone can tell.
 	pub(super) async fn ping(&mut self, socket: &mut WebSocket) -> bool {
-		self.expects_answer() && send(socket, Message::Ping(Vec::new().into())).await.is_ok()
+		let heard = self.heard;
+		self.expects_answer()
+			&& (heard || send(socket, Message::Ping(Vec::new().into())).await.is_ok())
+	}
+
+	/// What the client sent before it left, which still counts.
+	pub(super) fn into_queued(self) -> VecDeque<Message> {
+		self.queued
 	}
 
 	fn expects_answer(&mut self) -> bool {
-		self.unanswered += 1;
+		self.unanswered = if mem::take(&mut self.heard) {
+			0
+		} else {
+			self.unanswered + 1
+		};
 		self.unanswered <= MAX_UNANSWERED
 	}
 
@@ -80,10 +95,13 @@ impl Inbox {
 		loop {
 			tokio::select! {
 				done = &mut work => return Some(done),
-				message = socket.next(), if self.queued.len() < MAX_QUEUED => match message {
-					Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-					None | Some(Err(_) | Ok(Message::Close(_))) => return None,
-					Some(Ok(message)) => self.queued.push_back(message),
+				message = socket.next(), if self.queued.len() < MAX_QUEUED => {
+					self.heard = true;
+					match message {
+						Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+						None | Some(Err(_) | Ok(Message::Close(_))) => return None,
+						Some(Ok(message)) => self.queued.push_back(message),
+					}
 				}
 			}
 		}
@@ -91,10 +109,29 @@ impl Inbox {
 }
 
 /// A client that stops reading would otherwise hold its connection forever.
-pub(super) async fn send(socket: &mut WebSocket, message: Message) -> Result<(), axum::Error> {
-	timeout(WRITE_TIMEOUT, socket.send(message))
+async fn in_time(
+	write: impl Future<Output = Result<(), axum::Error>>,
+) -> Result<(), axum::Error> {
+	timeout(WRITE_TIMEOUT, write)
 		.await
 		.unwrap_or_else(|_| Err(axum::Error::new(io::Error::from(io::ErrorKind::TimedOut))))
+}
+
+pub(super) async fn send(socket: &mut WebSocket, message: Message) -> Result<(), axum::Error> {
+	in_time(socket.send(message)).await
+}
+
+/// Lets the close reply out before the socket is dropped.
+pub(super) async fn flush(socket: &mut WebSocket) -> Result<(), axum::Error> {
+	in_time(socket.flush()).await
+}
+
+pub(super) async fn send_queued(
+	socket: &mut WebSocket,
+	first: Outbound,
+	rx: &mut PacketReceiver,
+) -> Result<(), axum::Error> {
+	in_time(write_queued(socket, first, rx)).await
 }
 
 #[cfg(test)]
@@ -112,10 +149,10 @@ mod tests {
 	#[tokio::test]
 	async fn setup_is_dropped_when_the_client_leaves() {
 		let mut socket = stream::iter([text("early")]);
-		let left = Inbox::new()
-			.unless_closed(&mut socket, pending::<()>())
-			.await;
+		let mut inbox = Inbox::new();
+		let left = inbox.unless_closed(&mut socket, pending::<()>()).await;
 		assert_eq!(left, None);
+		assert_eq!(inbox.into_queued(), [Message::Text("early".into())]);
 
 		let mut socket = stream::iter([Ok(Message::Close(None))]).chain(stream::pending());
 		let left = Inbox::new()
@@ -166,8 +203,9 @@ mod tests {
 		inbox
 			.next(&mut stream::once(ready(Ok(Message::Pong(Vec::new().into())))))
 			.await;
-		assert!(inbox.expects_answer());
-		assert!(inbox.expects_answer());
+		for _ in 0..=MAX_UNANSWERED {
+			assert!(inbox.expects_answer());
+		}
 		assert!(!inbox.expects_answer());
 	}
 }

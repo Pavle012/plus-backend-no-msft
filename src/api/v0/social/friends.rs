@@ -174,7 +174,7 @@ async fn load(
 			.iter()
 			.map(|(_, (uuid, status_override))| {
 				let runtime = runtimes.get(uuid);
-				let mut presence = PresenceView::of(online.contains(uuid), runtime);
+				let mut presence = PresenceView::of(online.contains(uuid), runtime.map(Box::as_ref));
 				if runtime.is_none() {
 					presence.status =
 						effective_status(online.contains(uuid), *status_override);

@@ -9,10 +9,11 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
+use moka::future::Cache;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::api::v0::{
@@ -22,27 +23,29 @@ use crate::api::v0::{
 	websocket::{
 		SharedEmoteRequests,
 		colors::SlotColors,
-		structs::{ClientBoundPacket, EmoteAnchor, PetPlay, SharedEmote},
+		outbound::{PacketSender, Subscriptions},
+		structs::{EmoteAnchor, PetPlay, SharedEmote},
 	},
 };
 
 pub type ConnectionId = Uuid;
+
+const MAX_STRANGERS: u64 = 150_000;
+const STRANGER_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Everything the websocket layer keeps in memory, shared across connections.
 #[derive(Debug, Clone, Default)]
 pub struct RealtimeState {
 	pub connections: Arc<RwLock<HashMap<ConnectionId, RealtimeConnection>>>,
 	pub connections_by_owner: Arc<RwLock<HashMap<Uuid, HashSet<ConnectionId>>>>,
-	pub player_runtime: Arc<RwLock<HashMap<Uuid, PlayerRuntimeState>>>,
+	/// Boxed, so growing the map moves pointers and not every player's state.
+	pub player_runtime: Arc<RwLock<HashMap<Uuid, Box<PlayerRuntimeState>>>>,
+	pub strangers: Strangers,
 	pub watchers: Arc<RwLock<HashMap<Uuid, HashSet<ConnectionId>>>>,
 	/// Delegates' sockets, keyed by the player they act as. They get that
 	/// player's packets but are not their connection: no presence, no session.
-	pub delegate_listeners: Arc<
-		RwLock<HashMap<Uuid, HashMap<ConnectionId, mpsc::UnboundedSender<ClientBoundPacket>>>>,
-	>,
-	pub impersonation_listeners: Arc<
-		RwLock<HashMap<Uuid, HashMap<ConnectionId, mpsc::UnboundedSender<ClientBoundPacket>>>>,
-	>,
+	pub delegate_listeners: Arc<RwLock<HashMap<Uuid, HashMap<ConnectionId, PacketSender>>>>,
+	pub impersonation_listeners: Arc<RwLock<HashMap<Uuid, HashMap<ConnectionId, PacketSender>>>>,
 	pub playtime: PlaytimeSessions,
 	/// Held while a player's play session opens or ends, so the shared map is
 	/// never locked across a query.
@@ -63,7 +66,47 @@ pub struct RealtimeState {
 	pub encounters: Arc<StdMutex<EncounterTracker>>,
 }
 
+/// Players looked up lately who have never used PolyPlus.
+#[derive(Debug, Clone)]
+pub struct Strangers(Cache<Uuid, ()>);
+
+impl Default for Strangers {
+	fn default() -> Self {
+		Self(
+			Cache::builder()
+				.max_capacity(MAX_STRANGERS)
+				.time_to_live(STRANGER_TTL)
+				.build(),
+		)
+	}
+}
+
+impl Strangers {
+	pub fn contains(&self, player: &Uuid) -> bool {
+		self.0.contains_key(player)
+	}
+
+	pub async fn add(&self, player: Uuid) {
+		self.0.insert(player, ()).await;
+	}
+
+	pub async fn remove(&self, player: &Uuid) {
+		self.0.invalidate(player).await;
+	}
+}
+
 impl RealtimeState {
+	/// Whoever already watches them has to hear about what they put on next.
+	pub async fn welcome_stranger(&self, player: Uuid) {
+		if !self.strangers.contains(&player) {
+			return;
+		}
+		if self.watchers.read().await.contains_key(&player) {
+			self.player_runtime.write().await.entry(player).or_default();
+		}
+		self.strangers.remove(&player).await;
+	}
+
 	pub fn next_emote_generation(&self) -> u64 {
 		self.emote_generations.fetch_add(1, Ordering::Relaxed) + 1
 	}
@@ -124,19 +167,37 @@ pub fn holds_game_connection(
 	})
 }
 
+const MIN_LOCK_PRUNE: usize = 1024;
+
 #[derive(Debug, Clone, Default)]
-pub struct PlayerLocks(Arc<StdMutex<HashMap<Uuid, Weak<Mutex<()>>>>>);
+pub struct PlayerLocks(Arc<StdMutex<LockMap>>);
+
+#[derive(Debug, Default)]
+struct LockMap {
+	locks: HashMap<Uuid, Weak<Mutex<()>>>,
+	prune_at: usize,
+}
+
+impl LockMap {
+	/// Amortized: the map has to double before it is scanned again.
+	fn prune(&mut self) {
+		if self.locks.len() >= self.prune_at.max(MIN_LOCK_PRUNE) {
+			self.locks.retain(|_, lock| lock.strong_count() > 0);
+			self.prune_at = self.locks.len() * 2;
+		}
+	}
+}
 
 impl PlayerLocks {
 	pub async fn lock(&self, player: Uuid) -> OwnedMutexGuard<()> {
 		let lock = {
-			let mut locks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-			match locks.get(&player).and_then(Weak::upgrade) {
+			let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+			match map.locks.get(&player).and_then(Weak::upgrade) {
 				Some(lock) => lock,
 				None => {
-					locks.retain(|_, lock| lock.strong_count() > 0);
+					map.prune();
 					let lock = Arc::new(Mutex::new(()));
-					locks.insert(player, Arc::downgrade(&lock));
+					map.locks.insert(player, Arc::downgrade(&lock));
 					lock
 				}
 			}
@@ -180,8 +241,8 @@ pub struct ConnectionCounts {
 #[derive(Debug, Clone)]
 pub struct RealtimeConnection {
 	pub owner: Uuid,
-	pub tx: mpsc::UnboundedSender<ClientBoundPacket>,
-	pub subscriptions: HashSet<Uuid>,
+	pub tx: PacketSender,
+	pub subscriptions: Subscriptions,
 	pub kind: ClientKind,
 	pub access: TokenAccess,
 	pub features: HashSet<ClientFeature>,
@@ -422,7 +483,7 @@ mod lock_tests {
 
 	use uuid::Uuid;
 
-	use super::PlayerLocks;
+	use super::{MIN_LOCK_PRUNE, PlayerLocks};
 
 	#[tokio::test]
 	async fn one_player_waits_while_another_goes_ahead() {
@@ -438,13 +499,18 @@ mod lock_tests {
 		drop(held);
 		drop(free);
 		let _again = locks.lock(busy).await;
-		assert_eq!(locks.0.lock().expect("lock map").len(), 1);
+		for _ in 0..MIN_LOCK_PRUNE * 4 {
+			drop(locks.lock(Uuid::new_v4()).await);
+		}
+		let map = locks.0.lock().expect("lock map");
+		assert!(map.locks.len() <= MIN_LOCK_PRUNE && map.locks.contains_key(&busy));
 	}
 }
 
 #[cfg(test)]
 mod status_tests {
 	use super::*;
+	use crate::api::v0::websocket::outbound::packet_channel;
 
 	#[test]
 	fn effective_status_respects_connection_then_override() {
@@ -467,7 +533,7 @@ mod status_tests {
 
 	#[test]
 	fn launcher_only_connection_shows_no_badge() {
-		let (tx, _rx) = mpsc::unbounded_channel();
+		let (tx, _rx) = packet_channel();
 		let owner = Uuid::new_v4();
 		let launcher = Uuid::new_v4();
 		let game = Uuid::new_v4();
@@ -476,7 +542,7 @@ mod status_tests {
 			RealtimeConnection {
 				owner,
 				tx: tx.clone(),
-				subscriptions: HashSet::new(),
+				subscriptions: Subscriptions::default(),
 				kind: ClientKind::Other,
 				access: TokenAccess::Player,
 				features: HashSet::new(),
@@ -491,7 +557,7 @@ mod status_tests {
 			RealtimeConnection {
 				owner,
 				tx,
-				subscriptions: HashSet::new(),
+				subscriptions: Subscriptions::default(),
 				kind: ClientKind::Game,
 				access: TokenAccess::Player,
 				features: HashSet::new(),
@@ -510,4 +576,27 @@ pub struct PlaytimeSession {
 	/// Row in `play_session` to heartbeat and close.
 	pub session_row_id: i64,
 	pub last_accounted_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_watched_stranger_gets_a_runtime_once_they_sign_in() {
+		let rt = RealtimeState::default();
+		let [watched, unwatched, unseen] = [1, 2, 3].map(Uuid::from_u128);
+		rt.strangers.add(watched).await;
+		rt.strangers.add(unwatched).await;
+		let watcher = HashSet::from([Uuid::from_u128(9)]);
+		rt.watchers.write().await.extend([(watched, watcher.clone()), (unseen, watcher)]);
+
+		for player in [watched, unwatched, unseen] {
+			rt.welcome_stranger(player).await;
+			assert!(!rt.strangers.contains(&player));
+		}
+		let runtimes = rt.player_runtime.read().await;
+		assert_eq!(runtimes.keys().collect::<Vec<_>>(), [&watched]);
+		assert!(!runtimes[&watched].live);
+	}
 }

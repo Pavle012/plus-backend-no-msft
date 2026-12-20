@@ -5,16 +5,17 @@ use entities::{
 	blocks, prelude::*, relationships, sea_orm_active_enums::PlayerStatus, user,
 };
 use sea_orm::{
-	ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Statement,
+	ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
+	Statement, sea_query::UnionType,
 };
-use tokio::time::sleep;
+use tokio::{sync::Semaphore, time::sleep};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
 	state::{ClientFeature, PresenceView},
-	v0::websocket::{send_to_owner_with, structs::ClientBoundPacket},
+	v0::websocket::{send_to_owners_with, structs::ClientBoundPacket},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,12 @@ pub(crate) async fn presence_changed(
 		let presence = current_presence(&state, player).await;
 		announce(&state, player, presence, seen_at, false).await;
 		if !is_connected(&state, player).await {
-			forget_friends(&state, &[player]);
+			state
+				.realtime
+				.friend_presence
+				.lock()
+				.friends
+				.remove(&player);
 		}
 	});
 }
@@ -86,13 +92,23 @@ async fn current_presence(state: &ApiState, player: Uuid) -> PresenceView {
 	let connected = is_connected(state, player).await;
 	PresenceView::of(
 		connected,
-		state.realtime.player_runtime.read().await.get(&player),
+		state
+			.realtime
+			.player_runtime
+			.read()
+			.await
+			.get(&player)
+			.map(Box::as_ref),
 	)
 }
+
+/// When everyone leaves at once, these queue here and not on the pool.
+static LAST_SEEN_WRITES: Semaphore = Semaphore::const_new(4);
 
 fn record_last_seen(state: &ApiState, player: Uuid, seen_at: DateTime<Utc>) {
 	let database = state.database.clone();
 	tokio::spawn(async move {
+		let _permit = LAST_SEEN_WRITES.acquire().await;
 		let statement = Statement::from_sql_and_values(
 			database.get_database_backend(),
 			"INSERT INTO player_last_seen (user_id, last_seen_at) SELECT id, $2 FROM \"user\" \
@@ -150,32 +166,22 @@ async fn announce(
 		}
 	};
 
-	let online = {
-		let connections_by_owner = state.realtime.connections_by_owner.read().await;
-		friends
-			.iter()
-			.filter(|friend| connections_by_owner.contains_key(*friend))
-			.copied()
-			.collect::<Vec<_>>()
-	};
 	let at = if status == PlayerStatus::Offline {
 		seen_at
 	} else {
 		Utc::now()
 	};
-	for friend in online {
-		send_to_owner_with(state, friend, ClientFeature::FriendPresence, || {
-			ClientBoundPacket::FriendPresenceChanged {
-				player,
-				status,
-				custom_status: custom_status.clone(),
-				activity: activity.clone(),
-				at,
-				quiet,
-			}
-		})
-		.await;
-	}
+	send_to_owners_with(state, friends.iter(), ClientFeature::FriendPresence, || {
+		ClientBoundPacket::FriendPresenceChanged {
+			player,
+			status,
+			custom_status: custom_status.clone(),
+			activity: activity.clone(),
+			at,
+			quiet,
+		}
+	})
+	.await;
 }
 
 pub(crate) async fn cached_friends(
@@ -206,59 +212,50 @@ pub(crate) fn forget_friends(state: &ApiState, players: &[Uuid]) {
 	}
 }
 
+/// Friends without a block either way.
 async fn load_friends(
 	db: &impl ConnectionTrait,
 	player: Uuid,
 ) -> Result<HashSet<Uuid>, DbErr> {
-	let Some(player_id) = User::find()
+	let id = User::find()
 		.select_only()
 		.column(user::Column::Id)
 		.filter(user::Column::MinecraftUuid.eq(player))
-		.into_tuple::<i32>()
-		.one(db)
-		.await?
-	else {
-		return Ok(HashSet::new());
-	};
-
-	let mut others = Relationships::find()
-		.filter(
-			relationships::Column::UserAId
-				.eq(player_id)
-				.or(relationships::Column::UserBId.eq(player_id)),
+		.into_query();
+	let friends = Relationships::find()
+		.select_only()
+		.column(relationships::Column::UserBId)
+		.filter(relationships::Column::UserAId.in_subquery(id.clone()))
+		.into_query()
+		.union(
+			UnionType::All,
+			Relationships::find()
+				.select_only()
+				.column(relationships::Column::UserAId)
+				.filter(relationships::Column::UserBId.in_subquery(id.clone()))
+				.into_query(),
 		)
-		.all(db)
-		.await?
-		.into_iter()
-		.map(|row| {
-			if row.user_a_id == player_id {
-				row.user_b_id
-			} else {
-				row.user_a_id
-			}
-		})
-		.collect::<HashSet<_>>();
-	if others.is_empty() {
-		return Ok(HashSet::new());
-	}
-
-	for block in Blocks::find()
-		.filter(
-			blocks::Column::BlockerId
-				.eq(player_id)
-				.or(blocks::Column::BlockedId.eq(player_id)),
+		.to_owned();
+	let blocked = Blocks::find()
+		.select_only()
+		.column(blocks::Column::BlockedId)
+		.filter(blocks::Column::BlockerId.in_subquery(id.clone()))
+		.into_query()
+		.union(
+			UnionType::All,
+			Blocks::find()
+				.select_only()
+				.column(blocks::Column::BlockerId)
+				.filter(blocks::Column::BlockedId.in_subquery(id))
+				.into_query(),
 		)
-		.all(db)
-		.await?
-	{
-		others.remove(&block.blocker_id);
-		others.remove(&block.blocked_id);
-	}
+		.to_owned();
 
 	Ok(User::find()
 		.select_only()
 		.column(user::Column::MinecraftUuid)
-		.filter(user::Column::Id.is_in(others))
+		.filter(user::Column::Id.in_subquery(friends))
+		.filter(user::Column::Id.not_in_subquery(blocked))
 		.into_tuple::<Uuid>()
 		.all(db)
 		.await?

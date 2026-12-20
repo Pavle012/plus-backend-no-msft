@@ -33,6 +33,7 @@ use entities::{
 use sea_orm::{
 	ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
 	QueryFilter, QuerySelect, Statement,
+	sea_query::{Query, UnionType, extension::postgres::PgFunc},
 };
 use uuid::Uuid;
 
@@ -236,7 +237,11 @@ async fn user_ids(
 		.select_only()
 		.column(user::Column::Id)
 		.column(user::Column::MinecraftUuid)
-		.filter(user::Column::MinecraftUuid.is_in(players))
+		.filter(
+			user::Column::MinecraftUuid
+				.into_expr()
+				.eq(PgFunc::any(players.into_iter().collect::<Vec<_>>())),
+		)
 		.into_tuple::<(i32, Uuid)>()
 		.all(db)
 		.await?
@@ -260,18 +265,25 @@ pub(crate) async fn friend_pairs_among(
 		return Ok(Vec::new());
 	}
 	let all_ids = ids.keys().copied().collect::<Vec<_>>();
+	let a_in = |ids: &[i32]| {
+		relationships::Column::UserAId.into_expr().eq(PgFunc::any(ids.to_vec()))
+	};
+	let b_in = |ids: &[i32]| {
+		relationships::Column::UserBId.into_expr().eq(PgFunc::any(ids.to_vec()))
+	};
 	Ok(Relationships::find()
-		.filter(relationships::Column::UserAId.is_in(all_ids.clone()))
-		.filter(relationships::Column::UserBId.is_in(all_ids))
+		.select_only()
+		.columns([relationships::Column::UserAId, relationships::Column::UserBId])
 		.filter(
-			relationships::Column::UserAId
-				.is_in(focus_ids.clone())
-				.or(relationships::Column::UserBId.is_in(focus_ids)),
+			Condition::any()
+				.add(a_in(&focus_ids).and(b_in(&all_ids)))
+				.add(b_in(&focus_ids).and(a_in(&all_ids))),
 		)
+		.into_tuple::<(i32, i32)>()
 		.all(db)
 		.await?
 		.into_iter()
-		.filter_map(|row| Some((*ids.get(&row.user_a_id)?, *ids.get(&row.user_b_id)?)))
+		.filter_map(|(a, b)| Some((*ids.get(&a)?, *ids.get(&b)?)))
 		.collect())
 }
 
@@ -282,30 +294,29 @@ pub(crate) async fn friends_of(
 	let Some(player_id) = user_ids(db, [player]).await?.into_keys().next() else {
 		return Ok(HashSet::new());
 	};
-	let others = Relationships::find()
-		.filter(
-			relationships::Column::UserAId
-				.eq(player_id)
-				.or(relationships::Column::UserBId.eq(player_id)),
-		)
-		.all(db)
-		.await?
-		.into_iter()
-		.map(|row| {
-			if row.user_a_id == player_id {
-				row.user_b_id
-			} else {
-				row.user_a_id
-			}
-		})
-		.collect::<HashSet<_>>();
-	if others.is_empty() {
-		return Ok(HashSet::new());
-	}
+	let others = |theirs, mine: relationships::Column| {
+		Query::select()
+			.column(theirs)
+			.from(Relationships)
+			.and_where(mine.eq(player_id))
+			.to_owned()
+	};
 	Ok(User::find()
 		.select_only()
 		.column(user::Column::MinecraftUuid)
-		.filter(user::Column::Id.is_in(others))
+		.filter(
+			user::Column::Id.in_subquery(
+				others(relationships::Column::UserBId, relationships::Column::UserAId)
+					.union(
+						UnionType::All,
+						others(
+							relationships::Column::UserAId,
+							relationships::Column::UserBId,
+						),
+					)
+					.to_owned(),
+			),
+		)
 		.into_tuple::<Uuid>()
 		.all(db)
 		.await?

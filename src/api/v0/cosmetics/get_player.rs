@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use aide::{
 	OperationIo,
@@ -12,9 +12,12 @@ use axum::{
 	response::IntoResponse,
 };
 use chrono::{DateTime, FixedOffset};
-use entities::{cosmetic_allowed_slot, sea_orm_active_enums::BodySlot};
+use entities::{
+	player_equipped_cosmetic, player_owned_cosmetic, prelude::*,
+	sea_orm_active_enums::CosmeticType, user,
+};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait as _, EntityTrait, QueryFilter, QueryTrait as _};
+use sea_orm::{ColumnTrait as _, DbErr, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -24,8 +27,8 @@ use crate::api::{
 	v0::{
 		account::OptionalAuthenticationExtractor,
 		cosmetics::{
-			CosmeticInfo, EmoteInfo, EquippedCosmetics, group_cosmetics, load_assets,
-			load_groups, may_wear,
+			Catalog, CosmeticInfo, EmoteInfo, EquippedCosmetics, group_cosmetics,
+			may_wear_anything,
 		},
 	},
 };
@@ -35,7 +38,9 @@ pub enum ResponseError {
 	#[error("Authentication was not given, so a player query parameter is required")]
 	PlayerRequired,
 	#[error("Unable to fetch user data from database: {0}")]
-	DatabaseFetch(#[from] sea_orm::error::DbErr),
+	DatabaseFetch(#[from] DbErr),
+	#[error("Unable to fetch the cosmetic catalog from database: {0}")]
+	Catalog(#[from] Arc<DbErr>),
 	#[error("Unable to read assets from object storage: {0}")]
 	S3(#[from] s3::error::S3Error),
 }
@@ -70,7 +75,9 @@ impl IntoResponse for ResponseError {
 			match self {
 				ResponseError::PlayerRequired => StatusCode::BAD_REQUEST,
 				ResponseError::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
-				ResponseError::DatabaseFetch(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				ResponseError::DatabaseFetch(_) | ResponseError::Catalog(_) => {
+					StatusCode::INTERNAL_SERVER_ERROR
+				}
 			},
 			self,
 		)
@@ -115,13 +122,6 @@ async fn endpoint(
 	let is_self = Some(uuid) == authenticated;
 
 	{
-		use std::collections::HashMap;
-
-		use entities::{
-			cosmetic, player_equipped_cosmetic, player_owned_cosmetic, prelude::*,
-			sea_orm_active_enums::CosmeticType, user,
-		};
-
 		let Some(target) = User::find()
 			.filter(user::Column::MinecraftUuid.eq(uuid))
 			.one(&state.database)
@@ -135,60 +135,44 @@ async fn endpoint(
 		response.equipped.extend(
 			PlayerEquippedCosmetic::find()
 				.filter(player_equipped_cosmetic::Column::PlayerId.eq(target.id))
-				.find_also_related(Cosmetic)
 				.all(&state.database)
 				.await?
 				.into_iter()
-				.filter_map(|(equipment, cosmetic)| {
-					cosmetic.map(|_| (equipment.slot, equipment.cosmetic_id))
-				}),
+				.map(|equipment| (equipment.slot, equipment.cosmetic_id)),
 		);
 
-		let cosmetics = Cosmetic::find()
-			.filter(may_wear(target.id))
-			.apply_if(
-				(!is_self)
-					.then(|| response.equipped.values().copied().collect::<Vec<_>>()),
-				|query, equipped| query.filter(cosmetic::Column::Id.is_in(equipped)),
-			)
+		let owned = PlayerOwnedCosmetic::find()
+			.filter(player_owned_cosmetic::Column::PlayerId.eq(target.id))
 			.all(&state.database)
 			.await?;
-
-		response.expiring = PlayerOwnedCosmetic::find()
-			.filter(player_owned_cosmetic::Column::PlayerId.eq(target.id))
-			.filter(
-				player_owned_cosmetic::Column::CosmeticId
-					.is_in(cosmetics.iter().map(|cosmetic| cosmetic.id)),
-			)
-			.all(&state.database)
+		let wears_anything = UserRole::find()
+			.filter(may_wear_anything(target.id))
+			.one(&state.database)
 			.await?
+			.is_some();
+
+		// No enabled check here: a cosmetic the player owns is theirs for good.
+		let owned_ids = owned.iter().map(|row| row.cosmetic_id).collect::<Vec<_>>();
+		let catalog = Catalog::with(&state, &owned_ids).await?;
+		let mut ids = if wears_anything {
+			catalog.rows.keys().copied().collect()
+		} else {
+			owned_ids
+		};
+		if !is_self {
+			ids.retain(|id| response.equipped.values().any(|equipped| equipped == id));
+		}
+		ids.sort_unstable();
+		response.expiring = owned
 			.into_iter()
+			.filter(|row| ids.binary_search(&row.cosmetic_id).is_ok())
 			.filter_map(|row| Some((row.cosmetic_id, row.expires_at?)))
 			.collect();
-
-		// No enabled check here: a cosmetic the player owns is theirs for good,
-		if cosmetics.is_empty() {
-			return Ok(Json(response));
-		}
-		let assets = load_assets(&state.database, &cosmetics).await?;
-
-		let mut slots: HashMap<i32, Vec<BodySlot>> = HashMap::new();
-		for slot in CosmeticAllowedSlot::find()
-			.filter(
-				cosmetic_allowed_slot::Column::CosmeticId
-					.is_in(cosmetics.iter().map(|c| c.id).collect::<Vec<_>>()),
-			)
-			.all(&state.database)
-			.await?
-		{
-			slots.entry(slot.cosmetic_id).or_default().push(slot.slot);
-		}
+		let cosmetics = catalog.rows(&ids);
 
 		let mut rows = Vec::with_capacity(cosmetics.len());
 		let mut emote_tasks = JoinSet::new();
-		for cosmetic in cosmetics {
-			let asset = cosmetic.asset_id.and_then(|id| assets.get(&id).cloned());
-
+		for (cosmetic, asset, cover_asset, allowed_slots) in cosmetics {
 			if matches!(cosmetic.r#type, CosmeticType::Emote) {
 				let asset_cache = state.asset_cache.clone();
 				let s3_bucket = state.s3_bucket.clone();
@@ -206,17 +190,12 @@ async fn endpoint(
 				continue;
 			}
 
-			let cover_asset = cosmetic
-				.cover_asset_id
-				.and_then(|id| assets.get(&id).cloned());
-			let allowed_slots = slots.remove(&cosmetic.id).unwrap_or_default();
 			rows.push((cosmetic, asset, cover_asset, allowed_slots));
 		}
 
-		let groups = load_groups(&state.database).await?;
 		response.cosmetics = group_cosmetics(
 			rows,
-			groups,
+			&catalog.groups,
 			state.asset_cache.clone(),
 			state.s3_bucket.clone(),
 			&state.s3_public_url,

@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::Utc;
 use entities::{
-	parties, party_invites,
+	parties, party_invites, party_members,
 	prelude::*,
 	sea_orm_active_enums::{PartyInvitePolicy, PartyInviteStatus, PartyVoiceMode},
 };
@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use sea_orm::{
 	ActiveEnum as _, ActiveValue, ColumnTrait, DbErr, EntityTrait, PaginatorTrait,
 	QueryFilter, QueryOrder, QuerySelect, Set, prelude::DateTimeWithTimeZone,
-	sea_query::Expr,
+	sea_query::{Expr, extension::postgres::PgFunc},
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -36,7 +36,7 @@ use super::{
 	models::{Party, PartyInvite},
 	roster::{
 		MAX_PARTY_SIZE, add_member, broadcast, create_party, current_party, find_user,
-		member_count, move_member, uuids_of,
+		lock_party, member_count, move_member, uuids_of,
 	},
 };
 use crate::api::{
@@ -140,6 +140,10 @@ async fn views(
 	state: &ApiState,
 	invites: Vec<party_invites::Model>,
 ) -> Result<Vec<PartyInvite>, DbErr> {
+	if invites.is_empty() {
+		return Ok(Vec::new());
+	}
+
 	let uuids = uuids_of(
 		state,
 		invites
@@ -148,14 +152,23 @@ async fn views(
 	)
 	.await?;
 
-	let mut sizes = HashMap::new();
-	for party in invites
+	let parties = invites
 		.iter()
 		.map(|invite| invite.party_id)
 		.collect::<HashSet<_>>()
-	{
-		sizes.insert(party, member_count(state, party).await?);
-	}
+		.into_iter()
+		.collect::<Vec<_>>();
+	let sizes = PartyMembers::find()
+		.select_only()
+		.column(party_members::Column::PartyId)
+		.column_as(party_members::Column::UserId.count(), "size")
+		.filter(Expr::col(party_members::Column::PartyId).eq(PgFunc::any(parties)))
+		.group_by(party_members::Column::PartyId)
+		.into_tuple::<(Uuid, i64)>()
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.collect::<HashMap<_, _>>();
 
 	Ok(invites
 		.into_iter()
@@ -167,18 +180,22 @@ async fn views(
 			status: invite.status,
 			created_at: invite.created_at.with_timezone(&Utc),
 			expires_at: invite.expires_at.with_timezone(&Utc),
-			party_size: sizes.get(&invite.party_id).copied().unwrap_or_default(),
+			party_size: sizes
+				.get(&invite.party_id)
+				.and_then(|size| usize::try_from(*size).ok())
+				.unwrap_or_default(),
 		})
 		.collect())
 }
 
+/// Returns the invites that were still pending.
 async fn set_status(
 	state: &ApiState,
 	invites: &[party_invites::Model],
 	status: PartyInviteStatus,
-) -> Result<(), DbErr> {
+) -> Result<Vec<party_invites::Model>, DbErr> {
 	if invites.is_empty() {
-		return Ok(());
+		return Ok(Vec::new());
 	}
 
 	PartyInvites::update_many()
@@ -187,15 +204,12 @@ async fn set_status(
 			party_invites::Column::RespondedAt,
 			Expr::value(DateTimeWithTimeZone::from(Utc::now())),
 		)
-		.filter(
-			party_invites::Column::Id
-				.is_in(invites.iter().map(|invite| invite.id).collect::<Vec<_>>()),
-		)
+		.filter(Expr::col(party_invites::Column::Id).eq(PgFunc::any(
+			invites.iter().map(|invite| invite.id).collect::<Vec<_>>(),
+		)))
 		.filter(party_invites::Column::Status.eq(PartyInviteStatus::Pending))
-		.exec(&state.database)
-		.await?;
-
-	Ok(())
+		.exec_with_returning(&state.database)
+		.await
 }
 
 async fn notify(
@@ -233,12 +247,12 @@ async fn transition(
 	invites: &[party_invites::Model],
 	status: PartyInviteStatus,
 ) -> Result<(), DbErr> {
-	set_status(state, invites, status).await?;
+	let changed = set_status(state, invites, status).await?;
 	let include_recipient = matches!(
 		status,
 		PartyInviteStatus::Cancelled | PartyInviteStatus::Expired
 	);
-	notify(state, invites, status, include_recipient).await
+	notify(state, &changed, status, include_recipient).await
 }
 
 pub(super) async fn cancel_pending_for_party(
@@ -302,8 +316,6 @@ async fn invite(
 		return Err(PartyError::RateLimited(wait));
 	}
 
-	let _guard = state.party.lock().await;
-
 	let target = find_user(&state, body.player)
 		.await?
 		.ok_or(PartyError::PlayerNotFound)?;
@@ -316,6 +328,8 @@ async fn invite(
 	if !are_friends(&state, player.id, target.id).await? {
 		return Err(PartyError::NotFriends);
 	}
+
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let party = match current_party(&state, player.id).await? {
 		Some((party, _)) => {
@@ -460,7 +474,17 @@ async fn accept(
 	body: Option<Json<AcceptBody>>,
 ) -> Result<Json<Party>, PartyError> {
 	let Json(body) = body.unwrap_or_default();
-	let _guard = state.party.lock().await;
+
+	let party_invites::Model {
+		sender_id, party_id, ..
+	} = PartyInvites::find_by_id(id)
+		.one(&state.database)
+		.await?
+		.ok_or(PartyError::InviteNotFound)?;
+	let blocked = is_blocked_either_way(&state, sender_id, player.id).await?;
+	let friends = are_friends(&state, sender_id, player.id).await?;
+
+	let _guards = lock_party(&state, &player, Some(party_id)).await?;
 
 	let invite = pending_invite(&state, id).await?;
 	if invite.recipient_id != player.id {
@@ -480,10 +504,10 @@ async fn accept(
 		if current.is_some() && !body.leave_current {
 			return Err(PartyError::AlreadyInParty);
 		}
-		if is_blocked_either_way(&state, invite.sender_id, player.id).await? {
+		if blocked {
 			return Err(PartyError::Blocked);
 		}
-		if !are_friends(&state, invite.sender_id, player.id).await? {
+		if !friends {
 			return Err(PartyError::NotFriends);
 		}
 		if member_count(&state, party.id).await? >= MAX_PARTY_SIZE {
@@ -522,7 +546,7 @@ async fn decline(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(id): Path<Uuid>,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let invite = pending_invite(&state, id).await?;
 	if invite.recipient_id != player.id {
@@ -544,7 +568,12 @@ async fn cancel(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(id): Path<Uuid>,
 ) -> Result<StatusCode, PartyError> {
-	let _guard = state.party.lock().await;
+	let party_id = PartyInvites::find_by_id(id)
+		.one(&state.database)
+		.await?
+		.ok_or(PartyError::InviteNotFound)?
+		.party_id;
+	let _guards = lock_party(&state, &player, Some(party_id)).await?;
 
 	let invite = PartyInvites::find_by_id(id)
 		.one(&state.database)
