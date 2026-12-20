@@ -80,7 +80,7 @@ async fn fetch_profile(
 ) -> reqwest::Result<Option<MojangProfile>> {
 	let mirrored = async {
 		client
-			.get(format!("https://mowojang.matdoes.dev/{key}"))
+			.get(format!("https://mowojang.racon.rip/{key}"))
 			.timeout(MOWOJANG_TIMEOUT)
 			.send()
 			.await?
