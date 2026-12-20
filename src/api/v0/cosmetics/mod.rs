@@ -365,18 +365,6 @@ pub(super) type CosmeticRow = (
 	Vec<BodySlot>,
 );
 
-pub(super) fn is_redundant_variant(cosmetic: &cosmetic::Model) -> bool {
-	if cosmetic.r#type == CosmeticType::Nameplate {
-		return false;
-	}
-	let Some(name) = cosmetic.variant_name.as_deref() else {
-		return false;
-	};
-
-	let lower = name.to_ascii_lowercase();
-	lower.contains("reversed") || lower.contains("fold")
-}
-
 pub(super) type Groups = HashMap<i32, (cosmetic_group::Model, Vec<BodySlot>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -412,14 +400,9 @@ pub(super) async fn group_cosmetics(
 	cache: Cache<i32, CachedAssetInfo>,
 	s3_bucket: Arc<Bucket>,
 	public_url: &str,
-	hide_redundant_variants: bool,
 ) -> Result<Vec<CosmeticInfo>, S3Error> {
 	let mut variants = Vec::with_capacity(cosmetics.len());
 	for (cosmetic, asset, cover_asset, allowed_slots) in cosmetics {
-		if hide_redundant_variants && is_redundant_variant(&cosmetic) {
-			continue;
-		}
-
 		let variant = VariantInfo::from_db_model(
 			&cosmetic,
 			asset.as_ref(),
@@ -606,7 +589,7 @@ pub(crate) mod tests {
 
 	use super::{
 		BucketKey, CachedAssetInfo, Groups, PartialEquippedCosmetics, VariantInfo,
-		bucket_variants, is_redundant_variant, may_wear,
+		bucket_variants, may_wear,
 	};
 	use crate::utils::hash::sha256_hex;
 
@@ -686,18 +669,7 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn only_reversed_and_folded_non_nameplate_variants_are_redundant() {
-		for (kind, name, redundant) in [
-			(CosmeticType::Cape, Some("Reversed"), true),
-			(CosmeticType::Cape, Some("Folded"), true),
-			(CosmeticType::Cape, Some("Blue"), false),
-			(CosmeticType::Cape, None, false),
-			(CosmeticType::Nameplate, Some("Reversed"), false),
-			(CosmeticType::Nameplate, Some("Fold"), false),
-		] {
-			let variant = cosmetic::Model { group_id: Some(1), variant_name: name.map(str::to_owned), ..cosmetic(1, kind) };
-			assert_eq!(is_redundant_variant(&variant), redundant, "{name:?}");
-		}
+	fn equip_body_keeps_cleared_slots() {
 		let body: PartialEquippedCosmetics = serde_json::from_str(r#"{"equipped":{"effect_a":3,"effect_b":null}}"#).unwrap();
 		assert_eq!(body.equipped.get(&BodySlot::EffectA), Some(&Some(3)));
 		assert_eq!(body.equipped.get(&BodySlot::EffectB), Some(&None));

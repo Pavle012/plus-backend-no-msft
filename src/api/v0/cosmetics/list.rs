@@ -21,7 +21,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::api::{
 	ApiState,
 	v0::cosmetics::{
-		BucketKey, CosmeticInfo, group_cosmetics, in_enabled_group, is_redundant_variant,
+		BucketKey, CosmeticInfo, group_cosmetics, in_enabled_group,
 		load_assets, load_groups,
 	},
 };
@@ -212,9 +212,6 @@ async fn load(
 
 		let mut keys: HashMap<BucketKey, SortKey> = HashMap::new();
 		for (cosmetic, ..) in &rows {
-			if is_redundant_variant(cosmetic) {
-				continue;
-			}
 			keys.entry(BucketKey::of(cosmetic, &groups))
 				.and_modify(|key| key.add(cosmetic))
 				.or_insert_with(|| SortKey::from_cosmetic(cosmetic));
@@ -226,7 +223,6 @@ async fn load(
 			state.asset_cache.clone(),
 			state.s3_bucket.clone(),
 			&state.s3_public_url,
-			true,
 		)
 		.await?;
 
