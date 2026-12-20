@@ -125,7 +125,9 @@ pub(super) async fn content(
 	let (bytes, content_type) = match image_type(&bytes) {
 		Some(content_type) => (bytes, content_type),
 		None => (
-			redaction::redact(&String::from_utf8_lossy(&bytes)).into_bytes(),
+			redaction::redact_file(String::from_utf8_lossy(&bytes).into_owned())
+				.await?
+				.into_bytes(),
 			"text/plain; charset=utf-8"
 		)
 	};

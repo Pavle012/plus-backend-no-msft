@@ -999,17 +999,17 @@ async fn sweep_overdue(state: &ApiState) -> Result<(), DbErr> {
 	let now = Utc::now();
 	let pairs: Vec<(support_feed::Model, support_tickets::Model)> = SupportFeed::find()
 		.find_also_related(SupportTickets)
+		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
+		.filter(
+			Condition::any()
+				.add(support_tickets::Column::Assignment.is_null())
+				.add(support_tickets::Column::Assignment.eq(SupportAssignment::Agent))
+				.add(support_tickets::Column::AssigneeId.is_null())
+		)
 		.all(db)
 		.await?
 		.into_iter()
 		.filter_map(|(row, ticket)| ticket.map(|ticket| (row, ticket)))
-		.filter(|(_, ticket)| {
-			ticket.status != SupportTicketStatus::Closed
-				&& matches!(
-					ownership_of(ticket),
-					Ownership::UpForGrabs | Ownership::Agent
-				)
-		})
 		.collect();
 	let ids: Vec<Uuid> = pairs.iter().map(|(_, ticket)| ticket.id).collect();
 	let mut facts = facts(db, &ids, &settings.support_agent).await?;

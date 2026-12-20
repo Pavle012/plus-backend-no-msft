@@ -238,7 +238,8 @@ pub(super) async fn slice(
 			"This file is an image"
 		));
 	}
-	let text = redaction::redact(&String::from_utf8_lossy(&bytes));
+	let text =
+		redaction::redact_file(String::from_utf8_lossy(&bytes).into_owned()).await?;
 	let cap = usize::try_from(left).unwrap_or(usize::MAX);
 	let piece = cut(&text, query.from, query.to, grep, cap);
 	let item = Item::log_slice(attachment.id);

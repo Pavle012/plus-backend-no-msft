@@ -9,8 +9,12 @@ use regex::{NoExpand, Regex};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tokio::task::spawn_blocking;
 
-use crate::api::ApiState;
+use crate::api::{
+	ApiState,
+	support::{SupportError, SupportResult}
+};
 
 struct Rule {
 	id: &'static str,
@@ -175,6 +179,12 @@ pub(super) fn redact(text: &str) -> String {
 		}
 	}
 	text
+}
+
+pub(super) async fn redact_file(text: String) -> SupportResult<String> {
+	spawn_blocking(move || redact(&text))
+		.await
+		.map_err(|error| SupportError::internal(error.to_string()))
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

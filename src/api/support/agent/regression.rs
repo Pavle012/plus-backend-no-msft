@@ -380,7 +380,15 @@ async fn copy_files(
 				break;
 			}
 		};
-		let text = clip(redaction::redact(&String::from_utf8_lossy(&bytes)));
+		let text = String::from_utf8_lossy(&bytes).into_owned();
+		let text = match redaction::redact_file(text).await {
+			Ok(text) => clip(text),
+			Err(error) => {
+				tracing::warn!(%error, attachment = %attachment.id, "couldn't redact a regression file");
+				failed = true;
+				break;
+			}
+		};
 		let key = format!(
 			"support/regression/{}/{}",
 			case_id.simple(),

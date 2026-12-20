@@ -763,7 +763,8 @@ pub(in crate::api) async fn read(
 				};
 				match discord_bytes(state, owner, row.clone()).await {
 					Ok(bytes) => {
-						let text = redaction::redact(&rules::log_text(&bytes));
+						let text =
+							redaction::redact_file(rules::log_text(&bytes)).await?;
 						mark_parsed(state, row.id).await;
 						texts.push((row, text));
 					}
@@ -856,7 +857,7 @@ pub(in crate::api) async fn peek(
 				{
 					Ok(bytes) => peeked
 						.texts
-						.push(redaction::redact(&rules::log_text(&bytes))),
+						.push(redaction::redact_file(rules::log_text(&bytes)).await?),
 					Err(error) => {
 						tracing::debug!(error = %error, "couldn't read a Discord log for a rule test");
 						peeked.unread += 1;

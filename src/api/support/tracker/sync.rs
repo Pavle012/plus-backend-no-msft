@@ -785,10 +785,12 @@ async fn first_run(state: &ApiState) {
 pub(super) fn spawn_sync(state: ApiState) {
 	tokio::spawn(async move {
 		first_run(&state).await;
+		let now = Utc::now();
+		let hour = state.settings.get().issue_tracker.sync.reconcile_hour_utc;
 		let mut clock = Clock {
-			last_sweep: Utc::now() - TimeDelta::hours(1),
+			last_sweep: now - TimeDelta::hours(1),
 			last_hourly: None,
-			last_nightly: None,
+			last_nightly: nightly_due(None, now, hour).then(|| now.date_naive()),
 			reconcile_since: None,
 			reconcile_tried: None
 		};

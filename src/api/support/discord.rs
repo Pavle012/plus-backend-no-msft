@@ -800,7 +800,7 @@ pub(super) fn guess_kind(file_name: &str) -> SupportAttachmentKind {
 	}
 }
 
-pub(super) fn prepare_download(
+pub(super) async fn prepare_download(
 	file: InboundAttachment,
 	bytes: Vec<u8>,
 	settings: &SupportSettings
@@ -812,13 +812,17 @@ pub(super) fn prepare_download(
 		return Fetched::WrongType(file.file_name);
 	};
 	let kind = attachments::kind_for(&file.file_name, sniffed);
-	match attachments::prepare(bytes, &file.file_name) {
-		Some(prepared) => Fetched::Stored {
+	match attachments::prepare(bytes, &file.file_name).await {
+		Ok(Some(prepared)) => Fetched::Stored {
 			file,
 			prepared,
 			kind
 		},
-		None => Fetched::WrongType(file.file_name)
+		Ok(None) => Fetched::WrongType(file.file_name),
+		Err(error) => {
+			tracing::warn!(error = %error, "couldn't redact a Discord attachment");
+			Fetched::Failed(file)
+		}
 	}
 }
 
@@ -842,7 +846,7 @@ pub(super) async fn fetch_files(
 			match download_with_retries(client, &file.url, limits.max_stored_file_bytes)
 				.await
 			{
-				Ok(bytes) => fetched.push(prepare_download(file, bytes, settings)),
+				Ok(bytes) => fetched.push(prepare_download(file, bytes, settings).await),
 				Err(FetchError::TooBig) => fetched.push(Fetched::Reference(file)),
 				Err(error) => {
 					tracing::debug!(error = %error, "couldn't fetch a Discord attachment");

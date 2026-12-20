@@ -14,10 +14,10 @@ use crate::api::ApiState;
 
 const MOD_REACH_SQL: &str = concat!(
 	"INSERT INTO issue_project_reach (project_id, players_30d, source, computed_at) ",
-	"SELECT p.id, (SELECT count(DISTINCT m.player_id) FROM player_mod m ",
-	"WHERE m.reported_at > now() - interval '30 days' AND m.mod_id = \
-	 ANY(p.mod_ids))::int, ",
-	"'player_mod', now() FROM support_projects p WHERE cardinality(p.mod_ids) > 0 ",
+	"SELECT p.id, count(DISTINCT m.player_id)::int, 'player_mod', now() ",
+	"FROM support_projects p CROSS JOIN LATERAL unnest(p.mod_ids) AS w(mod_id) ",
+	"LEFT JOIN player_mod m ON m.mod_id = w.mod_id ",
+	"AND m.reported_at > now() - interval '30 days' GROUP BY p.id ",
 	"ON CONFLICT (project_id) DO UPDATE SET players_30d = EXCLUDED.players_30d, ",
 	"source = EXCLUDED.source, computed_at = now()"
 );

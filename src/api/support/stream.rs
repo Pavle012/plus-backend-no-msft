@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::{
+	body::Bytes,
 	extract::{
 		State,
 		WebSocketUpgrade,
@@ -50,7 +51,10 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, RwLock, broadcast, oneshot};
+use tokio::{
+	sync::{Notify, RwLock, broadcast, oneshot},
+	time::{Instant, timeout}
+};
 use uuid::Uuid;
 
 use crate::{
@@ -80,6 +84,9 @@ use crate::{
 };
 
 const POLL: Duration = Duration::from_secs(1);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_EVERY: Duration = Duration::from_secs(20);
+const MAX_UNANSWERED: u32 = 3;
 const FILE_LINK_SECS: u32 = 15 * 60;
 const BATCH: u64 = 100;
 const MAX_ATTEMPTS: i32 = 10;
@@ -322,15 +329,32 @@ pub(super) async fn stream(
 		.on_upgrade(async move |socket| serve(state, socket).await)
 }
 
+async fn write(socket: &mut WebSocket, message: Message) -> bool {
+	timeout(WRITE_TIMEOUT, socket.send(message))
+		.await
+		.is_ok_and(|sent| sent.is_ok())
+}
+
 async fn serve(state: ApiState, mut socket: WebSocket) {
 	let hub = state.support_runtime.stream();
 	let generation = hub.generation.fetch_add(1, Ordering::SeqCst) + 1;
 	hub.set_service(true);
 	let mut ephemeral = hub.ephemeral.subscribe();
 	let mut in_flight = HashSet::new();
+	let mut last_ping = Instant::now();
+	let mut unanswered = 0;
 	loop {
 		if hub.generation.load(Ordering::SeqCst) != generation {
 			break;
+		}
+		if last_ping.elapsed() >= PING_EVERY {
+			if unanswered >= MAX_UNANSWERED
+				|| !write(&mut socket, Message::Ping(Bytes::new())).await
+			{
+				break;
+			}
+			unanswered += 1;
+			last_ping = Instant::now();
 		}
 		match send_due(&state, &mut socket, &mut in_flight).await {
 			Ok(()) => {}
@@ -345,6 +369,7 @@ async fn serve(state: ApiState, mut socket: WebSocket) {
 			() = tokio::time::sleep(POLL) => {}
 			message = socket.recv() => {
 				let Some(Ok(message)) = message else { break };
+				unanswered = 0;
 				let text = match message {
 					Message::Text(text) => text.to_string(),
 					Message::Close(_) => break,
@@ -356,7 +381,7 @@ async fn serve(state: ApiState, mut socket: WebSocket) {
 			}
 			item = ephemeral.recv() => {
 				if let Ok(item) = item
-					&& socket.send(Message::Text(item.to_string().into())).await.is_err()
+					&& !write(&mut socket, Message::Text(item.to_string().into())).await
 				{
 					break;
 				}
@@ -419,7 +444,7 @@ async fn send_due(
 		let text = serde_json::to_string(&item).map_err(|error| {
 			SendError::Support(SupportError::internal(error.to_string()))
 		})?;
-		if socket.send(Message::Text(text.into())).await.is_err() {
+		if !write(socket, Message::Text(text.into())).await {
 			return Err(SendError::Socket);
 		}
 		in_flight.insert(row.id);
@@ -1074,7 +1099,7 @@ async fn finish_intake(
 	)
 	.await
 	{
-		Ok(bytes) => discord::prepare_download(file, bytes, &settings.support),
+		Ok(bytes) => discord::prepare_download(file, bytes, &settings.support).await,
 		Err(discord::FetchError::TooBig) => Fetched::Reference(file),
 		Err(_) => {
 			return give_up_intake(

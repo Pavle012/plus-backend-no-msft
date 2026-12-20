@@ -31,10 +31,13 @@ use sea_orm::{
 	DbErr,
 	EntityTrait,
 	FromQueryResult,
+	JoinType,
+	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	QueryTrait,
+	RelationTrait,
 	Set,
 	Statement,
 	TransactionTrait,
@@ -70,6 +73,7 @@ use crate::{
 			messages,
 			ownership,
 			player::{announce_messages, announce_ticket},
+			realtime,
 			rules,
 			screening,
 			settings::{SupportAgentSettings, SupportClockSettings},
@@ -158,6 +162,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 async fn run_clocks(state: &ApiState) -> bool {
 	let mut enqueued = logged("greeting-only holds", sweep_greetings(state).await);
 	enqueued |= logged("solved checks", sweep_solve_checks(state).await);
+	logged("reply clocks", sweep_reply_clocks(state).await);
 	enqueued |= logged("pending clocks", sweep_pending(state).await);
 	enqueued |= logged("choice timeouts", sweep_choices(state).await);
 	enqueued |= logged("solved ticket closes", sweep_closes(state).await);
@@ -420,6 +425,46 @@ async fn greeting_one(
 	.await?;
 	txn.commit().await?;
 	Ok(swept.announce(state, &who).await)
+}
+
+async fn sweep_reply_clocks(state: &ApiState) -> SupportResult<bool> {
+	let waiting: Vec<(Uuid, Uuid)> = SupportTickets::find()
+		.select_only()
+		.column(support_tickets::Column::Id)
+		.column(user::Column::MinecraftUuid)
+		.inner_join(SupportContacts)
+		.join(JoinType::InnerJoin, support_contacts::Relation::User.def())
+		.filter(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
+		.filter(support_tickets::Column::PendingSince.is_null())
+		.into_tuple()
+		.all(&state.database)
+		.await?;
+	let mut ids = Vec::new();
+	for (id, owner) in waiting {
+		if realtime::client_connected(state, owner).await {
+			ids.push(id);
+		}
+	}
+	Ok(each_ticket(ids, "reply clocks", |id| reply_clock_one(state, id)).await)
+}
+
+async fn reply_clock_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
+	let db = &state.database;
+	let Some(ticket) = tickets::by_id(db, id).await? else {
+		return Ok(false);
+	};
+	let Some(reply_id) = realtime::latest_reply_id(db, id).await? else {
+		return Ok(false);
+	};
+	let on_discord = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(reply_id))
+		.count(db)
+		.await?
+		> 0;
+	if !on_discord {
+		tickets::start_pending_clock(db, &ticket).await?;
+	}
+	Ok(false)
 }
 
 fn waiting_on_contact() -> Condition {
@@ -977,9 +1022,7 @@ async fn delete_ticket(
 	};
 	let mut keys = stored_keys(&txn, ticket.id).await?;
 	keys.extend(test_builds::unshared_keys(&txn, vec![ticket.id]).await?);
-	if !delete_objects(state, &keys).await.is_empty() {
-		return Ok(false);
-	}
+	queue_purges(&txn, &keys).await?;
 	let messages = message_ids(ticket.id);
 	SupportDeliveries::delete_many()
 		.filter(
@@ -991,6 +1034,7 @@ async fn delete_ticket(
 		.await?;
 	SupportTickets::delete_by_id(ticket.id).exec(&txn).await?;
 	txn.commit().await?;
+	purge(state, &keys).await?;
 	Ok(false)
 }
 
@@ -1022,19 +1066,14 @@ async fn delete_attachments(
 		return Ok(false);
 	};
 	let keys = stored_keys(&txn, ticket.id).await?;
-	let failed = delete_objects(state, &keys).await;
+	queue_purges(&txn, &keys).await?;
 	let messages = message_ids(ticket.id);
-	let mut deleted = SupportAttachments::delete_many()
-		.filter(support_attachments::Column::MessageId.in_subquery(messages));
-	if !failed.is_empty() {
-		deleted = deleted.filter(
-			Condition::any()
-				.add(support_attachments::Column::S3Key.is_null())
-				.add(support_attachments::Column::S3Key.is_not_in(failed))
-		);
-	}
-	deleted.exec(&txn).await?;
+	SupportAttachments::delete_many()
+		.filter(support_attachments::Column::MessageId.in_subquery(messages))
+		.exec(&txn)
+		.await?;
 	txn.commit().await?;
+	purge(state, &keys).await?;
 	Ok(false)
 }
 

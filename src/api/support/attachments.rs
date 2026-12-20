@@ -332,22 +332,30 @@ pub(super) struct Prepared {
 	pub(super) redacted: bool
 }
 
-pub(super) fn prepare(bytes: Vec<u8>, file_name: &str) -> Option<Prepared> {
-	match sniff(&bytes, file_name)? {
+pub(super) async fn prepare(
+	bytes: Vec<u8>,
+	file_name: &str
+) -> SupportResult<Option<Prepared>> {
+	let Some(sniffed) = sniff(&bytes, file_name) else {
+		return Ok(None);
+	};
+	Ok(match sniffed {
 		Sniffed::Image(content_type) => Some(Prepared {
 			bytes,
 			content_type: content_type.to_owned(),
 			redacted: false
 		}),
 		Sniffed::Text => {
-			let text = String::from_utf8(bytes).ok()?;
+			let Ok(text) = String::from_utf8(bytes) else {
+				return Ok(None);
+			};
 			Some(Prepared {
-				bytes: redaction::redact(&text).into_bytes(),
+				bytes: redaction::redact_file(text).await?.into_bytes(),
 				content_type: sniffed_type_for_name(file_name).to_owned(),
 				redacted: true
 			})
 		}
-	}
+	})
 }
 
 pub(super) fn stored_key(ticket_id: Uuid, attachment_id: Uuid) -> String {
@@ -591,7 +599,7 @@ async fn take_upload(
 	else {
 		return Ok(Taken::Missing(Some(upload)));
 	};
-	Ok(match prepare(bytes, &upload.file_name) {
+	Ok(match prepare(bytes, &upload.file_name).await? {
 		Some(prepared) => Taken::Ready(upload, prepared),
 		None => Taken::WrongType(upload)
 	})
