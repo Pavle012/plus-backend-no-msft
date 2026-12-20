@@ -53,6 +53,24 @@ pub(in crate::api) async fn fetch_profile_by_uuid(
 	.await
 }
 
+/// Whether Mojang has an account with this UUID. On another host than logins,
+/// whose rate limit it must not eat into.
+pub(in crate::api) async fn is_account(
+	client: &Client,
+	uuid: Uuid,
+) -> reqwest::Result<bool> {
+	let response = client
+		.get(format!(
+			"https://api.minecraftservices.com/minecraft/profile/lookup/{uuid}"
+		))
+		.send()
+		.await?;
+	if response.status() == StatusCode::NOT_FOUND {
+		return Ok(false);
+	}
+	response.error_for_status().map(|_| true)
+}
+
 /// Asks the cached Mowojang mirror for `key` (a username or UUID) and falls back
 /// to Mojang's rate-limited `mojang_url` when the mirror gives no usable answer.
 async fn fetch_profile(

@@ -129,6 +129,12 @@ impl DatabaseUserExt for User {
 					minecraft_uuid: ActiveValue::Set(minecraft_uuid),
 					..Default::default()
 				})
+				// Somebody else may have created them since the lookup.
+				.on_conflict(
+					OnConflict::column(user::Column::MinecraftUuid)
+						.update_column(user::Column::MinecraftUuid)
+						.to_owned(),
+				)
 				.exec_with_returning(db)
 				.await?
 			}

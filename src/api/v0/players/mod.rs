@@ -1,6 +1,7 @@
 pub(in crate::api) mod lookup;
 pub(in crate::api) mod mojang;
 mod resolve;
+pub(in crate::api) mod seen;
 
 use aide::{OperationIo, axum::ApiRouter};
 use axum::{http::StatusCode, response::IntoResponse};

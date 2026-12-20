@@ -66,6 +66,7 @@ use crate::{
 			bonuses::{self, BonusCatalog},
 			cosmetics::{CachedAssetInfo, Catalog, spawn_catalog_notifier},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
+			players::seen::SeenPlayers,
 			websocket::sessions_closed,
 		},
 		v1::SyncStorage,
@@ -175,6 +176,7 @@ pub(super) struct ApiStateInner {
 	pub(super) s3_public_url: Arc<str>,
 	pub(super) asset_cache: Cache<i32, CachedAssetInfo>,
 	pub(super) realtime: RealtimeState,
+	pub(super) seen_players: SeenPlayers,
 	/// Websockets that may be open at once, so files are left for the rest.
 	pub(super) socket_slots: Arc<Semaphore>,
 	/// Clients being set up at once, so a reconnect storm leaves database
@@ -298,9 +300,11 @@ impl ApiState {
 		let sockets = max_sockets();
 		info!(sockets, "Websockets allowed at once");
 
+		let client = build_http_client();
 		ApiState(Arc::new(ApiStateInner {
 			paynow: PayNowApiState::new(args),
-			client: build_http_client(),
+			seen_players: SeenPlayers::spawn(database.clone(), client.clone()),
+			client,
 			asset_client: build_asset_client(),
 			paseto_key: token_key(&args.token_key),
 			asset_cache,

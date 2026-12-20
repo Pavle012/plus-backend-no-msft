@@ -177,8 +177,8 @@ fn view_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Get a player's profile")
 		.description(
 			"Only the fields the caller may see. A profile hidden from the caller, a \
-			 blocked player either way, a banned account and an unknown player all return \
-			 the same 404. `settings` is only filled on your own profile. \
+			 blocked player either way, a banned account, an unknown player and one who has \
+			 never logged in all return the same 404. `settings` is only filled on your own profile. \
 			 `accepts_friend_requests` is false when the player's friend request setting \
 			 rules the caller out, and on your own profile or a friend's. \
 			 `accepts_group_adds` is false when the player's group chat setting rules the \
@@ -284,6 +284,11 @@ async fn view(
 			.await?
 	};
 	let is_friend = friendship.is_some();
+
+	// Everyone met in a lobby is stored, but not everyone has a profile.
+	if target.first_login_at.is_none() && !is_self && !is_friend {
+		return Err(SocialApiError::NotFound);
+	}
 
 	let settings = ProfileSettings::of(profile);
 	if !allows(settings.visibility, is_self, is_friend) {

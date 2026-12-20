@@ -1404,6 +1404,9 @@ async fn snapshot_of(
 		} else {
 			loaded_equipped.entry(player).or_default();
 		}
+		if profile.is_none() {
+			state.seen_players.add(player).await;
+		}
 	}
 	let mut loaded_colors =
 		colors::load_colors_for_players(&state.database, &known).await?;
