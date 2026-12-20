@@ -230,7 +230,8 @@ async fn load(
 				"total_sessions",
 			)
 			.into_model::<PlaytimeAggregate>()
-			.one(database);
+			.one(database)
+			.await?;
 	let last_30d = AnalyticsDaily::find()
 		.select_only()
 		.column_as(
@@ -242,40 +243,33 @@ async fn load(
 		.filter(analytics_daily::Column::Day.gte(window_start))
 		.filter(analytics_daily::Column::Day.lte(window_end))
 		.into_model::<PlaytimeAggregate>()
-		.one(database);
-
-	let (
-		total_users,
-		new_users,
-		monthly_active_users,
-		active_in_period,
-		linked_accounts,
-		owned_counts,
-		items_acquired,
-		playtime_totals,
-		last_30d,
-	) = tokio::try_join!(
-		count_first_logins(database, None, period.end_timestamp_exclusive()),
-		count_first_logins(
-			database,
-			period.start_timestamp(),
-			period.end_timestamp_exclusive(),
+		.one(database)
+		.await?;
+	let total_users =
+		count_first_logins(database, None, period.end_timestamp_exclusive()).await?;
+	let new_users = count_first_logins(
+		database,
+		period.start_timestamp(),
+		period.end_timestamp_exclusive(),
+	)
+	.await?;
+	let monthly_active_users = active_players(Some(window_start), Some(window_end))
+		.count(database)
+		.await?;
+	let active_in_period = active_players(period.start, period.end)
+		.count(database)
+		.await?;
+	let linked_accounts = linked_account_totals(database, period.end).await?;
+	let owned_counts = owned_items_histogram(database, up_to_end).await?;
+	let items_acquired = count_acquired(
+		database,
+		filter_timestamp_period(
+			OwnershipGrant::find(),
+			ownership_grant::Column::GrantedAt,
+			period,
 		),
-		active_players(Some(window_start), Some(window_end)).count(database),
-		active_players(period.start, period.end).count(database),
-		linked_account_totals(database, period.end),
-		owned_items_histogram(database, up_to_end),
-		count_acquired(
-			database,
-			filter_timestamp_period(
-				OwnershipGrant::find(),
-				ownership_grant::Column::GrantedAt,
-				period,
-			),
-		),
-		playtime_totals,
-		last_30d,
-	)?;
+	)
+	.await?;
 	let total_users = total_users as i64;
 	let new_users = new_users as i64;
 	let monthly_active_users = monthly_active_users as i64;

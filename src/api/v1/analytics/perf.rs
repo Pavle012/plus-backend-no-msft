@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -10,10 +10,11 @@ use axum::{
 };
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use entities::{perf_daily, perf_profile, perf_regression, prelude::*};
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, DbBackend, EntityTrait, FromQueryResult, QueryFilter as _,
-	QueryOrder as _, QuerySelect as _, Statement,
+	ColumnTrait as _, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+	FromQueryResult, QueryFilter as _, QueryOrder as _, QuerySelect as _, Statement,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,13 +27,20 @@ use crate::api::{
 	state::{ALL_VERSIONS, RETENTION_DAYS, UNCAPPED},
 };
 
-#[derive(Debug, Serialize, JsonSchema)]
+static PERF: LazyLock<Cache<(), PerfResponse>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(1)
+		.time_to_live(Duration::from_secs(60 * 60))
+		.build()
+});
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct PerfResponse {
 	releases: Vec<ReleasePerf>,
 	regressions: Vec<Regression>,
 }
 
-#[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct ReleasePerf {
 	minecraft_version: String,
 	loader: String,
@@ -44,7 +52,7 @@ pub(super) struct ReleasePerf {
 	low01_fps: f64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Regression {
 	minecraft_version: String,
 	loader: String,
@@ -74,7 +82,8 @@ pub(super) fn perf_doc(op: TransformOperation) -> TransformOperation {
 			 A regression row covers `mod_id` plus any `bundle` mods that always changed \
 			 with it. `ratio` is the raw median after/before ratio, `adjusted_ratio` the \
 			 same after dividing out the unchanged players. Rows with `kind` `update`, at \
-			 least 20 `pairs` and 10 `solo_pairs` are posted to Discord.",
+			 least 20 `pairs` and 10 `solo_pairs` are posted to Discord.\n\nRegressions are \
+			 checked every six hours, and results are cached for an hour.",
 		)
 		.tag("analytics")
 }
@@ -84,6 +93,10 @@ pub(super) async fn perf_endpoint(
 	State(state): State<ApiState>,
 	_auth: PrivateAnalyticsAuth,
 ) -> Result<Json<PerfResponse>, AnalyticsError> {
+	Ok(Json(PERF.try_get_with((), load_perf(&state.database)).await?))
+}
+
+async fn load_perf(database: &DatabaseConnection) -> Result<PerfResponse, DbErr> {
 	let releases = ReleasePerf::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		format!(
@@ -99,12 +112,12 @@ pub(super) async fn perf_endpoint(
 		),
 		[RETENTION_DAYS.into()],
 	))
-	.all(&state.database)
+	.all(database)
 	.await?;
 
 	let regressions = PerfRegression::find()
 		.order_by_desc(perf_regression::Column::UpdatedAt)
-		.all(&state.database)
+		.all(database)
 		.await?
 		.into_iter()
 		.map(|r| Regression {
@@ -126,7 +139,7 @@ pub(super) async fn perf_endpoint(
 		})
 		.collect();
 
-	Ok(Json(PerfResponse { releases, regressions }))
+	Ok(PerfResponse { releases, regressions })
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -159,7 +172,7 @@ pub(super) fn perf_daily_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Get the daily FPS series")
 		.description(
 			"One point per UTC day and Minecraft version, plus one covering every \
-			 version, from an hourly rollup that is kept after raw reports expire. \
+			 version, from a six-hourly rollup that is kept after raw reports expire. \
 			 Reports capped by vsync or a framerate limit are left out of `median_fps`; \
 			 the lows include them. `players` counts capped players too. `start` and \
 			 `end` work as on `/analytics/daily`.\n\nThe series follows whoever played \
@@ -229,8 +242,8 @@ pub(super) fn afk_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getAnalyticsPerfAfk")
 		.summary("Get AFK profiler diagnostics")
 		.description(
-			"Sum of each `afk` counter across reports from the last 14 UTC days, from an \
-			 hourly rollup, and `reports`, how many of those reports carried an `afk` object. \
+			"Sum of each `afk` counter across reports from the last 14 UTC days, from a \
+			 six-hourly rollup, and `reports`, how many of those reports carried an `afk` object. \
 			 The `interrupted_*` totals show which condition resets idle streaks most; \
 			 `max_idle_seconds` is summed like the rest, so divide by `reports` for a mean.",
 		)

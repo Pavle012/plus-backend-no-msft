@@ -256,6 +256,20 @@ pub(super) struct Snapshot {
 	pub slots: Vec<analytics_slot_snapshot::ActiveModel>,
 }
 
+/// Whether the week already has a snapshot computed after `at`.
+pub(super) async fn snapshot_since(
+	txn: &DatabaseTransaction,
+	week: NaiveDate,
+	at: DateTimeWithTimeZone,
+) -> Result<bool, DbErr> {
+	Ok(AnalyticsItemSnapshot::find()
+		.filter(analytics_item_snapshot::Column::WeekStart.eq(week))
+		.filter(analytics_item_snapshot::Column::ComputedAt.gt(at))
+		.one(txn)
+		.await?
+		.is_some())
+}
+
 /// Past weeks cannot be reconstructed, so only the current week is written.
 pub(super) async fn snapshot_rows(
 	txn: &DatabaseTransaction,

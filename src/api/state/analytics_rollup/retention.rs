@@ -4,18 +4,15 @@ use chrono::{Days, NaiveDate, Utc};
 use entities::{analytics_cohort_retention, daily_playtime, prelude::*, user};
 use sea_orm::{
 	ActiveValue, ColumnTrait as _, DatabaseTransaction, DbErr, EntityTrait,
-	FromQueryResult, QueryFilter as _, QuerySelect as _, prelude::DateTimeWithTimeZone,
+	Condition, FromQueryResult, QueryFilter as _, QuerySelect as _,
+	prelude::DateTimeWithTimeZone,
 };
 
 use super::day_bounds;
-use crate::{
-	database::first_logins,
-	utils::time::start_of_day,
-};
+use crate::database::first_logins;
 
 const RETENTION_OFFSETS: [i32; 16] =
 	[0, 1, 2, 3, 4, 5, 6, 7, 14, 21, 28, 30, 60, 90, 180, 365];
-const MAX_OFFSET: u64 = 365;
 
 #[derive(Debug, FromQueryResult)]
 struct CohortMember {
@@ -37,11 +34,22 @@ pub(super) async fn collect_retention_cells(
 	to: NaiveDate,
 ) -> Result<Vec<analytics_cohort_retention::ActiveModel>, DbErr> {
 	let (_, end) = day_bounds(to);
-	let floor = from.map(|from| {
-		start_of_day(from.checked_sub_days(Days::new(MAX_OFFSET)).unwrap_or(from))
-	});
+	let mut logins = first_logins(None, Some(end));
+	if let Some(from) = from {
+		let mut needed = Condition::any();
+		for (first, last) in cohort_ranges(from, to) {
+			let (start, _) = day_bounds(first);
+			let (_, end) = day_bounds(last);
+			needed = needed.add(
+				user::Column::FirstLoginAt
+					.gte(start)
+					.and(user::Column::FirstLoginAt.lt(end)),
+			);
+		}
+		logins = logins.filter(needed);
+	}
 
-	let cohorts: HashMap<i32, NaiveDate> = first_logins(floor, Some(end))
+	let cohorts: HashMap<i32, NaiveDate> = logins
 		.column(user::Column::FirstLoginAt)
 		.into_model::<CohortMember>()
 		.all(txn)
@@ -120,4 +128,39 @@ pub(super) async fn collect_retention_cells(
 	}
 
 	Ok(cells)
+}
+
+/// The cohort days, inclusive, that activity in `from..=to` is an offset of.
+fn cohort_ranges(from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
+	RETENTION_OFFSETS
+		.into_iter()
+		.filter_map(|offset| {
+			let back = Days::new(offset.unsigned_abs().into());
+			Some((from.checked_sub_days(back)?, to.checked_sub_days(back)?))
+		})
+		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use chrono::{Days, NaiveDate};
+
+	use super::{RETENTION_OFFSETS, cohort_ranges};
+
+	#[test]
+	fn every_cohort_a_cell_is_written_for_is_loaded() {
+		let from = NaiveDate::from_ymd_opt(2026, 12, 1).expect("valid date");
+		for span in [0, 3, 14] {
+			let ranges = cohort_ranges(from, from + Days::new(span));
+			for day in from.iter_days().take_while(|day| *day <= from + Days::new(span)) {
+				for offset in RETENTION_OFFSETS {
+					let cohort = day - Days::new(offset.unsigned_abs().into());
+					assert!(
+						ranges.iter().any(|(first, last)| (first..=last).contains(&&cohort)),
+						"{day} offset {offset}",
+					);
+				}
+			}
+		}
+	}
 }

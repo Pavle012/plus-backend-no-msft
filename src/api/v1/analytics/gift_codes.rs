@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::LazyLock,
+	time::Duration,
+};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -6,7 +10,8 @@ use axum::{
 	extract::{Path, Query, State},
 };
 use chrono::{Days, NaiveDate, TimeDelta, Utc};
-use entities::prelude::*;
+use entities::{gift_code_group, prelude::*};
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveEnum, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, Statement,
@@ -41,7 +46,33 @@ const CLIENT_LIMIT: i64 = 20;
 const COUNTRY_LIMIT: i64 = 30;
 const BLOCKED_OUTCOMES: &str = "'used_up', 'already_redeemed', 'group_limit'";
 
+const CACHED_FOR: Duration = Duration::from_secs(5 * 60);
+
 type RecipientKey = (Option<String>, Option<String>);
+
+/// What a response shows depends on the caller, so what they may see has to be
+/// part of the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReportKey {
+	start: NaiveDate,
+	end: NaiveDate,
+	show_revenue: bool,
+	show_codes: bool,
+}
+
+static REPORTS: LazyLock<Cache<ReportKey, GiftCodesResponse>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(64)
+		.time_to_live(CACHED_FOR)
+		.build()
+});
+/// By group and whether revenue is shown.
+static GROUPS: LazyLock<Cache<(i32, bool), GroupDetail>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(256)
+		.time_to_live(CACHED_FOR)
+		.build()
+});
 
 #[derive(Debug, Default, Clone, Copy, Serialize, JsonSchema)]
 pub(super) struct Outcomes {
@@ -76,20 +107,20 @@ impl Outcomes {
 	}
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct DayOutcomes {
 	day: NaiveDate,
 	#[serde(flatten)]
 	outcomes: Outcomes,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Money {
 	currency: String,
 	amount_minor: i64,
 }
 
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Serialize, JsonSchema)]
 pub(super) struct Totals {
 	attempts: i64,
 	redemptions: i64,
@@ -102,7 +133,7 @@ pub(super) struct Totals {
 	external_rewards_issued: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct RecipientStats {
 	recipient_kind: Option<String>,
 	recipient: Option<String>,
@@ -116,7 +147,7 @@ pub(super) struct RecipientStats {
 	cost_usd: f64,
 }
 
-#[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct GroupStats {
 	id: i32,
 	name: String,
@@ -130,13 +161,13 @@ pub(super) struct GroupStats {
 	redemption_rate: Option<f64>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Player {
 	uuid: Uuid,
 	username: Option<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct SharedAddress {
 	address: String,
 	accounts: i64,
@@ -147,7 +178,7 @@ pub(super) struct SharedAddress {
 	players: Vec<Player>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Guesser {
 	player: Player,
 	unknown_attempts: i64,
@@ -155,7 +186,7 @@ pub(super) struct Guesser {
 	last_at: DateTimeWithTimeZone,
 }
 
-#[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct LeakedCode {
 	code_id: i32,
 	code: String,
@@ -169,7 +200,7 @@ pub(super) struct LeakedCode {
 	last_at: DateTimeWithTimeZone,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct FastRedemption {
 	code_id: i32,
 	code: String,
@@ -181,7 +212,7 @@ pub(super) struct FastRedemption {
 	seconds: f64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Suspicious {
 	shared_addresses: Vec<SharedAddress>,
 	guessers: Vec<Guesser>,
@@ -189,7 +220,7 @@ pub(super) struct Suspicious {
 	fast_redemptions: Vec<FastRedemption>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct GiftCodesResponse {
 	start: NaiveDate,
 	end: NaiveDate,
@@ -201,7 +232,7 @@ pub(super) struct GiftCodesResponse {
 	suspicious: Suspicious,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct GroupInfo {
 	id: i32,
 	name: String,
@@ -216,7 +247,7 @@ pub(super) struct GroupInfo {
 	one_per_player: bool,
 }
 
-#[derive(Debug, Default, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Default, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct Funnel {
 	codes: i64,
 	exported_codes: i64,
@@ -226,7 +257,7 @@ pub(super) struct Funnel {
 	exported_redemption_rate: Option<f64>,
 }
 
-#[derive(Debug, Default, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Default, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct Timing {
 	first_redemption_at: Option<DateTimeWithTimeZone>,
 	last_redemption_at: Option<DateTimeWithTimeZone>,
@@ -234,7 +265,7 @@ pub(super) struct Timing {
 	median_hours_export_to_redeem: Option<f64>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct DayRedemptions {
 	day: NaiveDate,
 	redemptions: i64,
@@ -271,26 +302,26 @@ impl AgeBucket {
 	}
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct AccountAge {
 	bucket: AgeBucket,
 	players: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct ClientPlayers {
 	client_version: Option<String>,
 	in_game: Option<bool>,
 	players: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
+#[derive(Debug, Clone, Serialize, JsonSchema, FromQueryResult)]
 pub(super) struct CountryPlayers {
 	country: Option<String>,
 	players: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct AfterRedeeming {
 	redeemers: i64,
 	purchasers_7d: i64,
@@ -305,7 +336,7 @@ pub(super) struct AfterRedeeming {
 	retention_30d_rate: Option<f64>,
 }
 
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Serialize, JsonSchema)]
 pub(super) struct GroupCost {
 	cosmetics_usd: f64,
 	cosmetics_granted: i64,
@@ -313,7 +344,7 @@ pub(super) struct GroupCost {
 	external_rewards_issued: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct GroupExport {
 	exported_at: DateTimeWithTimeZone,
 	by: Option<Player>,
@@ -321,7 +352,7 @@ pub(super) struct GroupExport {
 	completed: bool,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct GroupDetail {
 	group: GroupInfo,
 	funnel: Funnel,
@@ -494,7 +525,8 @@ pub(super) fn gift_codes_doc(op: TransformOperation) -> TransformOperation {
 			 group limit. `fast_redemptions` were redeemed within 5 minutes of the \
 			 code's first export. Their codes are masked, all but the prefix and \
 			 last 2 characters, without `MANAGE_EVENTS`.\n\nRevenue is null \
-			 without `VIEW_REVENUE`. Requires `VIEW_ANALYTICS`.",
+			 without `VIEW_REVENUE`. Results are cached for five minutes. \
+			 Requires `VIEW_ANALYTICS`.",
 		)
 		.tag("analytics")
 }
@@ -524,7 +556,8 @@ pub(super) fn gift_code_group_doc(op: TransformOperation) -> TransformOperation 
 			 rates are null without any.\n\n\
 			 `cost` adds up the base price of each cosmetic granted, once per \
 			 redemption. `exports` lists the latest 50.\n\nRevenue is null without \
-			 `VIEW_REVENUE`. Requires `VIEW_ANALYTICS`.",
+			 `VIEW_REVENUE`. Results are cached for five minutes. \
+			 Requires `VIEW_ANALYTICS`.",
 		)
 		.tag("analytics")
 }
@@ -535,14 +568,36 @@ pub(super) async fn gift_codes_endpoint(
 	Require(_, granted): PrivateAnalyticsAuth,
 	Query(period): Query<AnalyticsPeriod>,
 ) -> Result<Json<GiftCodesResponse>, AnalyticsError> {
-	let db = &state.database;
 	let (start, end) = resolve_series_bounds(period.validate()?, Utc::now().date_naive())?;
+	let key = ReportKey {
+		start,
+		end,
+		show_revenue: permissions::has(granted, perm::VIEW_REVENUE),
+		show_codes: permissions::has(granted, perm::MANAGE_EVENTS),
+	};
+
+	Ok(Json(
+		REPORTS
+			.try_get_with(key, load_report(&state.database, key))
+			.await?,
+	))
+}
+
+async fn load_report(
+	db: &DatabaseConnection,
+	key: ReportKey,
+) -> Result<GiftCodesResponse, DbErr> {
+	let ReportKey {
+		start,
+		end,
+		show_revenue,
+		show_codes,
+	} = key;
 	let bounds = || -> Vec<Value> { vec![start_of_day(start).into(), end_exclusive(end).into()] };
 	let scope = Scope {
 		filter: "r.redeemed_at >= $1 AND r.redeemed_at < $2",
 		values: bounds(),
 	};
-	let show_revenue = permissions::has(granted, perm::VIEW_REVENUE);
 
 	let mut outcomes = Outcomes::default();
 	let mut attempts = 0;
@@ -601,10 +656,9 @@ pub(super) async fn gift_codes_endpoint(
 
 	let by_recipient = by_recipient(db, &scope, costs, show_revenue).await?;
 	let groups = top_groups(db, &scope).await?;
-	let show_codes = permissions::has(granted, perm::MANAGE_EVENTS);
 	let suspicious = suspicious(db, &scope, bounds(), show_codes).await?;
 
-	Ok(Json(GiftCodesResponse {
+	Ok(GiftCodesResponse {
 		start,
 		end,
 		totals,
@@ -616,7 +670,7 @@ pub(super) async fn gift_codes_endpoint(
 		by_recipient,
 		groups,
 		suspicious,
-	}))
+	})
 }
 
 #[tracing::instrument(level = "debug", skip(state, granted))]
@@ -630,8 +684,22 @@ pub(super) async fn gift_code_group_endpoint(
 		.one(db)
 		.await?
 		.ok_or(AnalyticsError::NotFound)?;
-	let today = Utc::now().date_naive();
 	let show_revenue = permissions::has(granted, perm::VIEW_REVENUE);
+
+	Ok(Json(
+		GROUPS
+			.try_get_with((id, show_revenue), load_group(db, group, show_revenue))
+			.await?,
+	))
+}
+
+async fn load_group(
+	db: &DatabaseConnection,
+	group: gift_code_group::Model,
+	show_revenue: bool,
+) -> Result<GroupDetail, DbErr> {
+	let id = group.id;
+	let today = Utc::now().date_naive();
 	let scope = Scope {
 		filter: "r.group_id = $1",
 		values: vec![id.into()],
@@ -838,7 +906,7 @@ pub(super) async fn gift_code_group_endpoint(
 	})
 	.collect();
 
-	Ok(Json(GroupDetail {
+	Ok(GroupDetail {
 		group: GroupInfo {
 			id: group.id,
 			name: group.name,
@@ -862,7 +930,7 @@ pub(super) async fn gift_code_group_endpoint(
 		after,
 		cost,
 		exports,
-	}))
+	})
 }
 
 fn statement(sql: impl Into<String>, values: impl IntoIterator<Item = Value>) -> Statement {
@@ -1341,7 +1409,7 @@ fn masked(code: &str, group_prefix: Option<&str>) -> String {
 
 async fn redemptions_per_day(
 	db: &DatabaseConnection,
-	group: &entities::gift_code_group::Model,
+	group: &gift_code_group::Model,
 	today: NaiveDate,
 ) -> Result<Vec<DayRedemptions>, DbErr> {
 	let mut last = today;

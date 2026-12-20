@@ -9,7 +9,7 @@ pub(in crate::api) use self::hourly::SESSION_LENGTH_BUCKETS;
 
 use std::time::{Duration, Instant};
 
-use chrono::{Days, NaiveDate, Utc};
+use chrono::{Days, NaiveDate, TimeDelta, Utc};
 use entities::{
 	analytics_client_daily, analytics_cohort_retention, analytics_cosmetic_snapshot,
 	analytics_country_daily, analytics_daily, analytics_hourly, analytics_item_daily,
@@ -24,6 +24,7 @@ use sea_orm::{
 	prelude::DateTimeWithTimeZone,
 	sea_query::{Expr, OnConflict},
 };
+use tokio::task::block_in_place;
 use tracing::{info, warn};
 
 use crate::utils::time::start_of_day;
@@ -32,9 +33,13 @@ const ROLLUP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Every this many runs also recompute the days still open to late arrivals;
 /// the runs between only refresh today.
 const FULL_RUN_EVERY: u32 = 4;
+/// Keeps the first run clear of the reconnects that follow a restart.
+const FIRST_RUN_DELAY: Duration = Duration::from_secs(2 * 60);
 const BACKFILL_INTERVAL: Duration = Duration::from_secs(30);
 const LATE_ARRIVAL_DAYS: u64 = 3;
 const MAX_DAYS_PER_RUN: u64 = 14;
+/// A past week cannot be rebuilt, so this is also how much of it may go missing.
+const SNAPSHOT_MAX_AGE: TimeDelta = TimeDelta::hours(3);
 const STATEMENT_TIMEOUT: &str = "120s";
 const MAX_BIND_PARAMS: usize = u16::MAX as usize;
 pub(crate) const ANALYTICS_DAILY_JOB: &str = "analytics_daily";
@@ -59,6 +64,7 @@ enum Rollup {
 }
 
 async fn rollup_loop(database: DatabaseConnection) {
+	tokio::time::sleep(FIRST_RUN_DELAY).await;
 	for run in (0..FULL_RUN_EVERY).cycle() {
 		let delay = match run_rollup(&database, run == 0).await {
 			Ok(Rollup::CaughtUp) => ROLLUP_INTERVAL,
@@ -114,12 +120,13 @@ async fn run_rollup(database: &DatabaseConnection, full: bool) -> Result<Rollup,
 	while day <= to {
 		let spans = hourly::session_spans_for_day(&txn, day).await?;
 		rows.push(
-			daily::collect_day(&txn, day, hourly::sessions_started(day, &spans)).await?,
+			daily::collect_day(&txn, day, hourly::sessions_started(day, &spans), full)
+				.await?,
 		);
 
 		hourly.extend(hourly::hourly_rows(
 			day,
-			hourly::bucket_sessions_into_hours(day, &spans),
+			block_in_place(|| hourly::bucket_sessions_into_hours(day, &spans)),
 			computed_at,
 		));
 		lengths.extend(hourly::session_length_rows(day, &spans, computed_at));
@@ -213,8 +220,11 @@ async fn run_rollup(database: &DatabaseConnection, full: bool) -> Result<Rollup,
 	)
 	.await?;
 
-	if full && to == today {
-		let week = catalog::week_start(today);
+	let week = catalog::week_start(today);
+	if full
+		&& to == today
+		&& !catalog::snapshot_since(&txn, week, computed_at - SNAPSHOT_MAX_AGE).await?
+	{
 		let snapshot = catalog::snapshot_rows(&txn, week, computed_at).await?;
 
 		AnalyticsItemSnapshot::delete_many()

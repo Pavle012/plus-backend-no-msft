@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+	collections::{BTreeMap, HashMap, HashSet},
+	sync::LazyLock,
+	time::Duration,
+};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -10,9 +14,10 @@ use entities::{
 	bundles, discount, prelude::*, sea_orm_active_enums::TransactionStatus, transaction,
 	transaction_line,
 };
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, Condition, DatabaseConnection, EntityTrait, FromQueryResult,
+	ColumnTrait as _, Condition, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
 	QueryFilter as _, QuerySelect as _, QueryTrait as _,
 	prelude::{DateTimeWithTimeZone, Json as JsonValue},
 	sea_query::Expr,
@@ -32,6 +37,14 @@ use crate::{
 	paynow::models::AppliedCoupon,
 	utils::time::start_of_day,
 };
+
+static ORDERS: LazyLock<Cache<(NaiveDate, NaiveDate), OrdersResponse>> =
+	LazyLock::new(|| {
+		Cache::builder()
+			.max_capacity(64)
+			.time_to_live(Duration::from_secs(5 * 60))
+			.build()
+	});
 
 #[derive(Debug, Clone, FromQueryResult)]
 struct OrderRow {
@@ -93,7 +106,7 @@ impl LineRow {
 	}
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(super) struct OrderTotals {
 	/// Orders booked in the period, free ones included.
 	orders: i64,
@@ -136,7 +149,7 @@ pub(super) struct OrderTotals {
 	average_paid_order_minor: Option<i64>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(super) struct OrderDay {
 	day: NaiveDate,
 	orders: i64,
@@ -152,7 +165,7 @@ pub(super) struct OrderDay {
 	net_revenue_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct CountryOrders {
 	/// ISO country from the billing address; null when the store had none.
 	country: Option<String>,
@@ -162,7 +175,7 @@ pub(super) struct CountryOrders {
 	tax_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct CouponOrders {
 	/// PayNow's coupon id.
 	coupon_id: String,
@@ -176,7 +189,7 @@ pub(super) struct CouponOrders {
 	discount_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct SaleOrders {
 	/// PayNow's sale id.
 	sale_id: String,
@@ -191,14 +204,14 @@ pub(super) struct SaleOrders {
 	discount_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct CreatorCodeOrders {
 	code: String,
 	orders: i64,
 	gross_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct ProductOrders {
 	/// Exactly one of the three ids is set, or none for a product we can no
 	/// longer map, which is then told apart by `product_id`.
@@ -217,7 +230,7 @@ pub(super) struct ProductOrders {
 	refunded_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct OrdersResponse {
 	start: NaiveDate,
 	end: NaiveDate,
@@ -251,7 +264,8 @@ pub(super) fn orders_doc(op: TransformOperation) -> TransformOperation {
 			 both matched to our discounts by their PayNow id. Products group \
 			 lines by what was sold: a bundle, a cosmetic group, or a standalone \
 			 cosmetic.\n\nAmounts are in minor units and not converted between \
-			 currencies. Requires `VIEW_ANALYTICS` and `VIEW_REVENUE`.",
+			 currencies. Results are cached for five minutes. Requires \
+			 `VIEW_ANALYTICS` and `VIEW_REVENUE`.",
 		)
 		.tag("analytics")
 }
@@ -264,7 +278,19 @@ pub(super) async fn orders_endpoint(
 ) -> Result<Json<OrdersResponse>, AnalyticsError> {
 	let (start, end) =
 		resolve_series_bounds(period.validate()?, Utc::now().date_naive())?;
-	let db = &state.database;
+
+	Ok(Json(
+		ORDERS
+			.try_get_with((start, end), load(&state.database, start, end))
+			.await?,
+	))
+}
+
+async fn load(
+	db: &DatabaseConnection,
+	start: NaiveDate,
+	end: NaiveDate,
+) -> Result<OrdersResponse, DbErr> {
 	let from = start_of_day(start);
 	let until = end_exclusive(end);
 
@@ -361,14 +387,14 @@ pub(super) async fn orders_endpoint(
 
 	name_products(db, &mut report.products).await?;
 
-	Ok(Json(report))
+	Ok(report)
 }
 
 /// Prefers the catalog's current name, else what the line was sold as.
 async fn name_products(
 	db: &DatabaseConnection,
 	products: &mut [ProductOrders],
-) -> Result<(), AnalyticsError> {
+) -> Result<(), DbErr> {
 	let bundle_names: HashMap<i32, String> = Bundles::find()
 		.filter(bundles::Column::Id.is_in(products.iter().filter_map(|p| p.bundle_id)))
 		.select_only()

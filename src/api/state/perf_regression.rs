@@ -17,9 +17,12 @@ use tracing::{info, warn};
 use super::perf_daily::{self, background, execute_in_background};
 use crate::api::v1::SyncStorage;
 
-const RUN_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const RUN_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Keeps the first run clear of the reconnects that follow a restart.
+const FIRST_RUN_DELAY: Duration = Duration::from_secs(5 * 60);
 /// UTC hours with the fewest players, for work that reads all of `perf_report`.
-const QUIET_HOURS: std::ops::Range<u32> = 5..9;
+/// Longer than `RUN_INTERVAL`, or a day's runs could all miss it.
+const QUIET_HOURS: std::ops::Range<u32> = 4..11;
 const WINDOW_DAYS: i32 = 30;
 pub(in crate::api) const RETENTION_DAYS: i32 = 14;
 const ROLLUP_RETENTION_DAYS: i32 = 90;
@@ -44,6 +47,7 @@ pub(super) fn spawn_perf_regression(database: DatabaseConnection, webhook: Optio
 		let mut diffs = Diffs::new();
 		let mut controls = ControlCache::new();
 		let mut pruned_on = None;
+		tokio::time::sleep(FIRST_RUN_DELAY).await;
 		loop {
 			let now = Utc::now();
 			if QUIET_HOURS.contains(&now.hour()) && pruned_on != Some(now.date_naive()) {

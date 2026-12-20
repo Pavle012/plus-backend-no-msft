@@ -6,7 +6,8 @@ use entities::{
 };
 use sea_orm::{
 	ActiveValue, ColumnTrait as _, DatabaseTransaction, DbErr, EntityTrait,
-	QueryFilter as _, prelude::DateTimeWithTimeZone, sea_query::Condition,
+	QueryFilter as _, QuerySelect as _, prelude::DateTimeWithTimeZone,
+	sea_query::Condition,
 };
 
 use super::day_bounds;
@@ -44,17 +45,28 @@ pub(super) async fn session_spans_for_day(
 				.add(play_session::Column::EndedAt.is_null())
 				.add(play_session::Column::EndedAt.gte(day_start)),
 		)
+		.select_only()
+		.column(play_session::Column::PlayerId)
+		.column(play_session::Column::StartedAt)
+		.column(play_session::Column::EndedAt)
+		.column(play_session::Column::LastHeartbeatAt)
+		.into_tuple::<(
+			i32,
+			DateTimeWithTimeZone,
+			Option<DateTimeWithTimeZone>,
+			DateTimeWithTimeZone,
+		)>()
 		.all(txn)
 		.await?;
 
 	Ok(rows
 		.into_iter()
-		.map(|row| SessionSpan {
-			player_id: row.player_id,
-			started_at: row.started_at.into(),
+		.map(|(player_id, started_at, ended_at, last_heartbeat_at)| SessionSpan {
+			player_id,
+			started_at: started_at.into(),
 			// An open session is only known to run until its last heartbeat; one
 			// whose process died would otherwise grow until the next reap.
-			ended_at: row.ended_at.unwrap_or(row.last_heartbeat_at).into(),
+			ended_at: ended_at.unwrap_or(last_heartbeat_at).into(),
 		})
 		.collect())
 }

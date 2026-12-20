@@ -9,6 +9,7 @@ use sea_orm::{
 	QueryFilter as _, QueryOrder as _, QuerySelect as _,
 	prelude::DateTimeWithTimeZone,
 };
+use tokio::task::block_in_place;
 
 use super::{
 	day_bounds,
@@ -17,7 +18,7 @@ use super::{
 use crate::database::first_logins;
 
 /// Keeps `IN` lists well under the bind parameter limit.
-const CHUNK: usize = 10_000;
+pub(super) const CHUNK: usize = 10_000;
 
 #[derive(Debug, Default)]
 struct CountryDay {
@@ -84,7 +85,7 @@ pub(super) async fn country_rows(
 	Ok(days
 		.into_iter()
 		.map(|(country, entry)| {
-			let hours = bucket_sessions_into_hours(day, &entry.spans);
+			let hours = block_in_place(|| bucket_sessions_into_hours(day, &entry.spans));
 			let peak = hours
 				.iter()
 				.filter(|hour| hour.peak_concurrent > 0)
@@ -117,7 +118,23 @@ async fn countries_on(
 	for chunk in players.chunks(CHUNK) {
 		let reported = PlayerClientDaily::find()
 			.filter(player_client_daily::Column::PlayerId.is_in(chunk.iter().copied()))
-			.filter(player_client_daily::Column::Day.lte(day))
+			.filter(player_client_daily::Column::Day.eq(day))
+			.filter(player_client_daily::Column::Country.is_not_null())
+			.select_only()
+			.column(player_client_daily::Column::PlayerId)
+			.column(player_client_daily::Column::Country)
+			.into_tuple::<(i32, String)>()
+			.all(txn)
+			.await?;
+		countries.extend(reported);
+
+		let missing = without_country(chunk, &countries);
+		if missing.is_empty() {
+			continue;
+		}
+		let reported = PlayerClientDaily::find()
+			.filter(player_client_daily::Column::PlayerId.is_in(missing))
+			.filter(player_client_daily::Column::Day.lt(day))
 			.filter(player_client_daily::Column::Country.is_not_null())
 			.distinct_on([player_client_daily::Column::PlayerId])
 			.order_by_asc(player_client_daily::Column::PlayerId)
@@ -130,11 +147,7 @@ async fn countries_on(
 			.await?;
 		countries.extend(reported);
 
-		let missing: Vec<i32> = chunk
-			.iter()
-			.copied()
-			.filter(|player_id| !countries.contains_key(player_id))
-			.collect();
+		let missing = without_country(chunk, &countries);
 		if missing.is_empty() {
 			continue;
 		}
@@ -150,4 +163,12 @@ async fn countries_on(
 	}
 
 	Ok(countries)
+}
+
+fn without_country(players: &[i32], countries: &HashMap<i32, String>) -> Vec<i32> {
+	players
+		.iter()
+		.copied()
+		.filter(|player_id| !countries.contains_key(player_id))
+		.collect()
 }
