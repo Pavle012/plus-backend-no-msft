@@ -122,18 +122,31 @@ pub(super) struct BundledMod {
 
 #[derive(Debug, Default)]
 pub(super) struct BundleIndex {
-	packs: HashMap<(String, String), Vec<BundledMod>>,
+	pub(super) packs: HashMap<(String, String), Vec<BundledMod>>,
 	slugs: HashMap<String, String>
 }
 
 impl BundleIndex {
-	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+	fn project_id(&self, project: &str) -> String {
 		let lowered = project.to_lowercase();
-		let project = match self.slugs.get(&lowered) {
-			Some(id) => id.as_str(),
-			None if project.contains('/') => lowered.as_str(),
-			None => project
-		};
+		match self.slugs.get(&lowered) {
+			Some(id) => id.clone(),
+			None if project.contains('/') => lowered,
+			None => project.to_owned()
+		}
+	}
+
+	/// Any pack the facts fit ships the project, whatever its version.
+	pub(super) fn ships(&self, facts: &Facts, project: &str) -> bool {
+		let project = self.project_id(project);
+		self.packs
+			.iter()
+			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
+			.any(|(_, mods)| mods.iter().any(|bundled| bundled.project == project))
+	}
+
+	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+		let project = self.project_id(project);
 		self.packs
 			.iter()
 			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
@@ -205,6 +218,9 @@ pub(super) struct FeedBuild {
 	pub(super) loader: Option<String>,
 	#[serde(default)]
 	pub(super) url: Option<String>,
+	/// The packwiz id the bundle index lists this file under; see `read_index`.
+	#[serde(default)]
+	pub(super) id: Option<String>,
 	#[serde(default, rename = "modIds")]
 	pub(super) mod_ids: Vec<String>
 }
@@ -296,6 +312,15 @@ pub(super) fn github_ref(url: &str) -> Option<(String, String)> {
 	parts.next()?;
 	(!owner.is_empty() && !repo.is_empty() && !tag.is_empty())
 		.then(|| (format!("{owner}/{repo}").to_lowercase(), tag))
+}
+
+/// The project a bundle index file is keyed by: its packwiz id for a Modrinth
+/// download, as `read_index` does, so feed builds and the index agree.
+pub(super) fn index_project(url: &str, id: Option<&str>) -> Option<String> {
+	match (version_ref(url), id) {
+		(Some(_), Some(id)) => Some(id.to_owned()),
+		_ => bundle_project(url)
+	}
 }
 
 pub(super) fn bundle_project(url: &str) -> Option<String> {
@@ -496,18 +521,20 @@ impl Sources {
 						.collect()
 				)
 				.await?;
+				// A version Modrinth didn't name stays in with no number, so the pack
+				// still ships the mod but never counts as having a fix.
 				let named = mods
 					.into_iter()
-					.filter_map(|entry| {
+					.map(|entry| {
 						let version = match entry.version {
 							PackVersion::Modrinth(id) =>
-								self.version_numbers.get(&id)?.clone(),
+								self.version_numbers.get(&id).cloned().unwrap_or_default(),
 							PackVersion::Tag(tag) => tag
 						};
-						Some(BundledMod {
+						BundledMod {
 							version,
 							project: entry.project
-						})
+						}
 					})
 					.collect();
 				index
@@ -585,6 +612,7 @@ mod tests {
 		Facts,
 		ModrinthVersion,
 		PackVersion,
+		index_project,
 		modrinth_out,
 		pack_version,
 		version_ref
@@ -687,5 +715,20 @@ mod tests {
 			..facts
 		};
 		assert!(!index.has(&other, "abc", "1.0.0"));
+	}
+
+	#[test]
+	fn feed_builds_key_by_the_packwiz_id() {
+		let modrinth = "https://cdn.modrinth.com/data/DQKdq5re/versions/LkOyvGps/a.jar";
+		let github = "https://github.com/Polyfrost/AutoText/releases/download/0.1.2/a.jar";
+		assert_eq!(
+			index_project(modrinth, Some("betterhurtcam")).as_deref(),
+			Some("betterhurtcam")
+		);
+		assert_eq!(index_project(modrinth, None).as_deref(), Some("DQKdq5re"));
+		assert_eq!(
+			index_project(github, Some("polyfrost-autotext")).as_deref(),
+			Some("polyfrost/autotext")
+		);
 	}
 }

@@ -613,8 +613,13 @@ impl Check<'_> {
 			Availability::Bundles => match (self.bundles, mod_id) {
 				(Some(index), Some(mod_id)) => {
 					let key = mod_id.to_lowercase();
-					if let Some(bundled) = self.bundle_refs.get(&key) {
-						return bundled::reached(bundled, index, facts, version);
+					// Feed builds decide once one fits the ticket; otherwise fall back
+					// to the lookup by id.
+					if let Some(bundled) = self.bundle_refs.get(&key)
+						&& let Some(reached) =
+							bundled::reached(bundled, index, facts, version)
+					{
+						return reached;
 					}
 					let mut candidates = vec![mod_id.to_owned()];
 					if let Some(refs) = self.mod_refs.get(&key) {
@@ -763,7 +768,7 @@ async fn check_all(state: &ApiState, checker: &mut Checker) {
 			if let Err(error) = bundled::sync(state, &feed).await {
 				tracing::warn!(error = %error, "couldn't sync the bundled mod IDs");
 			}
-			bundled::refs(&feed.mods)
+			bundled::refs(&feed)
 		}
 		Err(error) => {
 			tracing::warn!(error = %error, "couldn't fetch the bundled mod list");
