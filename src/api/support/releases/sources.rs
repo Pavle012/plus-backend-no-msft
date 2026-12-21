@@ -607,6 +607,7 @@ mod tests {
 	use serde_json::json;
 
 	use super::{
+		super::super::logs::parse,
 		BundleIndex,
 		BundledMod,
 		Facts,
@@ -715,6 +716,28 @@ mod tests {
 			..facts
 		};
 		assert!(!index.has(&other, "abc", "1.0.0"));
+	}
+
+	#[test]
+	fn log_only_ornithe_tickets_match_the_ornithe_bundle() {
+		let mut index = BundleIndex::default();
+		index
+			.packs
+			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
+				project: "betterhurtcam".to_owned(),
+				version: "1.15.3".to_owned()
+			}]);
+		let log = "[main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
+		           0.16.14\n[main/INFO]: Loading 2 mods:\n\t- betterhurtcam 1.15.2\n\t- \
+		           osl 0.16.3\n";
+		let parsed = parse(log, "latest.log");
+		let summary = json!({
+			"minecraft_version": parsed.minecraft_version,
+			"loader": parsed.loader
+		});
+		let facts = Facts::of(None, Some(&summary));
+		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
+		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
 	}
 
 	#[test]
