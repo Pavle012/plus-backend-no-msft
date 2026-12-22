@@ -16,15 +16,21 @@ use axum::{
 };
 use chrono::{DateTime, FixedOffset};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, sea_query::OnConflict};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	api::{ApiState, v0::account::AuthenticatedPlayer},
+	api::{
+		ApiState,
+		support::{
+			self, DiscordIdentity, DiscordLinkSource, SupportError, after_discord_unlink,
+		},
+		v0::account::AuthenticatedPlayer,
+	},
 	commands::ServeArgs,
 	utils::pending_codes::PendingCodes,
 };
-use entities::{linked_account, prelude::*, sea_orm_active_enums::LinkProvider};
+use entities::{linked_account, prelude::*, sea_orm_active_enums::LinkProvider, user};
 
 const LINK_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const DISCORD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,7 +79,7 @@ impl DiscordOAuth {
 		client: &reqwest::Client,
 		code: &str,
 		redirect_uri: &str,
-	) -> Result<DiscordIdentity, reqwest::Error> {
+	) -> Result<DiscordUser, reqwest::Error> {
 		let token: DiscordToken = client
 			.post("https://discord.com/api/oauth2/token")
 			.timeout(DISCORD_TIMEOUT)
@@ -99,6 +105,14 @@ impl DiscordOAuth {
 			.json()
 			.await
 	}
+
+	pub(crate) fn client_id(&self) -> &str {
+		&self.client_id
+	}
+
+	pub(crate) fn client_secret(&self) -> &str {
+		&self.client_secret
+	}
 }
 
 /// Pending OAuth `state` values, each mapped to the user who started the link.
@@ -116,6 +130,10 @@ pub enum LinkError {
 	Cancelled,
 	#[error("That account is already linked to another player")]
 	AlreadyLinked,
+	#[error("Unlink your current Discord account first")]
+	DiscordAlreadyLinked,
+	#[error("Unable to finish linking: {0}")]
+	Support(String),
 	#[error("Unable to reach the provider: {0}")]
 	Provider(#[from] reqwest::Error),
 	#[error("Unable to query database: {0}")]
@@ -128,9 +146,9 @@ impl IntoResponse for LinkError {
 			match self {
 				Self::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
 				Self::InvalidState | Self::Cancelled => StatusCode::BAD_REQUEST,
-				Self::AlreadyLinked => StatusCode::CONFLICT,
+				Self::AlreadyLinked | Self::DiscordAlreadyLinked => StatusCode::CONFLICT,
 				Self::Provider(_) => StatusCode::BAD_GATEWAY,
-				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Database(_) | Self::Support(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
 		)
@@ -164,9 +182,26 @@ struct DiscordToken {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct DiscordIdentity {
+pub(crate) struct DiscordUser {
 	pub(crate) id: String,
-	pub(crate) username: String,
+	username: String,
+	global_name: Option<String>,
+	avatar: Option<String>,
+}
+
+impl From<SupportError> for LinkError {
+	fn from(error: SupportError) -> Self {
+		match error {
+			SupportError::Conflict {
+				code: "minecraft_taken",
+				..
+			} => Self::DiscordAlreadyLinked,
+			SupportError::Conflict { .. } => Self::AlreadyLinked,
+			SupportError::Database(error) => Self::Database(error),
+			SupportError::Provider(error) => Self::Provider(error),
+			other => Self::Support(other.to_string()),
+		}
+	}
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -181,7 +216,8 @@ fn start_discord_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Returns a Discord authorization url to open in the player's \
 			 browser. Discord redirects back to the callback, which completes \
-			 the link. Linking again replaces the existing Discord account.",
+			 the link. A player who already linked a different Discord account \
+			 has to unlink it first.",
 		)
 		.tag("account")
 }
@@ -276,14 +312,19 @@ async fn discord_callback(
 		.identify(&state.client, &code, &discord.redirect_uri)
 		.await?;
 
-	link(
-		&state,
-		user_id,
-		LinkProvider::Discord,
-		discord_user.id,
-		Some(discord_user.username),
-	)
-	.await?;
+	let user = User::find_by_id(user_id)
+		.one(&state.database)
+		.await?
+		.ok_or(LinkError::InvalidState)?;
+	let identity = DiscordIdentity {
+		avatar: DiscordIdentity::avatar_url(&discord_user.id, discord_user.avatar.as_deref()),
+		display_name: discord_user
+			.global_name
+			.unwrap_or_else(|| discord_user.username.clone()),
+		username: discord_user.username,
+		id: discord_user.id,
+	};
+	support::link_discord(&state, &user, &identity, DiscordLinkSource::AccountSettings).await?;
 
 	Ok("Your Discord account is now linked. You can close this tab.")
 }
@@ -294,7 +335,7 @@ async fn unlink(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Path(provider): Path<LinkProvider>,
 ) -> Result<StatusCode, LinkError> {
-	remove_link(&state, player.id, provider).await
+	remove_link(&state, &player, provider).await
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -302,57 +343,21 @@ async fn unlink_discord(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<StatusCode, LinkError> {
-	remove_link(&state, player.id, LinkProvider::Discord).await
+	remove_link(&state, &player, LinkProvider::Discord).await
 }
 
 async fn remove_link(
 	state: &ApiState,
-	user_id: i32,
+	player: &user::Model,
 	provider: LinkProvider,
 ) -> Result<StatusCode, LinkError> {
-	LinkedAccount::delete_by_id((user_id, provider))
+	if provider == LinkProvider::Discord {
+		after_discord_unlink(state, player, None, DiscordLinkSource::Game).await?;
+		return Ok(StatusCode::NO_CONTENT);
+	}
+	LinkedAccount::delete_by_id((player.id, provider))
 		.exec(&state.database)
 		.await?;
 
 	Ok(StatusCode::NO_CONTENT)
-}
-
-/// Links the provider account to the user, replacing any account they already
-/// linked for that provider.
-async fn link(
-	state: &ApiState,
-	user_id: i32,
-	provider: LinkProvider,
-	provider_user_id: String,
-	username: Option<String>,
-) -> Result<(), LinkError> {
-	let result = LinkedAccount::insert(linked_account::ActiveModel {
-		user_id: Set(user_id),
-		provider: Set(provider),
-		provider_user_id: Set(provider_user_id),
-		username: Set(username),
-		linked_at: Set(chrono::Utc::now().fixed_offset()),
-	})
-	.on_conflict(
-		OnConflict::columns([
-			linked_account::Column::UserId,
-			linked_account::Column::Provider,
-		])
-		.update_columns([
-			linked_account::Column::ProviderUserId,
-			linked_account::Column::Username,
-			linked_account::Column::LinkedAt,
-		])
-		.to_owned(),
-	)
-	.exec_without_returning(&state.database)
-	.await;
-
-	match result {
-		Ok(_) => Ok(()),
-		Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-			Err(LinkError::AlreadyLinked)
-		}
-		Err(error) => Err(error.into()),
-	}
 }

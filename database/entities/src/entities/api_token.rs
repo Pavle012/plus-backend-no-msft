@@ -15,6 +15,7 @@ pub struct Model {
 	pub created_at: DateTimeWithTimeZone,
 	pub revoked_at: Option<DateTimeWithTimeZone>,
 	pub permissions: i64,
+	pub scopes: Vec<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

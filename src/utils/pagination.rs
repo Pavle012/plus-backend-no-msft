@@ -90,15 +90,18 @@ impl Page {
 	}
 }
 
+impl Page {
+	pub(crate) fn new(cursor: Option<Cursor>, limit: Option<u64>) -> Self {
+		Self {
+			cursor,
+			limit: limit.unwrap_or(default_page_size()).clamp(1, MAX_PAGE_SIZE),
+		}
+	}
+}
+
 impl From<CursorQuery> for Page {
 	fn from(query: CursorQuery) -> Self {
-		Self {
-			cursor: query.cursor,
-			limit: query
-				.limit
-				.unwrap_or(default_page_size())
-				.clamp(1, MAX_PAGE_SIZE),
-		}
+		Self::new(query.cursor, query.limit)
 	}
 }
 

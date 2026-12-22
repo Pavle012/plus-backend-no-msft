@@ -24,9 +24,13 @@ use super::{
 	SyncError,
 	records::{PUBLIC, RecordPath, find_code, is_collaborator, parse_code, storage},
 };
-use crate::api::{ApiState, v0::account::AuthenticatedPlayer};
-
-const MAX_USERNAME_CHARS: usize = 16;
+use crate::api::{
+	ApiState,
+	v0::{
+		account::AuthenticatedPlayer,
+		players::mojang::{fetch_profile_by_username, is_minecraft_username},
+	},
+};
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct CollaboratorView {
@@ -49,12 +53,6 @@ struct AddRequest {
 struct CollaboratorPath {
 	id: String,
 	uuid: Uuid,
-}
-
-#[derive(Debug, Deserialize)]
-struct MojangProfile {
-	id: String,
-	name: String,
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -166,49 +164,24 @@ async fn resolve_player(
 	username: &str,
 ) -> Result<user::Model, SyncError> {
 	let username = username.trim();
-	if username.is_empty()
-		|| username.len() > MAX_USERNAME_CHARS
-		|| !username
-			.chars()
-			.all(|c| c.is_ascii_alphanumeric() || c == '_')
-	{
+	if !is_minecraft_username(username) {
 		return Err(SyncError::InvalidRequest(
 			"That isn't a Minecraft username".into(),
 		));
 	}
 
-	let response = state
-		.client
-		.get(format!(
-			"https://api.mojang.com/users/profiles/minecraft/{username}"
-		))
-		.send()
+	let profile = fetch_profile_by_username(&state.client, username)
 		.await
 		.map_err(|error| {
 			tracing::warn!(%error, "could not look up a Minecraft username");
 			SyncError::Unavailable
-		})?;
-	let not_found =
-		|| SyncError::InvalidRequest(format!("No Minecraft player is called {username}"));
-	if matches!(
-		response.status(),
-		reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NO_CONTENT
-	) {
-		return Err(not_found());
-	}
-	let profile: MojangProfile = response
-		.error_for_status()
-		.map_err(|error| {
-			tracing::warn!(%error, "the Minecraft username lookup failed");
-			SyncError::Unavailable
 		})?
-		.json()
-		.await
-		.map_err(|_| not_found())?;
-	let uuid = Uuid::parse_str(&profile.id).map_err(|_| not_found())?;
+		.ok_or_else(|| {
+			SyncError::InvalidRequest(format!("No Minecraft player is called {username}"))
+		})?;
 
 	User::find()
-		.filter(user::Column::MinecraftUuid.eq(uuid))
+		.filter(user::Column::MinecraftUuid.eq(profile.id))
 		.one(&state.database)
 		.await?
 		.filter(|user| !user.blacklisted)

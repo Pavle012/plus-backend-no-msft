@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use entities::{
-	player_pet_preferences, prelude::*, sea_orm_active_enums::PetInteractions, user,
+	player_pet_preferences, prelude::*, sea_orm_active_enums::PetInteractions,
 };
 use sea_orm::{
 	ColumnTrait as _, ConnectionTrait, DbErr, EntityTrait as _, QueryFilter as _, Set,
-	sea_query::OnConflict,
+	sea_query::{OnConflict, extension::postgres::PgFunc},
 };
 use uuid::Uuid;
 
@@ -36,48 +36,30 @@ pub(crate) fn plan_change(current: PetPlay, requested: PetPlay) -> Option<PetPla
 	(current != requested).then_some(requested)
 }
 
-pub(crate) fn stored_play(stored: Option<&player_pet_preferences::Model>) -> PetPlay {
-	stored.map_or(PetPlay::Everyone, |row| {
-		row.play
-			.map_or_else(|| PetPlay::from_switch(row.interactions), PetPlay::from)
-	})
-}
-
-pub(crate) async fn load_play(
-	db: &impl ConnectionTrait,
-	player_id: i32,
-) -> Result<PetPlay, DbErr> {
-	Ok(stored_play(
-		PlayerPetPreferences::find_by_id(player_id)
-			.one(db)
-			.await?
-			.as_ref(),
-	))
+pub(crate) fn play_of(interactions: bool, play: Option<PetInteractions>) -> PetPlay {
+	play.map_or_else(|| PetPlay::from_switch(interactions), PetPlay::from)
 }
 
 pub(crate) async fn load_players_play(
 	db: &impl ConnectionTrait,
-	players: &[Uuid],
+	players: &HashMap<i32, Uuid>,
 ) -> Result<HashMap<Uuid, PetPlay>, DbErr> {
 	if players.is_empty() {
 		return Ok(HashMap::new());
 	}
 
+	let ids = players.keys().copied().collect::<Vec<_>>();
 	Ok(PlayerPetPreferences::find()
-		.find_also_related(User)
-		.filter(user::Column::MinecraftUuid.is_in(players.to_vec()))
 		.filter(
-			player_pet_preferences::Column::Interactions
-				.eq(false)
-				.or(player_pet_preferences::Column::Play.is_not_null()),
+			player_pet_preferences::Column::PlayerId
+				.into_expr()
+				.eq(PgFunc::any(ids)),
 		)
 		.all(db)
 		.await?
 		.into_iter()
-		.filter_map(|(row, user)| {
-			let play = stored_play(Some(&row));
-			user.filter(|_| play != PetPlay::Everyone)
-				.map(|user| (user.minecraft_uuid, play))
+		.filter_map(|row| {
+			Some((*players.get(&row.player_id)?, play_of(row.interactions, row.play)))
 		})
 		.collect())
 }
@@ -239,13 +221,12 @@ pub(crate) fn watcher_friends(
 mod tests {
 	use std::collections::{HashMap, HashSet};
 
-	use chrono::Utc;
-	use entities::{player_pet_preferences, sea_orm_active_enums::PetInteractions};
+	use entities::sea_orm_active_enums::PetInteractions;
 	use uuid::Uuid;
 
 	use super::{
 		FriendScope, Friendships, plan_change, snapshot_friend_scope, snapshot_friends,
-		stored_play, watcher_friends,
+		play_of as stored_play, watcher_friends,
 	};
 	use crate::api::v0::websocket::structs::PetPlay;
 
@@ -260,8 +241,6 @@ mod tests {
 
 	#[test]
 	fn the_stored_setting_wins_over_the_old_switch_and_repeats_change_nothing() {
-		let row = |interactions, play| player_pet_preferences::Model { player_id: 1, interactions, play, updated_at: Utc::now().into() };
-		assert_eq!(stored_play(None), PetPlay::Everyone);
 		for (interactions, play, expected) in [
 			(true, None, PetPlay::Everyone),
 			(false, None, PetPlay::Off),
@@ -269,7 +248,7 @@ mod tests {
 			(false, Some(PetInteractions::Everyone), PetPlay::Everyone),
 			(true, Some(PetInteractions::Off), PetPlay::Off),
 		] {
-			assert_eq!(stored_play(Some(&row(interactions, play))), expected);
+			assert_eq!(stored_play(interactions, play), expected);
 		}
 		for play in [PetPlay::Everyone, PetPlay::Friends, PetPlay::Off] {
 			assert_eq!(PetPlay::from(PetInteractions::from(play)), play);

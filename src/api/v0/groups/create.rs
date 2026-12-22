@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use aide::{
 	axum::{
 		ApiRouter,
@@ -10,18 +12,19 @@ use axum::{
 	extract::{Path, Query, State},
 	http::StatusCode,
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
-	dm_delegates, group_members, group_message_reads, group_messages, groups,
+	blocks, dm_delegates, group_members, group_messages, groups,
 	prelude::*,
 	sea_orm_active_enums::{GroupKind, GroupMemberRole},
 	user,
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, FromQueryResult, Order,
-	QueryFilter, QueryOrder, QuerySelect, Set,
-	sea_query::{Expr, Func, SelectStatement, SimpleExpr},
+	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+	FromQueryResult, Order, QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement,
+	TransactionTrait,
+	sea_query::{Expr, Func, SelectStatement, SimpleExpr, extension::postgres::PgFunc},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -29,19 +32,21 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		message_privacy::open,
 		v0::{
 			account::TokenAccess,
 			groups::{
-				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, find_user_by_uuid, is_special,
-				load_group, member_ids, require_membership,
+				ChatPlayer, GroupError, MAX_GROUP_MEMBERS, OwnPlayer, RefusedAdd,
+				check_group_name, find_user_by_uuid, is_special, load_group, member_ids,
+				require_membership,
+				unread::{push_for_group, unread_in},
 			},
-			social::{are_friends, is_blocked_either_way},
+			social::{are_friends, group_adds_refused, is_blocked_either_way},
 		},
 	},
 	utils::pagination::{Cursor, CursorPage, CursorQuery, Page, split_page},
 };
 
-/// Lower than the other v0 caps: each group costs a few queries to summarize.
 const V0_LIST_CAP: u64 = 100;
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -50,12 +55,24 @@ pub struct GroupSummary {
 	kind: GroupKind,
 	name: Option<String>,
 	members: Vec<Uuid>,
+	owner: Option<Uuid>,
+	peer_unavailable: bool,
 	last_message: Option<LastMessage>,
 	unread: bool,
+	unread_count: u64,
 	/// An unclaimed Special Chat group (see GET /special-chat).
 	special: bool,
 	/// A Special Chat group whose last message is from the player, not staff.
 	awaiting_reply: bool,
+	added_by: Option<Uuid>,
+	muted_until: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CreatedGroup {
+	#[serde(flatten)]
+	group: GroupSummary,
+	refused: Vec<RefusedAdd>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -91,6 +108,12 @@ fn dm_doc(op: TransformOperation) -> TransformOperation {
 fn create_doc(op: TransformOperation) -> TransformOperation {
 	op.id("createGroup")
 		.summary("Create a group chat")
+		.description(
+			"Players whose `group_adds_from` setting doesn't allow the caller are left \
+			 out and listed in `refused`. When every player asked for is refused, \
+			 nothing is created and the first refusal comes back as 403 \
+			 `group_adds_closed`.",
+		)
 		.tag("groups")
 }
 
@@ -121,7 +144,8 @@ fn claim_doc(op: TransformOperation) -> TransformOperation {
 			"Claims ownership of the eagerly-created Special Chat group (see \
 			 GET /special-chat), turning it into an ordinary group chat you \
 			 own. No new Special Chat group is created for that player afterwards. \
-			 Only works on that specific group.",
+			 Only works on that specific group. A delegate acting as the player \
+			 may convert it too; it is then owned by a Special Chat account in it.",
 		)
 		.tag("groups")
 }
@@ -143,7 +167,8 @@ pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 }
 
 fn delegations_doc(op: TransformOperation) -> TransformOperation {
-	op.summary("List players whose chats you can act as")
+	op.id("listDelegations")
+		.summary("List players whose chats you can act as")
 		.description(
 			"Pass one of these as the `x-polyplus-act-as` header on chat routes. \
 			 Empty unless called from a dashboard session holding `ACT_AS_DELEGATE`.",
@@ -180,78 +205,185 @@ async fn delegations(
 }
 
 const PARTY_GROUP_NAME: &str = "Party";
-const SUPPORT_GROUP_NAME: &str = "Support";
 
-pub(crate) async fn summarize(
+#[derive(Debug, FromQueryResult)]
+struct Member {
+	group_id: i32,
+	user_id: i32,
+	added_by: Option<i32>,
+	muted_until: Option<DateTime<FixedOffset>>,
+	minecraft_uuid: Uuid,
+	blacklisted: bool,
+}
+
+async fn members_of(
+	db: &impl ConnectionTrait,
+	group_ids: Vec<i32>,
+) -> Result<HashMap<i32, Vec<Member>>, DbErr> {
+	let rows = GroupMembers::find()
+		.select_only()
+		.columns([
+			group_members::Column::GroupId,
+			group_members::Column::UserId,
+			group_members::Column::AddedBy,
+			group_members::Column::MutedUntil,
+		])
+		.columns([user::Column::MinecraftUuid, user::Column::Blacklisted])
+		.inner_join(User)
+		.filter(group_members::Column::GroupId.into_expr().eq(PgFunc::any(group_ids)))
+		.order_by_asc(group_members::Column::UserId)
+		.into_model::<Member>()
+		.all(db)
+		.await?;
+
+	let mut members: HashMap<i32, Vec<Member>> = HashMap::new();
+	for row in rows {
+		members.entry(row.group_id).or_default().push(row);
+	}
+	Ok(members)
+}
+
+fn last_messages(group_ids: Vec<i32>) -> Select<GroupMessages> {
+	let newest = SelectStatement::new()
+		.column((group_messages::Entity, group_messages::Column::Id))
+		.from(group_messages::Entity)
+		.and_where(
+			Expr::col((group_messages::Entity, group_messages::Column::GroupId))
+				.equals((groups::Entity, groups::Column::Id)),
+		)
+		.and_where(group_messages::Column::DeletedAt.is_null())
+		.order_by(
+			(group_messages::Entity, group_messages::Column::SentAt),
+			Order::Desc,
+		)
+		.limit(1)
+		.to_owned();
+	GroupMessages::find().filter(
+		group_messages::Column::Id.in_subquery(
+			SelectStatement::new()
+				.expr(SimpleExpr::SubQuery(
+					None,
+					Box::new(newest.into_sub_query_statement()),
+				))
+				.from(groups::Entity)
+				.and_where(groups::Column::Id.into_expr().eq(PgFunc::any(group_ids)))
+				.to_owned(),
+		),
+	)
+}
+
+async fn summarize(
 	state: &ApiState,
 	group: groups::Model,
 	viewer_id: i32,
 ) -> Result<GroupSummary, GroupError> {
-	let ids = member_ids(state, group.id).await?;
-	let members = User::find()
-		.filter(user::Column::Id.is_in(ids))
-		.all(&state.database)
+	summarize_all(state, vec![group], viewer_id)
+		.await?
+		.pop()
+		.ok_or(GroupError::GroupMissing)
+}
+
+async fn summarize_all(
+	state: &ApiState,
+	groups: Vec<groups::Model>,
+	viewer_id: i32,
+) -> Result<Vec<GroupSummary>, GroupError> {
+	if groups.is_empty() {
+		return Ok(Vec::new());
+	}
+	let db = &state.database;
+	let ids = groups.iter().map(|group| group.id).collect::<Vec<_>>();
+	let mut members = members_of(db, ids.clone()).await?;
+	let mut last_messages = last_messages(ids.clone())
+		.all(db)
 		.await?
 		.into_iter()
-		.map(|user| user.minecraft_uuid)
-		.collect();
+		.map(|message| (message.group_id, message))
+		.collect::<HashMap<_, _>>();
+	let unread = unread_in(db, ids, viewer_id).await?;
 
-	let last_message = GroupMessages::find()
-		.filter(group_messages::Column::GroupId.eq(group.id))
-		.filter(group_messages::Column::DeletedAt.is_null())
-		.order_by_desc(group_messages::Column::SentAt)
-		.one(&state.database)
-		.await?;
+	let mut uuids = members
+		.values()
+		.flatten()
+		.map(|member| (member.user_id, member.minecraft_uuid))
+		.collect::<HashMap<_, _>>();
+	// Owners, adders and senders may have left the group since.
+	let gone = groups
+		.iter()
+		.filter_map(|group| group.owner_id)
+		.chain(
+			members
+				.values()
+				.flatten()
+				.filter(|member| member.user_id == viewer_id)
+				.filter_map(|member| member.added_by),
+		)
+		.chain(last_messages.values().map(|message| message.sender_id))
+		.filter(|id| !uuids.contains_key(id))
+		.collect::<Vec<_>>();
+	if !gone.is_empty() {
+		uuids.extend(
+			User::find()
+				.select_only()
+				.columns([user::Column::Id, user::Column::MinecraftUuid])
+				.filter(user::Column::Id.into_expr().eq(PgFunc::any(gone)))
+				.into_tuple::<(i32, Uuid)>()
+				.all(db)
+				.await?,
+		);
+	}
 
-	let special = is_special(&group);
-	let mut unread = false;
-	let mut awaiting_reply = false;
-	let last_message = match last_message {
-		Some(message) => {
-			let sender = User::find_by_id(message.sender_id)
-				.one(&state.database)
-				.await?;
+	Ok(groups
+		.into_iter()
+		.map(|group| {
+			let members = members.remove(&group.id).unwrap_or_default();
+			let viewer = members.iter().find(|member| member.user_id == viewer_id);
+			let special = is_special(&group);
+			let last_message = last_messages.remove(&group.id).and_then(|message| {
+				Some(LastMessage {
+					sender: *uuids.get(&message.sender_id)?,
+					content: open(state, &message.content),
+					sent_at: message.sent_at,
+				})
+			});
+			let unread_count = unread.get(&group.id).copied().unwrap_or_default();
 
-			if message.sender_id != viewer_id {
-				let read = GroupMessageReads::find()
-					.filter(group_message_reads::Column::GroupId.eq(group.id))
-					.filter(group_message_reads::Column::UserId.eq(viewer_id))
-					.one(&state.database)
-					.await?;
-				let last_read = read.and_then(|read| read.last_read_message_id);
-				unread = last_read.is_none_or(|last_read| last_read < message.id);
+			GroupSummary {
+				id: group.id,
+				special,
+				awaiting_reply: special
+					&& last_message.as_ref().is_some_and(|message| {
+						!state.special_chat_targets.contains(&message.sender)
+					}),
+				owner: group
+					.owner_id
+					.filter(|_| group.kind == GroupKind::Group)
+					.and_then(|id| uuids.get(&id).copied()),
+				added_by: viewer
+					.and_then(|member| member.added_by)
+					.and_then(|id| uuids.get(&id).copied()),
+				muted_until: viewer
+					.and_then(|member| member.muted_until)
+					.filter(|until| *until > Utc::now()),
+				peer_unavailable: group.kind == GroupKind::Dm
+					&& members
+						.iter()
+						.filter(|member| member.user_id != viewer_id)
+						.all(|member| member.blacklisted),
+				members: members.iter().map(|member| member.minecraft_uuid).collect(),
+				name: display_name(&group.kind, group.name),
+				kind: group.kind,
+				last_message,
+				unread: unread_count > 0,
+				unread_count,
 			}
-
-			awaiting_reply = special
-				&& sender.as_ref().is_some_and(|sender| {
-					!state.special_chat_targets.contains(&sender.minecraft_uuid)
-				});
-
-			sender.map(|sender| LastMessage {
-				content: message.content,
-				sender: sender.minecraft_uuid,
-				sent_at: message.sent_at,
-			})
-		}
-		None => None,
-	};
-
-	Ok(GroupSummary {
-		id: group.id,
-		special,
-		awaiting_reply,
-		name: display_name(&group.kind, group.name),
-		kind: group.kind,
-		members,
-		last_message,
-		unread,
-	})
+		})
+		.collect())
 }
 
 fn display_name(kind: &GroupKind, name: Option<String>) -> Option<String> {
 	name.or_else(|| match kind {
 		GroupKind::Party => Some(PARTY_GROUP_NAME.to_string()),
-		GroupKind::Support => Some(SUPPORT_GROUP_NAME.to_string()),
 		_ => None,
 	})
 }
@@ -261,11 +393,19 @@ pub(crate) async fn get_or_create_dm_group(
 	a: i32,
 	b: i32,
 ) -> Result<(bool, groups::Model), GroupError> {
+	let txn = state.database.begin().await?;
+	txn.execute(Statement::from_sql_and_values(
+		txn.get_database_backend(),
+		"SELECT pg_advisory_xact_lock($1, $2)",
+		[a.min(b).into(), a.max(b).into()],
+	))
+	.await?;
+
 	let a_dm_groups = GroupMembers::find()
 		.filter(group_members::Column::UserId.eq(a))
 		.inner_join(Groups)
 		.filter(groups::Column::Kind.eq(GroupKind::Dm))
-		.all(&state.database)
+		.all(&txn)
 		.await?
 		.into_iter()
 		.map(|member| member.group_id)
@@ -274,10 +414,12 @@ pub(crate) async fn get_or_create_dm_group(
 	let existing = GroupMembers::find()
 		.filter(group_members::Column::UserId.eq(b))
 		.filter(group_members::Column::GroupId.is_in(a_dm_groups))
-		.one(&state.database)
+		.order_by_asc(group_members::Column::GroupId)
+		.one(&txn)
 		.await?;
 
 	if let Some(existing) = existing {
+		txn.commit().await?;
 		return Ok((false, load_group(state, existing.group_id).await?));
 	}
 
@@ -288,7 +430,7 @@ pub(crate) async fn get_or_create_dm_group(
 		created_at: ActiveValue::NotSet,
 		..Default::default()
 	})
-	.exec_with_returning(&state.database)
+	.exec_with_returning(&txn)
 	.await?;
 
 	for member in [a, b] {
@@ -297,11 +439,13 @@ pub(crate) async fn get_or_create_dm_group(
 			user_id: Set(member),
 			role: Set(GroupMemberRole::Member),
 			joined_at: ActiveValue::NotSet,
+			..Default::default()
 		})
-		.exec_without_returning(&state.database)
+		.exec_without_returning(&txn)
 		.await?;
 	}
 
+	txn.commit().await?;
 	Ok((true, group))
 }
 
@@ -337,25 +481,68 @@ async fn open_dm(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn claim(
 	State(state): State<ApiState>,
-	ChatPlayer { player, .. }: ChatPlayer,
+	ChatPlayer {
+		player,
+		actual_id,
+		impersonation,
+	}: ChatPlayer,
 	Path(id): Path<i32>,
 ) -> Result<Json<GroupSummary>, GroupError> {
-	if !state.special_chat_targets.contains(&player.minecraft_uuid) {
+	let is_target = state.special_chat_targets.contains(&player.minecraft_uuid);
+	// A delegate converts on staff's behalf; players themselves can't.
+	let delegated = impersonation.is_none() && actual_id != player.id;
+	if !is_target && !delegated {
 		return Err(GroupError::NotSpecialChatAccount);
 	}
 
 	require_membership(&state, id, player.id).await?;
 	let group = load_group(&state, id).await?;
-	if group.kind != GroupKind::Group || group.owner_id.is_some() || group.name.is_some()
-	{
+	if !is_special(&group) {
 		return Err(GroupError::NotSpecialChatGroup);
 	}
 
+	// Always owned by a Special Chat account, so the player gets no new Special Chat.
+	let owner_id = if is_target {
+		player.id
+	} else {
+		User::find()
+			.filter(user::Column::Id.is_in(member_ids(&state, id).await?))
+			.filter(user::Column::MinecraftUuid.is_in(state.special_chat_targets.clone()))
+			.one(&state.database)
+			.await?
+			.ok_or(GroupError::NotSpecialChatGroup)?
+			.id
+	};
+
 	let mut active: groups::ActiveModel = group.into();
-	active.owner_id = Set(Some(player.id));
+	active.owner_id = Set(Some(owner_id));
 	let group = active.update(&state.database).await?;
 
 	Ok(Json(summarize(&state, group, player.id).await?))
+}
+
+/// The candidates who blocked `player_id` or are blocked by them.
+async fn blocked_among(
+	db: &impl ConnectionTrait,
+	player_id: i32,
+	candidates: Vec<i32>,
+) -> Result<HashSet<i32>, DbErr> {
+	let others = |column: blocks::Column| column.into_expr().eq(PgFunc::any(candidates.clone()));
+	Ok(Blocks::find()
+		.filter(
+			blocks::Column::BlockerId
+				.eq(player_id)
+				.and(others(blocks::Column::BlockedId))
+				.or(blocks::Column::BlockedId
+					.eq(player_id)
+					.and(others(blocks::Column::BlockerId))),
+		)
+		.all(db)
+		.await?
+		.into_iter()
+		.flat_map(|row| [row.blocker_id, row.blocked_id])
+		.filter(|id| *id != player_id)
+		.collect())
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -363,23 +550,47 @@ async fn create_group(
 	State(state): State<ApiState>,
 	OwnPlayer(player): OwnPlayer,
 	Json(body): Json<CreateGroupRequest>,
-) -> Result<(StatusCode, Json<GroupSummary>), GroupError> {
+) -> Result<(StatusCode, Json<CreatedGroup>), GroupError> {
+	check_group_name(&state, &body.name)?;
+	let mut seen = HashSet::from([player.minecraft_uuid]);
+	let wanted = body
+		.members
+		.into_iter()
+		.filter(|uuid| seen.insert(*uuid))
+		.collect::<Vec<_>>();
+	let mut users = User::find()
+		.filter(user::Column::MinecraftUuid.into_expr().eq(PgFunc::any(wanted.clone())))
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|user| (user.minecraft_uuid, user))
+		.collect::<HashMap<_, _>>();
+	let blocked = blocked_among(
+		&state.database,
+		player.id,
+		users.values().map(|user| user.id).collect(),
+	)
+	.await?;
+
 	let mut member_ids = vec![player.id];
-	for uuid in body.members {
-		let user = find_user_by_uuid(&state, uuid).await?;
-		if user.id == player.id {
-			continue;
-		}
-		if is_blocked_either_way(&state, player.id, user.id).await? {
+	let mut refused = Vec::new();
+	for uuid in wanted {
+		let user = users.remove(&uuid).ok_or(GroupError::PlayerMissing)?;
+		if blocked.contains(&user.id) {
 			return Err(GroupError::Blocked);
 		}
-		if !member_ids.contains(&user.id) {
-			member_ids.push(user.id);
+		if let Some(setting) = group_adds_refused(&state, player.id, user.id).await? {
+			refused.push(RefusedAdd::new(&user, setting));
+			continue;
+		}
+		member_ids.push(user.id);
+		if member_ids.len() > MAX_GROUP_MEMBERS {
+			return Err(GroupError::GroupFull);
 		}
 	}
 
-	if member_ids.len() > MAX_GROUP_MEMBERS {
-		return Err(GroupError::GroupFull);
+	if member_ids.len() == 1 && !refused.is_empty() {
+		return Err(GroupError::GroupAddsClosed(refused.swap_remove(0)));
 	}
 
 	let group = Groups::insert(groups::ActiveModel {
@@ -392,8 +603,8 @@ async fn create_group(
 	.exec_with_returning(&state.database)
 	.await?;
 
-	for member in member_ids {
-		GroupMembers::insert(group_members::ActiveModel {
+	GroupMembers::insert_many(member_ids.into_iter().map(|member| {
+		group_members::ActiveModel {
 			group_id: Set(group.id),
 			user_id: Set(member),
 			role: Set(if member == player.id {
@@ -402,14 +613,20 @@ async fn create_group(
 				GroupMemberRole::Member
 			}),
 			joined_at: ActiveValue::NotSet,
-		})
-		.exec_without_returning(&state.database)
-		.await?;
-	}
+			added_by: Set((member != player.id).then_some(player.id)),
+			muted_until: ActiveValue::NotSet,
+		}
+	}))
+	.exec_without_returning(&state.database)
+	.await?;
+	push_for_group(&state, group.id);
 
 	Ok((
 		StatusCode::CREATED,
-		Json(summarize(&state, group, player.id).await?),
+		Json(CreatedGroup {
+			group: summarize(&state, group, player.id).await?,
+			refused,
+		}),
 	))
 }
 
@@ -537,17 +754,17 @@ async fn load(
 		id: row.id,
 	});
 
-	let mut items = Vec::with_capacity(rows.len());
-	for row in rows {
-		let group = groups::Model {
+	let groups = rows
+		.into_iter()
+		.map(|row| groups::Model {
 			id: row.id,
 			kind: row.kind,
 			name: row.name,
 			owner_id: row.owner_id,
 			created_at: row.created_at,
-		};
-		items.push(summarize(state, group, player_id).await?);
-	}
+		})
+		.collect();
+	let items = summarize_all(state, groups, player_id).await?;
 
 	Ok(CursorPage { items, cursor })
 }

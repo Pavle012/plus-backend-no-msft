@@ -1,10 +1,12 @@
 mod create;
 mod members;
 pub(crate) mod messages;
+mod mute;
+pub(crate) mod unread;
 
-pub(crate) use create::{GroupSummary, get_or_create_dm_group, summarize};
+pub(crate) use create::get_or_create_dm_group;
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use aide::{OperationInput, OperationIo, axum::ApiRouter};
 use axum::{
@@ -12,14 +14,30 @@ use axum::{
 	http::{StatusCode, request::Parts},
 	response::{IntoResponse, Response},
 };
-use entities::{groups, sea_orm_active_enums::GroupKind, user};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use entities::{
+	dm_delegates, group_members, groups,
+	prelude::*,
+	role,
+	sea_orm_active_enums::{GroupAddsFrom, GroupKind, ImpersonationMode},
+	user, user_role,
+};
+use schemars::JsonSchema;
+use sea_orm::{
+	ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
+	sea_query::extension::postgres::PgFunc,
+};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	impersonation::Impersonation,
 	permissions::{self, perm},
-	v0::account::{AuthenticatedPlayer, TokenAccess},
+	text_filter,
+	v0::{
+		account::{AuthenticatedPlayer, TokenAccess},
+		websocket::{send_to_owner, structs::ClientBoundPacket},
+	},
 };
 
 pub(crate) const ACT_AS_HEADER: &str = "x-polyplus-act-as";
@@ -33,6 +51,7 @@ pub(crate) fn is_special(group: &groups::Model) -> bool {
 pub(super) struct ChatPlayer {
 	pub player: user::Model,
 	pub actual_id: i32,
+	pub impersonation: Option<Uuid>,
 }
 
 impl OperationInput for ChatPlayer {
@@ -56,9 +75,14 @@ impl FromRequestParts<ApiState> for ChatPlayer {
 			.0;
 		let actual_id = caller.id;
 		let Some(header) = parts.headers.get(ACT_AS_HEADER) else {
+			let staff = parts
+				.extensions
+				.get::<Impersonation>()
+				.filter(|impersonation| impersonation.mode == ImpersonationMode::Full);
 			return Ok(Self {
 				player: caller,
-				actual_id,
+				actual_id: staff.map_or(actual_id, |impersonation| impersonation.staff_id),
+				impersonation: staff.map(|impersonation| impersonation.id),
 			});
 		};
 
@@ -73,6 +97,7 @@ impl FromRequestParts<ApiState> for ChatPlayer {
 		Ok(Self {
 			player: owner,
 			actual_id,
+			impersonation: None,
 		})
 	}
 }
@@ -162,6 +187,35 @@ impl FromRequestParts<ApiState> for OwnPlayer {
 	}
 }
 
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RefusedAdd {
+	pub player: Uuid,
+	pub group_adds_from: GroupAddsFrom,
+	pub message: String,
+}
+
+impl RefusedAdd {
+	pub(super) fn new(player: &user::Model, setting: GroupAddsFrom) -> Self {
+		let name = player.username.as_deref().unwrap_or("This player");
+		let message = match setting {
+			GroupAddsFrom::Friends => {
+				format!("{name} only lets friends add them to group chats.")
+			}
+			GroupAddsFrom::FriendsOfFriends => format!(
+				"{name} only lets friends and friends of friends add them to group chats."
+			),
+			GroupAddsFrom::Nobody => {
+				format!("{name} doesn't let people add them to group chats.")
+			}
+		};
+		Self {
+			player: player.minecraft_uuid,
+			group_adds_from: setting,
+			message,
+		}
+	}
+}
+
 pub(super) const MAX_DM_MEMBERS: usize = 2;
 pub(super) const MAX_GROUP_MEMBERS: usize = 50;
 pub(super) const MAX_PARTY_GROUP_MEMBERS: usize = 8;
@@ -172,10 +226,14 @@ pub enum GroupError {
 	PlayerMissing,
 	#[error("You cannot perform this action on yourself")]
 	SelfTarget,
-	#[error("That player is blocked, or has blocked you")]
+	#[error("Couldn't do that with this player.")]
 	Blocked,
 	#[error("You must be friends with a player to start a direct message")]
 	NotFriends,
+	#[error("You're not friends with this player anymore.")]
+	NoLongerFriends,
+	#[error("You can't message this player anymore.")]
+	AccountUnavailable,
 	#[error("No such group")]
 	GroupMissing,
 	#[error("You are not a member of that group")]
@@ -190,10 +248,6 @@ pub enum GroupError {
 		"Party chat members follow the party, leave or kick through the party instead"
 	)]
 	PartyManaged,
-	#[error("The Support chat cannot be renamed, left or have members changed")]
-	SupportManaged,
-	#[error("Messages in the Support chat cannot be edited or deleted")]
-	SupportMessagesFinal,
 	#[error("That group is full")]
 	GroupFull,
 	#[error("That player is already a member of this group")]
@@ -202,6 +256,8 @@ pub enum GroupError {
 	MessageMissing,
 	#[error("Group names must be between 1 and 64 characters")]
 	InvalidName,
+	#[error("That group name isn't allowed. Try another one.")]
+	NameNotAllowed,
 	#[error("Message content must be between 1 and {0} characters")]
 	InvalidContent(usize),
 	#[error("You may only edit or delete your own messages")]
@@ -217,12 +273,50 @@ pub enum GroupError {
 	NotSpecialChatGroup,
 	#[error("Only Special Chat accounts may convert this group")]
 	NotSpecialChatAccount,
+	#[error("You can only edit a message for {0} min after sending it.")]
+	EditWindowClosed(u64),
+	#[error("{}", .0.message)]
+	GroupAddsClosed(RefusedAdd),
+	#[error("They aren't in this group anymore.")]
+	TargetNotMember,
+	#[error("This player can't be the group owner.")]
+	OwnerUnavailable,
+	#[error("You're changing this too quickly. Try again in a moment.")]
+	TooManyChanges,
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 }
 
 impl IntoResponse for GroupError {
 	fn into_response(self) -> axum::response::Response {
+		if let Self::EditWindowClosed(minutes) = self {
+			let body = serde_json::json!({
+				"error": "edit_window_closed",
+				"message": self.to_string(),
+				"window_minutes": minutes,
+			});
+			return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+		}
+		if let Self::GroupAddsClosed(refused) = self {
+			let body = serde_json::json!({
+				"error": "group_adds_closed",
+				"message": refused.message,
+				"player": refused.player,
+				"group_adds_from": refused.group_adds_from,
+			});
+			return (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
+		}
+		let code = match self {
+			Self::Blocked => Some("unavailable"),
+			Self::NoLongerFriends => Some("not_friends"),
+			Self::AccountUnavailable | Self::OwnerUnavailable => Some("account_unavailable"),
+			Self::TargetNotMember => Some("not_member"),
+			_ => None,
+		};
+		if let Some(code) = code {
+			let body = serde_json::json!({ "error": code, "message": self.to_string() });
+			return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+		}
 		crate::api::error_response(
 			match self {
 				Self::PlayerMissing | Self::GroupMissing | Self::MessageMissing => {
@@ -231,20 +325,26 @@ impl IntoResponse for GroupError {
 				Self::SelfTarget
 				| Self::Blocked
 				| Self::NotFriends
+				| Self::NoLongerFriends
+				| Self::AccountUnavailable
+				| Self::TargetNotMember
+				| Self::OwnerUnavailable
 				| Self::DmImmutable
 				| Self::SpecialChatImmutable
 				| Self::PartyManaged
-				| Self::SupportManaged
-				| Self::SupportMessagesFinal
 				| Self::GroupFull
 				| Self::AlreadyMember
 				| Self::NotSpecialChatGroup
-				| Self::NotSpecialChatAccount => StatusCode::CONFLICT,
-				Self::InvalidContent(_) | Self::InvalidName => StatusCode::BAD_REQUEST,
-				Self::NotAMember | Self::NotOwner | Self::MessageForbidden => {
-					StatusCode::FORBIDDEN
+				| Self::NotSpecialChatAccount
+				| Self::EditWindowClosed(_) => StatusCode::CONFLICT,
+				Self::InvalidContent(_) | Self::InvalidName | Self::NameNotAllowed => {
+					StatusCode::BAD_REQUEST
 				}
-				Self::RateLimited | Self::TooManyMessages => {
+				Self::NotAMember
+				| Self::NotOwner
+				| Self::MessageForbidden
+				| Self::GroupAddsClosed(_) => StatusCode::FORBIDDEN,
+				Self::RateLimited | Self::TooManyMessages | Self::TooManyChanges => {
 					StatusCode::TOO_MANY_REQUESTS
 				}
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -252,6 +352,11 @@ impl IntoResponse for GroupError {
 			self,
 		)
 	}
+}
+
+pub(super) fn check_group_name(state: &ApiState, name: &str) -> Result<(), GroupError> {
+	text_filter::check(&state.settings.get().text_filter, name)
+		.map_err(|_| GroupError::NameNotAllowed)
 }
 
 pub(crate) async fn find_user_by_uuid(
@@ -265,6 +370,57 @@ pub(crate) async fn find_user_by_uuid(
 		.one(&state.database)
 		.await?
 		.ok_or(GroupError::PlayerMissing)
+}
+
+pub(crate) async fn announce_owner_change(
+	state: &ApiState,
+	group_id: i32,
+	previous: Option<Uuid>,
+) -> Result<(), sea_orm::DbErr> {
+	use entities::prelude::*;
+
+	let Some(owner_id) = Groups::find_by_id(group_id)
+		.one(&state.database)
+		.await?
+		.filter(|group| group.kind == GroupKind::Group)
+		.and_then(|group| group.owner_id)
+	else {
+		return Ok(());
+	};
+	let Some(owner) = User::find_by_id(owner_id).one(&state.database).await? else {
+		return Ok(());
+	};
+	if Some(owner.minecraft_uuid) == previous {
+		return Ok(());
+	}
+	messages::notify_members(state, group_id, None, || {
+		ClientBoundPacket::GroupOwnerChanged {
+			group_id,
+			owner: owner.minecraft_uuid,
+			previous,
+		}
+	})
+	.await
+}
+
+pub(crate) async fn announce_member_left(
+	state: &ApiState,
+	group_id: i32,
+	player: Uuid,
+	removed_by: Option<Uuid>,
+	was_owner: bool,
+) -> Result<(), sea_orm::DbErr> {
+	let packet = || ClientBoundPacket::GroupMemberLeft {
+		group_id,
+		player,
+		removed_by,
+	};
+	if was_owner {
+		announce_owner_change(state, group_id, Some(player)).await?;
+	}
+	messages::notify_members(state, group_id, None, packet).await?;
+	send_to_owner(state, player, packet).await;
+	Ok(())
 }
 
 pub(crate) async fn load_group(
@@ -294,26 +450,58 @@ pub(super) async fn require_membership(
 		.ok_or(GroupError::NotAMember)
 }
 
-pub(super) async fn member_and_delegate_ids(
-	state: &ApiState,
+pub(super) async fn load_members(
+	db: &impl ConnectionTrait,
 	group_id: i32,
-) -> Result<Vec<i32>, sea_orm::DbErr> {
-	use entities::{dm_delegates, prelude::*};
+) -> Result<Vec<user::Model>, DbErr> {
+	Ok(GroupMembers::find()
+		.filter(group_members::Column::GroupId.eq(group_id))
+		.find_also_related(User)
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|(_, user)| user)
+		.collect())
+}
 
-	let mut ids = member_ids(state, group_id).await?;
+/// Delegates of `members` who aren't members themselves.
+pub(super) async fn outside_delegates(
+	db: &impl ConnectionTrait,
+	members: &[user::Model],
+) -> Result<Vec<user::Model>, DbErr> {
+	let member_ids = members.iter().map(|member| member.id).collect::<Vec<_>>();
 	let delegates = DmDelegates::find()
-		.filter(dm_delegates::Column::OwnerId.is_in(ids.clone()))
-		.all(&state.database)
-		.await?;
-	// Delegates who lost the permission no longer hear their delegators' chats.
-	for row in delegates {
-		if holds_delegate_permission(state, row.delegate_id).await? {
-			ids.push(row.delegate_id);
-		}
+		.select_only()
+		.column(dm_delegates::Column::DelegateId)
+		.filter(dm_delegates::Column::OwnerId.into_expr().eq(PgFunc::any(member_ids.clone())))
+		.into_tuple::<i32>()
+		.all(db)
+		.await?
+		.into_iter()
+		.filter(|id| !member_ids.contains(id))
+		.collect::<Vec<_>>();
+	if delegates.is_empty() {
+		return Ok(Vec::new());
 	}
-	ids.sort_unstable();
-	ids.dedup();
-	Ok(ids)
+	let mut roles: HashMap<i32, Vec<role::Model>> = HashMap::new();
+	for (link, role) in UserRole::find()
+		.filter(user_role::Column::UserId.into_expr().eq(PgFunc::any(delegates)))
+		.find_also_related(Role)
+		.all(db)
+		.await?
+	{
+		roles.entry(link.user_id).or_default().extend(role);
+	}
+	// Delegates who lost the permission no longer hear their delegators' chats.
+	let allowed = roles
+		.into_iter()
+		.filter(|(_, roles)| permissions::has(permissions::union(roles), perm::ACT_AS_DELEGATE))
+		.map(|(id, _)| id)
+		.collect::<Vec<_>>();
+	User::find()
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(allowed)))
+		.all(db)
+		.await
 }
 
 pub(super) async fn member_ids(
@@ -334,9 +522,8 @@ pub(super) async fn member_ids(
 pub(super) fn member_cap(kind: &GroupKind) -> usize {
 	match kind {
 		GroupKind::Dm => MAX_DM_MEMBERS,
-		GroupKind::Group => MAX_GROUP_MEMBERS,
+		GroupKind::Group | GroupKind::Support => MAX_GROUP_MEMBERS,
 		GroupKind::Party => MAX_PARTY_GROUP_MEMBERS,
-		GroupKind::Support => MAX_GROUP_MEMBERS,
 	}
 }
 
@@ -372,46 +559,38 @@ pub(super) async fn try_consume_special_chat_cooldown(
 
 pub(super) async fn special_chat_cooldown_target(
 	state: &ApiState,
-	group: &entities::groups::Model,
+	group: &groups::Model,
 	sender_id: i32,
-) -> Result<Option<i32>, sea_orm::DbErr> {
-	use entities::prelude::*;
+) -> Result<Option<i32>, DbErr> {
+	let members = load_members(&state.database, group.id).await?;
+	Ok(cooldown_target(&state.special_chat_targets, group, &members, sender_id))
+}
 
-	if group.kind != GroupKind::Group || group.owner_id.is_some() || group.name.is_some()
-	{
-		return Ok(None);
+/// The Special Chat account `sender_id`'s messages are limited towards, if any.
+fn cooldown_target(
+	targets: &[Uuid],
+	group: &groups::Model,
+	members: &[user::Model],
+	sender_id: i32,
+) -> Option<i32> {
+	let accounts = members
+		.iter()
+		.filter(|member| targets.contains(&member.minecraft_uuid))
+		.map(|member| member.id);
+	if !is_special(group) || accounts.clone().any(|id| id == sender_id) {
+		return None;
 	}
-
-	let Some(sender) = User::find_by_id(sender_id).one(&state.database).await? else {
-		return Ok(None);
-	};
-	if state.special_chat_targets.contains(&sender.minecraft_uuid) {
-		return Ok(None);
-	}
-
-	let mut target_ids = Vec::new();
-	for member_id in member_ids(state, group.id).await? {
-		if member_id == sender_id {
-			continue;
-		}
-		let Some(member) = User::find_by_id(member_id).one(&state.database).await? else {
-			continue;
-		};
-		if state.special_chat_targets.contains(&member.minecraft_uuid) {
-			target_ids.push(member.id);
-		}
-	}
-
-	Ok(target_ids.into_iter().min())
+	accounts.min()
 }
 
 pub(super) async fn enforce_special_chat_cooldown(
 	state: &ApiState,
-	group: &entities::groups::Model,
+	group: &groups::Model,
+	members: &[user::Model],
 	sender_id: i32,
 ) -> Result<(), GroupError> {
 	let Some(cooldown_target_id) =
-		special_chat_cooldown_target(state, group, sender_id).await?
+		cooldown_target(&state.special_chat_targets, group, members, sender_id)
 	else {
 		return Ok(());
 	};
@@ -444,6 +623,9 @@ pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.merge(create::v1_router())
 		.merge(members::v1_router())
+		.merge(messages::v1_router())
+		.merge(mute::v1_router())
+		.merge(unread::v1_router())
 }
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {

@@ -14,6 +14,7 @@ use super::{
 		Clock, broadcast_to_watchers, is_fake_player, send_to_owner_connections,
 		validate_emote,
 	},
+	outbound::Broadcast,
 	structs::{
 		ClientBoundPacket, EmoteAnchor, SharedEmote, SharedEmoteResult, WebsocketError,
 	},
@@ -136,12 +137,13 @@ async fn connections_of(realtime: &RealtimeState, player: Uuid) -> Vec<Connectio
 async fn send_to_connections(
 	realtime: &RealtimeState,
 	connection_ids: impl IntoIterator<Item = ConnectionId>,
-	mut make_packet: impl FnMut() -> ClientBoundPacket,
+	make_packet: impl FnMut() -> ClientBoundPacket,
 ) {
-	let mut connections = realtime.connections.write().await;
+	let mut broadcast = Broadcast::new(make_packet);
+	let connections = realtime.connections.read().await;
 	for connection_id in connection_ids {
-		if let Some(connection) = connections.get_mut(&connection_id) {
-			let _ = connection.tx.send(make_packet());
+		if let Some(connection) = connections.get(&connection_id) {
+			broadcast.send(&connection.tx);
 		}
 	}
 }
@@ -435,7 +437,7 @@ fn checked_anchor(anchor: EmoteAnchor) -> Result<EmoteAnchor, WebsocketError> {
 }
 
 pub(super) fn release(
-	runtime: &mut HashMap<Uuid, PlayerRuntimeState>,
+	runtime: &mut HashMap<Uuid, Box<PlayerRuntimeState>>,
 	shared: &SharedEmote,
 ) {
 	for player in shared.players {
@@ -646,10 +648,7 @@ mod tests {
 
 	use entities::sea_orm_active_enums::SharedEmotePrivacy;
 	use tokio::{
-		sync::{
-			mpsc::{self, UnboundedReceiver},
-			oneshot,
-		},
+		sync::oneshot,
 		task::yield_now,
 	};
 	use uuid::Uuid;
@@ -669,6 +668,7 @@ mod tests {
 					read_runtime, remember_emote_definition, start_emote, stop_emote,
 					watch_players,
 				},
+				outbound::{PacketReceiver, Subscriptions, packet_channel},
 				structs::{
 					ClientBoundPacket, EmoteAnchor, SharedEmote, SharedEmoteResult,
 					WebsocketError,
@@ -714,7 +714,7 @@ mod tests {
 
 	struct Session {
 		player: Uuid,
-		rx: UnboundedReceiver<ClientBoundPacket>,
+		rx: PacketReceiver,
 	}
 
 	impl Session {
@@ -724,10 +724,17 @@ mod tests {
 	}
 
 	fn connection(owner: Uuid, access: TokenAccess) -> (RealtimeConnection, Session) {
-		let (tx, rx) = mpsc::unbounded_channel();
-		let subscriptions = HashSet::new();
+		let (tx, rx) = packet_channel();
+		let subscriptions = Subscriptions::default();
 		let kind = ClientKind::Game;
-		let connection = RealtimeConnection { owner, tx, subscriptions, kind, access };
+		let connection = RealtimeConnection {
+			owner,
+			tx,
+			subscriptions,
+			kind,
+			access,
+			features: HashSet::new(),
+		};
 		(connection, Session { player: owner, rx })
 	}
 

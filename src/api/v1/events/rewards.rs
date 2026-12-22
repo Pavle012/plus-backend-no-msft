@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration as StdDuration};
 
 use chrono::{Duration, Utc};
 use entities::{
@@ -11,6 +11,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::{sync::Semaphore, time::timeout};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -35,6 +36,10 @@ use crate::{
 /// so this alone is what keeps a code secret.
 const RANDOM_LENGTH: usize = 10;
 const MAX_PREFIX_LENGTH: usize = 12;
+/// Each push holds a pooled connection for as long as PayNow takes to answer.
+static COUPON_PUSHES: Semaphore = Semaphore::const_new(4);
+/// A player gets their code after this even if its push is still queued.
+const PUSH_WAIT: StdDuration = StdDuration::from_secs(5);
 
 /// What claiming a slot hands out. New kinds of reward are new variants.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -248,8 +253,15 @@ pub(super) async fn deliver(
 			notify(state, player_uuid, cosmetic_ids, emote_ids, false).await;
 		}
 		(Reward::Coupon(_), Granted::Coupon { discount_id, .. }) => {
-			if let Err(error) = push_coupon(state, *discount_id).await {
-				warn!(%error, discount_id, "event coupon not mirrored to PayNow");
+			// Spawned so neither a dropped request nor a long queue loses the push.
+			let (state, discount_id) = (state.clone(), *discount_id);
+			let push = tokio::spawn(async move {
+				if let Err(error) = push_coupon(&state, discount_id).await {
+					warn!(%error, discount_id, "event coupon not mirrored to PayNow");
+				}
+			});
+			if let Ok(Err(error)) = timeout(PUSH_WAIT, push).await {
+				warn!(%error, discount_id, "event coupon push did not finish");
 			}
 		}
 		_ => {}
@@ -257,6 +269,7 @@ pub(super) async fn deliver(
 }
 
 pub(super) async fn push_coupon(state: &ApiState, discount_id: i32) -> Result<(), SyncError> {
+	let _permit = COUPON_PUSHES.acquire().await;
 	push_locked(&state.database, &state.paynow.client, discount_id, None).await?;
 	Ok(())
 }

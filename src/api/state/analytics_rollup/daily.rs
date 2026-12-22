@@ -82,23 +82,21 @@ pub(super) async fn collect_day(
 	txn: &DatabaseTransaction,
 	day: NaiveDate,
 	sessions_started: i32,
+	full: bool,
 ) -> Result<analytics_daily::ActiveModel, DbErr> {
 	let bounds = day_bounds(day);
 	let (day_start, day_end) = bounds;
 	let playtime = playtime_totals(txn, day).await?;
 	let (paid_cosmetics, free_cosmetics) = paid_acquisitions(txn, bounds).await?;
+	let (wau, mau) = trailing_active(txn, day, full).await?;
 
 	Ok(analytics_daily::ActiveModel {
 		day: ActiveValue::Set(day),
 		computed_at: ActiveValue::Set(Utc::now().into()),
 
 		dau: ActiveValue::Set(count_active(txn, day, day).await?),
-		wau: ActiveValue::Set(
-			count_active(txn, window_start(day, WEEKLY_WINDOW), day).await?,
-		),
-		mau: ActiveValue::Set(
-			count_active(txn, window_start(day, MONTHLY_WINDOW), day).await?,
-		),
+		wau: ActiveValue::Set(wau),
+		mau: ActiveValue::Set(mau),
 		logins: ActiveValue::Set(
 			DailyLogin::find()
 				.filter(daily_login::Column::Day.eq(day))
@@ -497,6 +495,32 @@ async fn count_active(
 	let count = active_players(Some(from), Some(to)).count(txn).await?;
 
 	Ok(count.try_into().unwrap_or(i32::MAX))
+}
+
+/// WAU and MAU. Only a full run recounts them; the runs between keep what is
+/// stored, unless the day has no row yet.
+async fn trailing_active(
+	txn: &DatabaseTransaction,
+	day: NaiveDate,
+	full: bool,
+) -> Result<(i32, i32), DbErr> {
+	if !full {
+		let stored = AnalyticsDaily::find_by_id(day)
+			.select_only()
+			.column(analytics_daily::Column::Wau)
+			.column(analytics_daily::Column::Mau)
+			.into_tuple::<(i32, i32)>()
+			.one(txn)
+			.await?;
+		if let Some(stored) = stored {
+			return Ok(stored);
+		}
+	}
+
+	Ok((
+		count_active(txn, window_start(day, WEEKLY_WINDOW), day).await?,
+		count_active(txn, window_start(day, MONTHLY_WINDOW), day).await?,
+	))
 }
 
 /// Active on `day` and first logged in before it, the same split `new_users`

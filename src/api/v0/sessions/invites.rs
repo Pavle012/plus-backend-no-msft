@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::{
 	axum::{
 		ApiRouter,
@@ -11,30 +13,41 @@ use axum::{
 	http::StatusCode,
 };
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::sea_orm_active_enums::{GameLoader, SessionInviteStatus};
+use entities::{
+	game_sessions,
+	prelude::*,
+	sea_orm_active_enums::{GameLoader, SessionInviteStatus},
+	session_invites, user,
+};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, Set,
+	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+	sea_query::extension::postgres::PgFunc,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	impersonation::Impersonation,
+	message_privacy::seal,
 	v0::{
-		account::AuthenticatedPlayer,
-		groups::get_or_create_dm_group,
+		account::{AuthenticatedPlayer, Impersonated},
+		groups::{get_or_create_dm_group, unread::push_for_group},
 		sessions::{SessionError, find_user_by_uuid, load_session},
 		social::{are_friends, is_blocked_either_way},
 		websocket::{send_to_owner, structs::ClientBoundPacket},
 	},
 };
 
+const INVITE_MESSAGE: &str = "Invited you to their world";
+
 async fn post_invite_message(
 	state: &ApiState,
 	sender: &entities::user::Model,
 	recipient: &entities::user::Model,
 	invite_id: i32,
+	impersonation: Option<Impersonation>,
 ) -> Result<(), SessionError> {
 	use entities::{group_messages, prelude::*};
 
@@ -43,28 +56,34 @@ async fn post_invite_message(
 	let message = GroupMessages::insert(group_messages::ActiveModel {
 		group_id: Set(dm_group.id),
 		sender_id: Set(sender.id),
-		content: Set("Invited you to their world".to_string()),
+		sent_by_id: Set(impersonation.map(|impersonation| impersonation.staff_id)),
+		content: Set(seal(state, INVITE_MESSAGE)),
 		sent_at: ActiveValue::NotSet,
 		edited_at: Set(None),
 		deleted_at: Set(None),
 		idempotency_key: Set(None),
 		session_invite_id: Set(Some(invite_id)),
+		impersonation_id: Set(impersonation.map(|impersonation| impersonation.id)),
 		..Default::default()
 	})
 	.exec_with_returning(&state.database)
 	.await?;
+	push_for_group(state, dm_group.id);
 
-	send_to_owner(state, recipient.minecraft_uuid, || {
-		ClientBoundPacket::GroupMessageReceived {
-			group_id: dm_group.id,
-			message_id: message.id,
-			sender: sender.minecraft_uuid,
-			content: message.content.clone(),
-			session_invite_id: Some(invite_id),
-			session_invite_status: Some(SessionInviteStatus::Pending),
-		}
-	})
-	.await;
+	let packet = || ClientBoundPacket::GroupMessageReceived {
+		group_id: dm_group.id,
+		message_id: message.id,
+		sender: sender.minecraft_uuid,
+		content: INVITE_MESSAGE.to_owned(),
+		sent_at: message.sent_at,
+		session_invite_id: Some(invite_id),
+		session_invite_status: Some(SessionInviteStatus::Pending),
+		sent_by_staff: impersonation.is_some(),
+	};
+	send_to_owner(state, recipient.minecraft_uuid, packet).await;
+	if impersonation.is_some() {
+		send_to_owner(state, sender.minecraft_uuid, packet).await;
+	}
 
 	Ok(())
 }
@@ -265,6 +284,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 async fn send(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
+	Impersonated(impersonation): Impersonated,
 	Path((session_id, target)): Path<(Uuid, Uuid)>,
 ) -> Result<(StatusCode, Json<SessionInvite>), SessionError> {
 	let session = load_session(&state, session_id).await?;
@@ -283,7 +303,8 @@ async fn send(
 		return Err(SessionError::NotFriends);
 	}
 
-	let invite = invite_to_session(&state, &player, &session, &target, true).await?;
+	let invite =
+		invite_to_session(&state, &player, &session, &target, true, impersonation).await?;
 
 	Ok((StatusCode::CREATED, Json(invite)))
 }
@@ -294,6 +315,7 @@ pub(in crate::api) async fn invite_to_session(
 	session: &entities::game_sessions::Model,
 	recipient: &entities::user::Model,
 	post_message: bool,
+	impersonation: Option<Impersonation>,
 ) -> Result<SessionInvite, SessionError> {
 	use entities::{prelude::*, session_invites};
 
@@ -319,7 +341,7 @@ pub(in crate::api) async fn invite_to_session(
 	.await;
 
 	if post_message {
-		post_invite_message(state, sender, recipient, invite.id).await?;
+		post_invite_message(state, sender, recipient, invite.id, impersonation).await?;
 	}
 
 	Ok(SessionInvite {
@@ -340,50 +362,44 @@ async fn incoming(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<Json<Vec<SessionInvite>>, SessionError> {
-	use entities::{prelude::*, session_invites, user};
-
 	let rows = SessionInvites::find()
+		.find_also_related(GameSessions)
 		.filter(session_invites::Column::RecipientId.eq(player.id))
 		.filter(
 			session_invites::Column::Status
 				.is_in([SessionInviteStatus::Pending, SessionInviteStatus::Accepted]),
 		)
+		.filter(game_sessions::Column::ExpiresAt.gt(Utc::now()))
+		.order_by_asc(session_invites::Column::Id)
 		.all(&state.database)
 		.await?;
+	if rows.is_empty() {
+		return Ok(Json(Vec::new()));
+	}
 
-	let session_ids = rows.iter().map(|row| row.session_id).collect::<Vec<_>>();
-	let sessions = GameSessions::find()
-		.filter(entities::game_sessions::Column::Id.is_in(session_ids))
-		.filter(entities::game_sessions::Column::ExpiresAt.gt(Utc::now()))
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|session| (session.id, session))
-		.collect::<std::collections::HashMap<_, _>>();
-
-	let sender_ids = rows.iter().map(|row| row.sender_id).collect::<Vec<_>>();
+	let sender_ids = rows.iter().map(|(row, _)| row.sender_id).collect::<Vec<_>>();
 	let senders = User::find()
-		.filter(user::Column::Id.is_in(sender_ids))
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(sender_ids)))
 		.all(&state.database)
 		.await?
 		.into_iter()
 		.map(|user| (user.id, user))
-		.collect::<std::collections::HashMap<_, _>>();
+		.collect::<HashMap<_, _>>();
 
 	Ok(Json(
 		rows.into_iter()
-			.filter_map(|row| {
+			.filter_map(|(row, session)| {
 				let sender = senders.get(&row.sender_id)?;
-				let session = sessions.get(&row.session_id)?;
+				let session = session?;
 				Some(SessionInvite {
 					id: row.id,
 					session_id: row.session_id,
 					sender: sender.minecraft_uuid,
 					eos_product_user_id: sender.eos_product_user_id.clone(),
-					eos_session_id: session.eos_session_id.clone(),
+					eos_session_id: session.eos_session_id,
 					created_at: row.created_at,
-					status: row.status.clone(),
-					minecraft_version: session.minecraft_version.clone(),
+					status: row.status,
+					minecraft_version: session.minecraft_version,
 					loader: session.loader,
 				})
 			})

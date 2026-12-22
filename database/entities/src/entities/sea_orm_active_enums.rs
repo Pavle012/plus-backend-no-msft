@@ -5,6 +5,29 @@ use sea_orm::entity::prelude::*;
 #[derive(
 	Debug,
 	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "audit_via")]
+#[serde(rename_all = "snake_case")]
+pub enum AuditVia {
+	#[sea_orm(string_value = "panel")]
+	Panel,
+	#[sea_orm(string_value = "mcp")]
+	Mcp,
+	#[sea_orm(string_value = "api")]
+	Api,
+}
+#[derive(
+	Debug,
+	Clone,
 	PartialEq,
 	Eq,
 	EnumIter,
@@ -237,6 +260,808 @@ pub enum SessionInviteStatus {
 	Eq,
 	EnumIter,
 	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "support_assignment")]
+#[serde(rename_all = "snake_case")]
+pub enum SupportAssignment {
+	#[sea_orm(string_value = "agent")]
+	Agent,
+	#[sea_orm(string_value = "claimed")]
+	Claimed,
+	#[sea_orm(string_value = "assigned")]
+	Assigned,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_attachment_kind"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportAttachmentKind {
+	#[sea_orm(string_value = "log")]
+	Log,
+	#[sea_orm(string_value = "crash_report")]
+	CrashReport,
+	#[sea_orm(string_value = "screenshot")]
+	Screenshot,
+	#[sea_orm(string_value = "file")]
+	File,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_attachment_storage"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportAttachmentStorage {
+	#[sea_orm(string_value = "stored")]
+	Stored,
+	#[sea_orm(string_value = "discord_ref")]
+	DiscordRef,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_author_kind"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportAuthorKind {
+	#[sea_orm(string_value = "contact")]
+	Contact,
+	#[sea_orm(string_value = "staff")]
+	Staff,
+	#[sea_orm(string_value = "system")]
+	System,
+	#[sea_orm(string_value = "auto")]
+	Auto,
+	#[sea_orm(string_value = "agent")]
+	Agent,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "support_channel")]
+#[serde(rename_all = "snake_case")]
+pub enum SupportChannel {
+	#[sea_orm(string_value = "discord")]
+	Discord,
+	#[sea_orm(string_value = "ingame")]
+	Ingame,
+	#[sea_orm(string_value = "launcher")]
+	Launcher,
+	#[sea_orm(string_value = "panel")]
+	Panel,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_choice_outcome"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportChoiceOutcome {
+	#[sea_orm(string_value = "same")]
+	Same,
+	#[sea_orm(string_value = "new")]
+	New,
+	#[sea_orm(string_value = "timeout_new")]
+	TimeoutNew,
+	#[sea_orm(string_value = "reopened_elsewhere")]
+	ReopenedElsewhere,
+	#[sea_orm(string_value = "closed_new")]
+	ClosedNew,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_delivery_kind"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportDeliveryKind {
+	#[sea_orm(string_value = "deliver")]
+	Deliver,
+	#[sea_orm(string_value = "edit")]
+	Edit,
+	#[sea_orm(string_value = "delete")]
+	Delete,
+	#[sea_orm(string_value = "refresh")]
+	Refresh,
+	#[sea_orm(string_value = "panel")]
+	Panel,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_delivery_status"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportDeliveryStatus {
+	#[sea_orm(string_value = "pending")]
+	Pending,
+	#[sea_orm(string_value = "sent")]
+	Sent,
+	#[sea_orm(string_value = "failed")]
+	Failed,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_draft_state"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportDraftState {
+	#[sea_orm(string_value = "pending")]
+	Pending,
+	#[sea_orm(string_value = "sent")]
+	Sent,
+	#[sea_orm(string_value = "superseded")]
+	Superseded,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_example_label"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportExampleLabel {
+	#[sea_orm(string_value = "yes")]
+	Yes,
+	#[sea_orm(string_value = "no")]
+	No,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_example_source"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportExampleSource {
+	#[sea_orm(string_value = "seed")]
+	Seed,
+	#[sea_orm(string_value = "not_a_question")]
+	NotAQuestion,
+	#[sea_orm(string_value = "review")]
+	Review,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_incident_status"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportIncidentStatus {
+	#[sea_orm(string_value = "active")]
+	Active,
+	#[sea_orm(string_value = "fixed")]
+	Fixed,
+	#[sea_orm(string_value = "closed")]
+	Closed,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_install_action"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportInstallAction {
+	#[sea_orm(string_value = "downloaded")]
+	Downloaded,
+	#[sea_orm(string_value = "installed")]
+	Installed,
+	#[sea_orm(string_value = "removed")]
+	Removed,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_issue_state"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportIssueState {
+	#[sea_orm(string_value = "draft")]
+	Draft,
+	#[sea_orm(string_value = "open")]
+	Open,
+	#[sea_orm(string_value = "closed_completed")]
+	ClosedCompleted,
+	#[sea_orm(string_value = "closed_not_planned")]
+	ClosedNotPlanned,
+	#[sea_orm(string_value = "closed_duplicate")]
+	ClosedDuplicate,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_link_approval_status"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportLinkApprovalStatus {
+	#[sea_orm(string_value = "open")]
+	Open,
+	#[sea_orm(string_value = "approved")]
+	Approved,
+	#[sea_orm(string_value = "denied")]
+	Denied,
+	#[sea_orm(string_value = "expired")]
+	Expired,
+	#[sea_orm(string_value = "cancelled")]
+	Cancelled,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_message_delivery"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportMessageDelivery {
+	#[sea_orm(string_value = "sent")]
+	Sent,
+	#[sea_orm(string_value = "held")]
+	Held,
+	#[sea_orm(string_value = "dropped")]
+	Dropped,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_pointer_actor"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportPointerActor {
+	#[sea_orm(string_value = "author")]
+	Author,
+	#[sea_orm(string_value = "staff")]
+	Staff,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_pointer_mode"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportPointerMode {
+	#[sea_orm(string_value = "shadow")]
+	Shadow,
+	#[sea_orm(string_value = "send")]
+	Send,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_pointer_status"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportPointerStatus {
+	#[sea_orm(string_value = "logged")]
+	Logged,
+	#[sea_orm(string_value = "pending")]
+	Pending,
+	#[sea_orm(string_value = "sent")]
+	Sent,
+	#[sea_orm(string_value = "failed")]
+	Failed,
+	#[sea_orm(string_value = "deleted")]
+	Deleted,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "support_read_via")]
+#[serde(rename_all = "snake_case")]
+pub enum SupportReadVia {
+	#[sea_orm(string_value = "panel")]
+	Panel,
+	#[sea_orm(string_value = "mcp")]
+	Mcp,
+	#[sea_orm(string_value = "agent")]
+	Agent,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_request_kind"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportRequestKind {
+	#[sea_orm(string_value = "latest_log")]
+	LatestLog,
+	#[sea_orm(string_value = "crash_report")]
+	CrashReport,
+	#[sea_orm(string_value = "launcher_log")]
+	LauncherLog,
+	#[sea_orm(string_value = "hs_err")]
+	HsErr,
+	#[sea_orm(string_value = "spark_profile")]
+	SparkProfile,
+	#[sea_orm(string_value = "screenshot")]
+	Screenshot,
+	#[sea_orm(string_value = "mod_list")]
+	ModList,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_request_status"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportRequestStatus {
+	#[sea_orm(string_value = "open")]
+	Open,
+	#[sea_orm(string_value = "fulfilled")]
+	Fulfilled,
+	#[sea_orm(string_value = "cancelled")]
+	Cancelled,
+	#[sea_orm(string_value = "declined")]
+	Declined,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "support_resolution")]
+#[serde(rename_all = "snake_case")]
+pub enum SupportResolution {
+	#[sea_orm(string_value = "fixed")]
+	Fixed,
+	#[sea_orm(string_value = "answered")]
+	Answered,
+	#[sea_orm(string_value = "user_error")]
+	UserError,
+	#[sea_orm(string_value = "third_party_mod")]
+	ThirdPartyMod,
+	#[sea_orm(string_value = "player_setup")]
+	PlayerSetup,
+	#[sea_orm(string_value = "unsupported")]
+	Unsupported,
+	#[sea_orm(string_value = "self_resolved")]
+	SelfResolved,
+	#[sea_orm(string_value = "duplicate")]
+	Duplicate,
+	#[sea_orm(string_value = "known_issue")]
+	KnownIssue,
+	#[sea_orm(string_value = "bug_filed")]
+	BugFiled,
+	#[sea_orm(string_value = "no_reply")]
+	NoReply,
+	#[sea_orm(string_value = "wont_fix")]
+	WontFix,
+	#[sea_orm(string_value = "not_support")]
+	NotSupport,
+	#[sea_orm(string_value = "spam")]
+	Spam,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_review_source"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportReviewSource {
+	#[sea_orm(string_value = "sample")]
+	Sample,
+	#[sea_orm(string_value = "flag")]
+	Flag,
+	#[sea_orm(string_value = "thumbs_down")]
+	ThumbsDown,
+	#[sea_orm(string_value = "reopen")]
+	Reopen,
+	#[sea_orm(string_value = "canary")]
+	Canary,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "support_rule_mode")]
+#[serde(rename_all = "snake_case")]
+pub enum SupportRuleMode {
+	#[sea_orm(string_value = "suggest")]
+	Suggest,
+	#[sea_orm(string_value = "auto_reply")]
+	AutoReply,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_ticket_status"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTicketStatus {
+	#[sea_orm(string_value = "open")]
+	Open,
+	#[sea_orm(string_value = "pending")]
+	Pending,
+	#[sea_orm(string_value = "on_hold")]
+	OnHold,
+	#[sea_orm(string_value = "resolved")]
+	Resolved,
+	#[sea_orm(string_value = "closed")]
+	Closed,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_turn_outcome"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTurnOutcome {
+	#[sea_orm(string_value = "replied")]
+	Replied,
+	#[sea_orm(string_value = "noted")]
+	Noted,
+	#[sea_orm(string_value = "held")]
+	Held,
+	#[sea_orm(string_value = "handoff")]
+	Handoff,
+	#[sea_orm(string_value = "error")]
+	Error,
+	#[sea_orm(string_value = "ack")]
+	Ack,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	Copy,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_watch_source"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportWatchSource {
+	#[sea_orm(string_value = "staff")]
+	Staff,
+	#[sea_orm(string_value = "agent")]
+	Agent,
+	#[sea_orm(string_value = "test_build")]
+	TestBuild,
+	#[sea_orm(string_value = "issue")]
+	Issue,
+}
+#[derive(
+	Debug,
+	Clone,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
 	schemars :: JsonSchema,
 	serde :: Deserialize,
 	serde :: Serialize,
@@ -285,6 +1110,8 @@ pub enum TransactionProvider {
 	Event,
 	#[sea_orm(string_value = "gift_code")]
 	GiftCode,
+	#[sea_orm(string_value = "account_link")]
+	AccountLink,
 }
 #[derive(
 	Debug,
@@ -392,6 +1219,7 @@ pub enum GameLoader {
 #[derive(
 	Debug,
 	Clone,
+	Copy,
 	PartialEq,
 	Eq,
 	EnumIter,
@@ -427,6 +1255,10 @@ pub enum PlayerStatus {
 	Online,
 	#[sea_orm(string_value = "offline")]
 	Offline,
+	#[sea_orm(string_value = "busy")]
+	Busy,
+	#[sea_orm(string_value = "away")]
+	Away,
 }
 #[derive(
 	Debug,
@@ -554,4 +1386,269 @@ pub enum PetInteractions {
 	Friends,
 	#[sea_orm(string_value = "off")]
 	Off,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_test_build_outcome"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTestBuildOutcome {
+	#[sea_orm(string_value = "fixed")]
+	Fixed,
+	#[sea_orm(string_value = "still_broken")]
+	StillBroken,
+	#[sea_orm(string_value = "new_problem")]
+	NewProblem,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "friend_requests_from"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendRequestsFrom {
+	#[sea_orm(string_value = "everyone")]
+	Everyone,
+	#[sea_orm(string_value = "friends_of_friends")]
+	FriendsOfFriends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "message_deleted_by")]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeletedBy {
+	#[sea_orm(string_value = "sender")]
+	Sender,
+	#[sea_orm(string_value = "owner")]
+	Owner,
+	#[sea_orm(string_value = "party_leader")]
+	PartyLeader,
+	#[sea_orm(string_value = "staff")]
+	Staff,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "report_reason")]
+#[serde(rename_all = "snake_case")]
+pub enum ReportReason {
+	#[sea_orm(string_value = "harassment")]
+	Harassment,
+	#[sea_orm(string_value = "hate_speech")]
+	HateSpeech,
+	#[sea_orm(string_value = "spam")]
+	Spam,
+	#[sea_orm(string_value = "inappropriate_profile")]
+	InappropriateProfile,
+	#[sea_orm(string_value = "other")]
+	Other,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "report_place")]
+#[serde(rename_all = "snake_case")]
+pub enum ReportPlace {
+	#[sea_orm(string_value = "chat")]
+	Chat,
+	#[sea_orm(string_value = "dm")]
+	Dm,
+	#[sea_orm(string_value = "lfg")]
+	Lfg,
+	#[sea_orm(string_value = "profile")]
+	Profile,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "profile_visibility")]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileVisibility {
+	#[sea_orm(string_value = "everyone")]
+	Everyone,
+	#[sea_orm(string_value = "friends")]
+	Friends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "encounter_context")]
+#[serde(rename_all = "snake_case")]
+pub enum EncounterContext {
+	#[sea_orm(string_value = "nearby")]
+	Nearby,
+	#[sea_orm(string_value = "party")]
+	Party,
+	#[sea_orm(string_value = "hosted_world")]
+	HostedWorld,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "staff_access_scope")]
+#[serde(rename_all = "snake_case")]
+pub enum StaffAccessScope {
+	#[sea_orm(string_value = "impersonation")]
+	Impersonation,
+	#[sea_orm(string_value = "message_history")]
+	MessageHistory,
+	#[sea_orm(string_value = "report")]
+	Report,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "group_adds_from")]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAddsFrom {
+	#[sea_orm(string_value = "friends")]
+	Friends,
+	#[sea_orm(string_value = "friends_of_friends")]
+	FriendsOfFriends,
+	#[sea_orm(string_value = "nobody")]
+	Nobody,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "impersonation_mode")]
+#[serde(rename_all = "snake_case")]
+pub enum ImpersonationMode {
+	#[sea_orm(string_value = "read_only")]
+	ReadOnly,
+	#[sea_orm(string_value = "full")]
+	Full,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "impersonation_via")]
+#[serde(rename_all = "snake_case")]
+pub enum ImpersonationVia {
+	#[sea_orm(string_value = "panel")]
+	Panel,
+	#[sea_orm(string_value = "mcp")]
+	Mcp,
 }

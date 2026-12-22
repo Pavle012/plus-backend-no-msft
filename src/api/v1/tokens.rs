@@ -17,11 +17,14 @@ use entities::{api_token, prelude::*};
 use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
 	api::{
 		ApiState,
-		api_tokens::generate_token,
+		admin_alerts,
+		admin_audit::{self, HighRisk},
+		api_tokens::{self, generate_token},
 		permissions::{self, Require, RequirePlayer, perm},
 	},
 	utils::pagination::{NumberedPage, PageQuery, fetch_page},
@@ -39,6 +42,10 @@ pub enum TokenError {
 	ForbiddenPermissions,
 	#[error("You can only give a token permissions you hold yourself")]
 	MissingPermissions,
+	#[error("Unknown token scope `{0}`")]
+	UnknownScope(String),
+	#[error("Only administrators can give a token scopes")]
+	ScopesNeedAdministrator,
 	#[error("No such token")]
 	NotFound,
 	#[error("Unable to query database: {0}")]
@@ -52,8 +59,11 @@ impl IntoResponse for TokenError {
 				Self::InvalidLabel
 				| Self::InvalidPrefixes
 				| Self::InvalidPermissions
-				| Self::ForbiddenPermissions => StatusCode::BAD_REQUEST,
-				Self::MissingPermissions => StatusCode::FORBIDDEN,
+				| Self::ForbiddenPermissions
+				| Self::UnknownScope(_) => StatusCode::BAD_REQUEST,
+				Self::MissingPermissions | Self::ScopesNeedAdministrator => {
+					StatusCode::FORBIDDEN
+				}
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
@@ -75,6 +85,8 @@ pub struct CreateRequest {
 	/// MANAGE_API_TOKENS, and only flags the creator holds.
 	#[serde(default)]
 	permissions: Option<String>,
+	#[serde(default)]
+	scopes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -84,6 +96,7 @@ pub struct TokenInfo {
 	exempt_prefixes: Vec<String>,
 	/// u64 permission flags as a decimal string.
 	permissions: String,
+	scopes: Vec<String>,
 	created_at: DateTime<FixedOffset>,
 	revoked_at: Option<DateTime<FixedOffset>>,
 }
@@ -104,6 +117,7 @@ impl From<api_token::Model> for TokenInfo {
 			label: value.label,
 			exempt_prefixes: value.exempt_prefixes,
 			permissions: (value.permissions as u64).to_string(),
+			scopes: value.scopes,
 			created_at: value.created_at,
 			revoked_at: value.revoked_at,
 		}
@@ -188,12 +202,26 @@ async fn create(
 		.as_deref()
 		.map_or(Ok(0), str::parse::<u64>)
 		.map_err(|_| TokenError::InvalidPermissions)?;
-	if !validate_prefixes(&body.exempt_prefixes, token_permissions) {
+	if let Some(unknown) =
+		body.scopes.iter().find(|scope| !api_tokens::SCOPES.contains(&scope.as_str()))
+	{
+		return Err(TokenError::UnknownScope(unknown.clone()));
+	}
+	if !body.scopes.is_empty() && !validate_prefixes(&body.exempt_prefixes, 1) {
+		return Err(TokenError::InvalidPrefixes);
+	}
+	if body.scopes.is_empty() && !validate_prefixes(&body.exempt_prefixes, token_permissions) {
 		return Err(TokenError::InvalidPrefixes);
 	}
 	let creator_permissions =
 		permissions::union(&permissions::roles_of(&state.database, creator.id).await?);
 	validate_permissions(token_permissions, creator_permissions)?;
+	if !body.scopes.is_empty() && !permissions::has(creator_permissions, perm::ADMINISTRATOR) {
+		return Err(TokenError::ScopesNeedAdministrator);
+	}
+	let mut scopes = body.scopes;
+	scopes.sort();
+	scopes.dedup();
 
 	let generated = generate_token();
 
@@ -202,10 +230,12 @@ async fn create(
 		token_hash: Set(generated.hash),
 		exempt_prefixes: Set(body.exempt_prefixes),
 		permissions: Set(token_permissions as i64),
+		scopes: Set(scopes),
 		..Default::default()
 	})
 	.exec_with_returning(&state.database)
 	.await?;
+	admin_audit::note_target("token_id", created.id);
 
 	tracing::info!(
 		id = created.id,
@@ -214,6 +244,17 @@ async fn create(
 		by = %creator.minecraft_uuid,
 		"Issued an api token"
 	);
+	if admin_alerts::wide_token(&state.settings.get().admin.alerts, token_permissions) {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::API_TOKEN,
+			object: format!("token:{}", created.id),
+			details: json!({
+				"token_id": created.id,
+				"label": created.label,
+				"permissions": token_permissions.to_string(),
+			}),
+		});
+	}
 
 	Ok((
 		StatusCode::CREATED,

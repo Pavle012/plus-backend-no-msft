@@ -7,7 +7,7 @@ use tokio::task::{JoinError, spawn_blocking};
 use zip::ZipArchive;
 
 pub(crate) use self::engine::{
-	Engine, EngineError, EngineIssue, IssueLevel, NameplateEngine,
+	Engine, EngineIssue, IssueLevel, NameplateEngine,
 };
 #[cfg(feature = "nameplate-engine")]
 pub(crate) use self::engine::{engine_issue, skipped};
@@ -209,7 +209,7 @@ mod tests {
 	#[cfg(not(feature = "nameplate-engine"))]
 	use super::validate_upload;
 	use super::{
-		EngineError, EngineIssue, IssueLevel, MAX_BUNDLE_BYTES, MAX_ENTRIES, MAX_FILE_BYTES,
+		EngineIssue, IssueLevel, MAX_BUNDLE_BYTES, MAX_ENTRIES, MAX_FILE_BYTES,
 		NameplateBundle, NameplateBundleError as E, NameplateEngine, engine::Unlinked,
 		validate_with,
 	};
@@ -220,10 +220,6 @@ mod tests {
 	impl NameplateEngine for Linked {
 		fn validate(_: &[u8]) -> Vec<EngineIssue> {
 			vec![issue("readability", IssueLevel::Warning)]
-		}
-
-		fn cover(_: &[u8], _: Option<&str>) -> Result<Option<Vec<u8>>, EngineError> {
-			Ok(None)
 		}
 	}
 
@@ -236,10 +232,6 @@ mod tests {
 				issue("readability", IssueLevel::Warning),
 				issue("flash", IssueLevel::Error),
 			]
-		}
-
-		fn cover(_: &[u8], _: Option<&str>) -> Result<Option<Vec<u8>>, EngineError> {
-			Ok(None)
 		}
 	}
 

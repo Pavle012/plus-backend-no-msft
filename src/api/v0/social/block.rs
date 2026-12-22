@@ -19,7 +19,8 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveValue, ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::OnConflict,
+	ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set,
+	sea_query::OnConflict,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -29,7 +30,10 @@ use crate::{
 		ApiState,
 		v0::{
 			account::AuthenticatedPlayer,
-			social::{SocialError, canonical_pair, find_user_by_uuid},
+			social::{
+				SocialError, canonical_pair, find_user_by_uuid, presence::forget_friends,
+			},
+			websocket::{send_to_owner, send_to_owner_connections, structs::ClientBoundPacket},
 		},
 	},
 	utils::pagination::{
@@ -59,13 +63,21 @@ fn list_paged_doc(op: TransformOperation) -> TransformOperation {
 		.tag("social")
 }
 
+fn ids_doc(op: TransformOperation) -> TransformOperation {
+	op.id("listBlockedPlayerIds")
+		.summary("List every blocked player's UUID")
+		.description("Every player the authenticated player has blocked, in no set order.")
+		.tag("social")
+}
+
 fn block_doc(op: TransformOperation) -> TransformOperation {
 	op.id("blockPlayer")
 		.summary("Block a player")
 		.description(
 			"Blocks a player, ending any existing friendship and pending \
 			 requests between the two. Blocked players cannot send friend \
-			 requests, messages, or invites to the blocking player.",
+			 requests, messages, or invites to the blocking player. Pushes \
+			 `BlocksChanged` to the account's connections.",
 		)
 		.tag("social")
 }
@@ -73,6 +85,7 @@ fn block_doc(op: TransformOperation) -> TransformOperation {
 fn unblock_doc(op: TransformOperation) -> TransformOperation {
 	op.id("unblockPlayer")
 		.summary("Unblock a player")
+		.description("Pushes `BlocksChanged` to the account's connections.")
 		.tag("social")
 }
 
@@ -89,6 +102,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 pub(super) fn v1_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.api_route("/blocked", get_with(self::list_paged, self::list_paged_doc))
+		.api_route("/blocked/ids", get_with(self::list_ids, self::ids_doc))
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -110,6 +124,39 @@ async fn list_paged(
 	Query(query): Query<CursorQuery>,
 ) -> Result<Json<CursorPage<BlockedPlayer>>, SocialError> {
 	Ok(Json(load(&state, player.id, query.into()).await?))
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+async fn list_ids(
+	State(state): State<ApiState>,
+	AuthenticatedPlayer(player): AuthenticatedPlayer,
+) -> Result<Json<Vec<Uuid>>, SocialError> {
+	let blocked_ids = Blocks::find()
+		.filter(blocks::Column::BlockerId.eq(player.id))
+		.select_only()
+		.column(blocks::Column::BlockedId)
+		.into_tuple::<i32>()
+		.all(&state.database)
+		.await?;
+	if blocked_ids.is_empty() {
+		return Ok(Json(Vec::new()));
+	}
+	Ok(Json(
+		User::find()
+			.filter(user::Column::Id.is_in(blocked_ids))
+			.select_only()
+			.column(user::Column::MinecraftUuid)
+			.into_tuple::<Uuid>()
+			.all(&state.database)
+			.await?,
+	))
+}
+
+async fn blocks_changed(state: &ApiState, owner: Uuid, player: Uuid, blocked: bool) {
+	send_to_owner_connections(&state.realtime, owner, || {
+		ClientBoundPacket::BlocksChanged { player, blocked }
+	})
+	.await;
 }
 
 async fn load(
@@ -158,7 +205,7 @@ async fn block(
 		return Err(SocialError::SelfTarget);
 	}
 
-	Blocks::insert(blocks::ActiveModel {
+	let inserted = Blocks::insert(blocks::ActiveModel {
 		blocker_id: Set(player.id),
 		blocked_id: Set(target.id),
 		created_at: ActiveValue::NotSet,
@@ -173,11 +220,13 @@ async fn block(
 	.await?;
 
 	let (low, high) = canonical_pair(player.id, target.id);
-	Relationships::delete_many()
+	let unfriended = Relationships::delete_many()
 		.filter(relationships::Column::UserAId.eq(low))
 		.filter(relationships::Column::UserBId.eq(high))
 		.exec(&state.database)
-		.await?;
+		.await?
+		.rows_affected;
+	forget_friends(&state, &[player.minecraft_uuid, target.minecraft_uuid]);
 
 	RelationshipRequests::delete_many()
 		.filter(
@@ -194,6 +243,19 @@ async fn block(
 		.exec(&state.database)
 		.await?;
 
+	if unfriended > 0 {
+		send_to_owner(&state, target.minecraft_uuid, || {
+			ClientBoundPacket::FriendRemoved {
+				player: player.minecraft_uuid,
+			}
+		})
+		.await;
+	}
+
+	if inserted > 0 {
+		blocks_changed(&state, player.minecraft_uuid, target.minecraft_uuid, true).await;
+	}
+
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -205,11 +267,16 @@ async fn unblock(
 ) -> Result<StatusCode, SocialError> {
 	let target = find_user_by_uuid(&state, target).await?;
 
-	Blocks::delete_many()
+	let removed = Blocks::delete_many()
 		.filter(blocks::Column::BlockerId.eq(player.id))
 		.filter(blocks::Column::BlockedId.eq(target.id))
 		.exec(&state.database)
-		.await?;
+		.await?
+		.rows_affected;
+
+	if removed > 0 {
+		blocks_changed(&state, player.minecraft_uuid, target.minecraft_uuid, false).await;
+	}
 
 	Ok(StatusCode::NO_CONTENT)
 }

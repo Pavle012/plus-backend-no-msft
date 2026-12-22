@@ -847,6 +847,7 @@ mod tests {
 			cover_asset_id: None,
 			preview_asset_id: None,
 			variant_key: None,
+			unlock_link: None,
 		}
 	}
 

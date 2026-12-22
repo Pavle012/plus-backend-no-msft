@@ -11,6 +11,7 @@ use entities::sea_orm_active_enums::TagType;
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
+	sea_query::extension::postgres::PgFunc,
 };
 use serde::Serialize;
 
@@ -82,7 +83,11 @@ pub(crate) async fn tags_for_cosmetics(
 
 	let rows = TagsCosmetic::find()
 		.filter(entities::tags::Column::TagType.ne(TagType::Category))
-		.filter(tags_cosmetic::Column::CosmeticId.is_in(cosmetic_ids.iter().copied()))
+		.filter(
+			tags_cosmetic::Column::CosmeticId
+				.into_expr()
+				.eq(PgFunc::any(cosmetic_ids.to_vec())),
+		)
 		.find_also_related(Tags)
 		.all(db)
 		.await?;

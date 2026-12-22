@@ -27,17 +27,8 @@ pub(crate) struct EngineIssue {
 	pub(crate) names: BTreeMap<String, String>,
 }
 
-#[derive(thiserror::Error, Debug)]
-#[error("{0}")]
-pub(crate) struct EngineError(pub(crate) String);
-
 pub(crate) trait NameplateEngine {
 	fn validate(bundle: &[u8]) -> Vec<EngineIssue>;
-
-	fn cover(
-		bundle: &[u8],
-		variant_key: Option<&str>,
-	) -> Result<Option<Vec<u8>>, EngineError>;
 }
 
 #[cfg_attr(feature = "nameplate-engine", allow(dead_code))]
@@ -46,13 +37,6 @@ pub(crate) struct Unlinked;
 impl NameplateEngine for Unlinked {
 	fn validate(_bundle: &[u8]) -> Vec<EngineIssue> {
 		Vec::new()
-	}
-
-	fn cover(
-		_bundle: &[u8],
-		_variant_key: Option<&str>,
-	) -> Result<Option<Vec<u8>>, EngineError> {
-		Ok(None)
 	}
 }
 

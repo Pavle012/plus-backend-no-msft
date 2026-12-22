@@ -585,6 +585,11 @@ pub(crate) async fn rescan_bonuses(
 			players.for_each(|player| state.realtime.bonus_retries.mark(player));
 			return;
 		};
+		if discovery == Discovery::Gained
+			&& !worn_completes_set(&state.realtime, &catalog, player).await
+		{
+			continue;
+		}
 		let recorded = match record_committed(state, catalog.clone(), player).await {
 			Ok(recorded) => recorded,
 			Err(error) => {
@@ -599,6 +604,55 @@ pub(crate) async fn rescan_bonuses(
 			deliver_with(state, catalog, player, player_id).await;
 		}
 	}
+}
+
+/// Equips still being written record their own completions, so what the player
+/// wears in memory decides whether the database is worth asking. Unknown
+/// players count as completing one.
+async fn worn_completes_set(
+	realtime: &RealtimeState,
+	catalog: &SetCatalog,
+	player: Uuid,
+) -> bool {
+	if catalog.sets.is_empty() {
+		return false;
+	}
+	realtime
+		.player_runtime
+		.read()
+		.await
+		.get(&player)
+		.is_none_or(|runtime| {
+			!catalog
+				.completed(runtime.equipped.values().copied(), Utc::now())
+				.is_empty()
+		})
+}
+
+/// Resolves a connecting player's bonuses and sends what they have yet to be told.
+pub(crate) async fn welcome(state: &ApiState, player: Uuid, player_id: i32) {
+	let Some(catalog) = refresh_player(
+		&state.realtime,
+		player,
+		Discovery::Everything,
+		catalog(state),
+		ready(()),
+	)
+	.await
+	else {
+		return;
+	};
+	if catalog.sets.is_empty() {
+		return;
+	}
+	if worn_completes_set(&state.realtime, &catalog, player).await
+		&& let Err(error) = record_committed(state, catalog.clone(), player).await
+	{
+		warn!("Unable to record set discoveries: {error}");
+		state.realtime.bonus_retries.mark(player);
+		return;
+	}
+	deliver_with(state, catalog, player, player_id).await;
 }
 
 pub(crate) async fn resolve_transition(
@@ -1108,7 +1162,7 @@ mod tests {
 	use entities::sea_orm_active_enums::BodySlot;
 	use sea_orm::{DbBackend, DbErr, QueryTrait};
 	use tokio::{
-		sync::{Notify, mpsc, oneshot},
+		sync::{Notify, oneshot},
 		task::yield_now,
 	};
 	use uuid::Uuid;
@@ -1117,18 +1171,21 @@ mod tests {
 		BonusRef, CompletionStore, Discovery, DiscoveryDelivery, DiscoveryLedger, Requirement,
 		SetCatalog, SetRule, WINDOW_RECHECK, WindowCheck, check_windows, discovery_insert,
 		equipped_cosmetics, locked_sets, mark_delivered, pending_discoveries, plan_refresh,
-		record_completed, refresh_player, send_discoveries, settle_receipt, wait_for_work,
+		record_completed, refresh_player, worn_completes_set, send_discoveries, settle_receipt, wait_for_work,
 		wait_until,
 	};
 	use crate::api::{
 		state::{PlayerRuntimeState, RealtimeConnection, RealtimeState},
 		v0::{
 			account::{ClientKind, TokenAccess},
-			websocket::structs::ClientBoundPacket,
+			websocket::{
+				outbound::{PacketReceiver, packet_channel},
+				structs::ClientBoundPacket,
+			},
 		},
 	};
 
-	type Rx = mpsc::UnboundedReceiver<ClientBoundPacket>;
+	type Rx = PacketReceiver;
 
 	fn set(id: i32, requirements: Vec<Requirement>) -> SetRule {
 		SetRule { id, priority: 0, active_from: None, active_until: None, requirements }
@@ -1358,12 +1415,27 @@ mod tests {
 	}
 
 	async fn connect_as(rt: &RealtimeState, owner: Uuid, access: TokenAccess, watching: &[Uuid]) -> (Rx, Arc<Notify>) {
-		let (tx, rx) = mpsc::unbounded_channel();
+		let (tx, rx) = packet_channel();
 		let id = Uuid::new_v4();
-		let subscriptions = watching.iter().copied().collect::<HashSet<_>>();
+		let subscriptions = watching.iter().copied().collect();
 		let kind = ClientKind::Game;
-		rt.connections.write().await.insert(id, RealtimeConnection { owner, tx, subscriptions, kind, access });
-		rt.connections_by_owner.write().await.entry(owner).or_default().insert(id);
+		rt.connections.write().await.insert(
+			id,
+			RealtimeConnection {
+				owner,
+				tx,
+				subscriptions,
+				kind,
+				access,
+				features: HashSet::new(),
+			},
+		);
+		rt.connections_by_owner
+			.write()
+			.await
+			.entry(owner)
+			.or_default()
+			.insert(id);
 		for player in watching {
 			rt.watchers.write().await.entry(*player).or_default().insert(id);
 		}
@@ -1390,7 +1462,7 @@ mod tests {
 	async fn bonuses_follow_the_live_equipment_and_a_failed_catalogue_retries() {
 		let rt = RealtimeState::default();
 		let player = Uuid::new_v4();
-		rt.player_runtime.write().await.insert(player, wearing(10));
+		rt.player_runtime.write().await.insert(player, wearing(10).into());
 		let bonuses = async || rt.player_runtime.read().await[&player].bonuses.clone();
 
 		assert!(!refresh(&rt, player, None, Discovery::Gained, ready(())).await);
@@ -1424,7 +1496,7 @@ mod tests {
 	async fn a_refresh_waiting_to_announce_holds_back_a_newer_one() {
 		let rt = RealtimeState::default();
 		let player = Uuid::new_v4();
-		rt.player_runtime.write().await.insert(player, wearing(10));
+		rt.player_runtime.write().await.insert(player, wearing(10).into());
 		let (mut rx, _) = connect_as(&rt, Uuid::new_v4(), TokenAccess::Player, &[player]).await;
 
 		let (paused, mut on_pause) = oneshot::channel();
@@ -1458,6 +1530,23 @@ mod tests {
 			.last();
 		assert_eq!(last_seen, Some(rt.player_runtime.read().await[&player].bonuses.clone()));
 		assert_eq!(last_seen, Some(vec![effect(1, "b"), effect(2, "b")]));
+	}
+
+	#[tokio::test]
+	async fn only_a_worn_set_is_worth_a_completion_check() {
+		let rt = RealtimeState::default();
+		let (wearing, partial) = (Uuid::new_v4(), Uuid::new_v4());
+		let catalog = catalog();
+		{
+			let mut runtime = rt.player_runtime.write().await;
+			runtime.entry(wearing).or_default().equipped =
+				HashMap::from([(BodySlot::Hat, 10), (BodySlot::Wings, 41)]);
+			runtime.entry(partial).or_default().equipped = HashMap::from([(BodySlot::Hat, 10)]);
+		}
+		assert!(worn_completes_set(&rt, &catalog, wearing).await);
+		assert!(!worn_completes_set(&rt, &catalog, partial).await);
+		assert!(worn_completes_set(&rt, &catalog, Uuid::new_v4()).await);
+		assert!(!worn_completes_set(&rt, &SetCatalog::default(), wearing).await);
 	}
 
 	fn write_all(rx: &mut Rx) -> Vec<i32> {
@@ -1495,7 +1584,7 @@ mod tests {
 		let catalog = catalog();
 		let pending = vec![(1, vec![10, 41])];
 		let (mut staff, _) = connect_as(&rt, player, TokenAccess::SpecialChat, &[]).await;
-		let (delegate_tx, mut delegate) = mpsc::unbounded_channel();
+		let (delegate_tx, mut delegate) = packet_channel();
 		rt.delegate_listeners.write().await.entry(player).or_default().insert(Uuid::new_v4(), delegate_tx);
 
 		let sent = send_discoveries(&rt, &catalog, player, pending.clone()).await;

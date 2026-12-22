@@ -62,6 +62,8 @@ pub(super) type PrivateAnalyticsAuth = Require<{ perm::VIEW_ANALYTICS }>;
 pub enum AnalyticsError {
 	#[error("Unable to query analytics data: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
+	#[error("Unable to query analytics data: {0}")]
+	SharedDatabase(#[from] std::sync::Arc<sea_orm::error::DbErr>),
 	#[error("`start` ({start}) is after `end` ({end})")]
 	InvalidPeriod { start: NaiveDate, end: NaiveDate },
 	#[error("Period spans {days} days, the maximum is {MAX_SERIES_DAYS}")]
@@ -80,7 +82,9 @@ impl IntoResponse for AnalyticsError {
 	fn into_response(self) -> axum::response::Response {
 		crate::api::error_response(
 			match self {
-				Self::Database(_) | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Database(_) | Self::SharedDatabase(_) | Self::Storage(_) => {
+					StatusCode::INTERNAL_SERVER_ERROR
+				}
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::InvalidPeriod { .. }
 				| Self::PeriodTooLong { .. }
@@ -92,7 +96,9 @@ impl IntoResponse for AnalyticsError {
 	}
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[derive(
+	Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema,
+)]
 pub struct AnalyticsPeriod {
 	start: Option<NaiveDate>,
 	end: Option<NaiveDate>,

@@ -34,6 +34,7 @@ use super::create::{InvalidBundleBody, variant_key_taken};
 use crate::{
 	api::{
 		ApiState,
+		admin_audit,
 		permissions::{Require, perm},
 		v0::{
 			bonuses::{admin_preview, admin_preview_doc, sets_changed},
@@ -534,6 +535,7 @@ async fn create(
 	.await?;
 	write_requirements(&txn, created.id, &set.requirements).await?;
 	txn.commit().await?;
+	admin_audit::note_target("set_id", created.id);
 
 	sets_changed(&state).await;
 	Ok(Json(load_info(&state, created.id).await?))
@@ -656,6 +658,7 @@ async fn effect(
 		}
 	}
 	let set_id = set_id.ok_or(SetError::MissingSetId)?;
+	admin_audit::note_target("set_id", set_id);
 	let file = file.ok_or(SetError::MissingFile)?;
 	if !is_zip(&file) {
 		return Err(SetError::NotABundle);

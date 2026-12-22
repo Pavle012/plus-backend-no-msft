@@ -255,7 +255,7 @@ mod tests {
 		let player = Uuid::new_v4();
 		let cape = HashMap::from([(BodySlot::Cape, 10)]);
 		let live = PlayerRuntimeState { equipped: cape.clone(), ..Default::default() };
-		realtime.player_runtime.write().await.insert(player, live);
+		realtime.player_runtime.write().await.insert(player, live.into());
 		let equipped = async || realtime.player_runtime.read().await[&player].equipped.clone();
 		let change = HashMap::from([(BodySlot::Hat, Some(41)), (BodySlot::Cape, None)]);
 

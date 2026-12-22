@@ -1,3 +1,5 @@
+use std::{sync::LazyLock, time::Duration};
+
 use aide::{
 	OperationIo,
 	axum::{ApiRouter, routing::get_with},
@@ -5,6 +7,7 @@ use aide::{
 };
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use chrono::{DateTime, FixedOffset};
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::EntityTrait;
 use serde::Serialize;
@@ -29,7 +32,7 @@ impl IntoResponse for ListError {
 }
 
 /// A single collection that cosmetics may belong to.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 struct CollectionInfo {
 	id: i32,
 	name: String,
@@ -50,7 +53,14 @@ impl CollectionInfo {
 	}
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+pub(super) static COLLECTIONS: LazyLock<Cache<(), ListResponse>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(1)
+		.time_to_live(Duration::from_secs(60))
+		.build()
+});
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ListResponse {
 	collections: Vec<CollectionInfo>,
 }
@@ -72,6 +82,10 @@ async fn endpoint(
 ) -> Result<Json<ListResponse>, ListError> {
 	use entities::prelude::*;
 
+	if let Some(response) = COLLECTIONS.get(&()).await {
+		return Ok(Json(response));
+	}
+
 	let collections = Collections::find()
 		.all(&state.database)
 		.await?
@@ -79,5 +93,7 @@ async fn endpoint(
 		.map(CollectionInfo::from_collection)
 		.collect();
 
-	Ok(Json(ListResponse { collections }))
+	let response = ListResponse { collections };
+	COLLECTIONS.insert((), response.clone()).await;
+	Ok(Json(response))
 }

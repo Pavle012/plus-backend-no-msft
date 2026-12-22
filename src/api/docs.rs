@@ -1,5 +1,6 @@
 use aide::{openapi::OpenApi, redoc::Redoc, scalar::Scalar, swagger::Swagger};
 use axum::{
+	body::Bytes,
 	http::header,
 	response::Html,
 	routing::{MethodRouter, get},
@@ -73,9 +74,9 @@ pub(super) fn spec_route<S>(spec: &OpenApi) -> MethodRouter<S>
 where
 	S: Clone + Send + Sync + 'static,
 {
-	let json = serde_json::to_string(spec)
-		.expect("Unable to render OpenAPI documentation as JSON")
-		.into_boxed_str();
+	let json = Bytes::from(
+		serde_json::to_vec(spec).expect("Unable to render OpenAPI documentation as JSON"),
+	);
 
 	get(move || async move { ([(header::CONTENT_TYPE, "application/json")], json) })
 }

@@ -15,12 +15,15 @@ use std::{collections::BTreeMap, sync::LazyLock};
 use chrono::{Duration, Utc};
 use regex::Regex;
 use entities::{perf_pack, perf_profile, perf_report, prelude::*};
+use s3::error::S3Error;
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait as _, ConnectionTrait as _, EntityTrait, PaginatorTrait as _, QueryFilter as _,
 	Set, Statement, TransactionTrait as _, sea_query::OnConflict,
 };
 use serde::Deserialize;
+use tokio::task::JoinError;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{
@@ -36,6 +39,7 @@ const MAX_GPUS: usize = 8;
 const MAX_AFK_KEYS: usize = 16;
 const MAX_AFK_KEY_LEN: usize = 32;
 const MAX_AFK_VALUE: u64 = 1_000_000;
+const MAX_SPIKES_BYTES: usize = 32 * 1024;
 const MAX_MODS: usize = 1000;
 const MAX_MOD_FIELD_LEN: usize = 128;
 const MAX_FPS: f64 = 10_000.0;
@@ -52,7 +56,9 @@ pub enum PerfError {
 	#[error("Invalid performance report: {0}")]
 	Invalid(&'static str),
 	#[error("Unable to store profile: {0}")]
-	Storage(#[from] s3::error::S3Error),
+	Storage(#[from] S3Error),
+	#[error("Unable to store profile: {0}")]
+	Upload(#[from] JoinError),
 	#[error("A profile was already uploaded in the last 24 hours")]
 	TooSoon,
 	#[error("Profile storage is not configured")]
@@ -62,7 +68,7 @@ pub enum PerfError {
 impl IntoResponse for PerfError {
 	fn into_response(self) -> axum::response::Response {
 		let status = match self {
-			Self::Database(_) | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+			Self::Database(_) | Self::Storage(_) | Self::Upload(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			Self::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
 			Self::TooSoon => StatusCode::TOO_MANY_REQUESTS,
 			Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -106,6 +112,7 @@ struct RequestBody {
 	gc_count: Option<i64>,
 	gc_millis: Option<i64>,
 	afk: Option<serde_json::Value>,
+	spikes: Option<serde_json::Value>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -164,6 +171,14 @@ fn gpu(value: String) -> Option<String> {
 		Regex::new(r"(/(PCIe|PCI|AGP))?/(SSE2|SSE|3DNOW!)$").expect("valid GL suffix pattern")
 	});
 	text(GL_SUFFIX.replace(value.trim(), "").into_owned())
+}
+
+fn valid_spikes(spikes: &serde_json::Value) -> bool {
+	spikes.is_object()
+		&& serde_json::to_vec(spikes).is_ok_and(|bytes| {
+			// Postgres JSONB rejects NUL; serde_json always escapes it as \u0000.
+			bytes.len() <= MAX_SPIKES_BYTES && !bytes.windows(6).any(|w| w == b"\\u0000")
+		})
 }
 
 fn valid_afk(afk: &serde_json::Value) -> bool {
@@ -278,6 +293,7 @@ fn validate(
 		gc_count: Set(body.gc_count.filter(|n| *n >= 0)),
 		gc_millis: Set(body.gc_millis.filter(|ms| *ms >= 0)),
 		afk: Set(body.afk.filter(valid_afk)),
+		spikes: Set(body.spikes.filter(valid_spikes)),
 		..Default::default()
 	}, pack))
 }
@@ -361,8 +377,10 @@ async fn profile_endpoint(
 	if client != ClientKind::Game || !state.settings.get().perf.profiles_enabled {
 		return Ok(NoContent);
 	}
-	let storage = state.oneclient_sync.as_ref().ok_or(PerfError::Unavailable)?;
-	let profile = validate_profile(query, player.id, Uuid::now_v7(), body.len())?;
+	let storage = state.oneclient_sync.clone().ok_or(PerfError::Unavailable)?;
+	let id = Uuid::now_v7();
+	let profile = validate_profile(query, player.id, id, body.len())?;
+	let key = profile.s3_key.as_ref().clone();
 
 	let txn = state.database.begin().await?;
 	txn.execute(Statement::from_sql_and_values(
@@ -381,12 +399,23 @@ async fn profile_endpoint(
 		return Err(PerfError::TooSoon);
 	}
 
-	storage
-		.bucket()
-		.put_object_with_content_type(profile.s3_key.as_ref(), &body, "application/octet-stream")
-		.await?;
 	PerfProfile::insert(profile).exec_without_returning(&txn).await?;
 	txn.commit().await?;
+
+	// Spawned so a client hanging up mid-upload can't leave the row behind.
+	tokio::spawn(async move {
+		let uploaded = storage
+			.bucket()
+			.put_object_with_content_type(&key, &body, "application/octet-stream")
+			.await;
+		if uploaded.is_err()
+			&& let Err(error) = PerfProfile::delete_by_id(id).exec(&state.database).await
+		{
+			warn!(%id, "Unable to delete the row of a failed profile upload: {error}");
+		}
+		uploaded
+	})
+	.await??;
 
 	Ok(NoContent)
 }
@@ -480,6 +509,20 @@ mod tests {
 		}
 		assert!(afk(serde_json::json!({ "a".repeat(32): 1 })).is_some());
 		assert_eq!(afk(serde_json::Value::Null), None);
+	}
+
+	#[test]
+	fn spikes_are_kept_only_when_small_objects() {
+		let spikes = |raw: serde_json::Value| {
+			let (row, _) = validate(report(serde_json::json!({ "spikes": raw })), 1).expect("valid report");
+			row.spikes.as_ref().clone()
+		};
+		let ok = serde_json::json!({ "slow_frames": 3, "causes": [{ "mod": "sodium", "samples": 4, "stack": ["a.B.c:1"] }] });
+		assert_eq!(spikes(ok.clone()), Some(ok));
+		assert_eq!(spikes(serde_json::json!({ "stack": "x".repeat(super::MAX_SPIKES_BYTES) })), None);
+		assert_eq!(spikes(serde_json::json!([1])), None);
+		assert_eq!(spikes(serde_json::json!({ "causes": [{ "stack": ["a\0b"] }] })), None);
+		assert_eq!(spikes(serde_json::Value::Null), None);
 	}
 
 	#[test]

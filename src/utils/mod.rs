@@ -1,10 +1,13 @@
 pub(crate) mod code;
 pub(crate) mod debounce;
 pub(crate) mod diagnostics;
+pub(crate) mod encrypted_columns;
+pub(crate) mod encryption;
 pub(crate) mod hash;
 pub(crate) mod money;
 pub(crate) mod pagination;
 pub(crate) mod pending_codes;
+pub(crate) mod reencrypt;
 pub(crate) mod serde;
 pub(crate) mod time;
 pub(crate) mod user_agent;

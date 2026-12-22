@@ -1,3 +1,5 @@
+use std::{sync::LazyLock, time::Duration};
+
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
@@ -5,9 +7,10 @@ use axum::{
 };
 use chrono::{Days, NaiveDate, Utc};
 use entities::{analytics_daily, ownership_grant, player_owned_cosmetic, prelude::*};
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, EntityTrait,
+	ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait,
 	FromQueryResult, PaginatorTrait as _, QueryFilter as _, QuerySelect as _,
 	QueryTrait as _,
 	sea_query::{Alias, Asterisk, Expr, Func, SimpleExpr},
@@ -26,6 +29,15 @@ use crate::{
 		first_logins, owned_cosmetic_key,
 	},
 };
+
+/// Every load scans whole tables, and the dashboard asks for two periods at once.
+static OVERVIEWS: LazyLock<Cache<AnalyticsPeriod, AnalyticsOverviewResponse>> =
+	LazyLock::new(|| {
+		Cache::builder()
+			.max_capacity(256)
+			.time_to_live(Duration::from_secs(5 * 60))
+			.build()
+	});
 
 /// Buckets in the database, so the result is one row however many players.
 async fn owned_items_histogram(
@@ -106,12 +118,13 @@ pub(super) fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 `playtime.last_30d_seconds` cover the 30 days ending on `end` (today \
 			 without one), matching `mau` in `/analytics/daily`. A player is active on a \
 			 day they played, and a user is someone who has logged in at least once. \
-			 `playtime.average_seconds_per_user` is per player active in the period.",
+			 `playtime.average_seconds_per_user` is per player active in the period. \
+			 Results are cached for five minutes.",
 		)
 		.tag("analytics")
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct AnalyticsOverviewResponse {
 	period: AnalyticsPeriod,
 	total_users: i64,
@@ -122,7 +135,7 @@ pub(super) struct AnalyticsOverviewResponse {
 	linked_accounts: LinkedAccountTotals,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Playtime {
 	total_seconds: i64,
 	average_seconds_per_user: f64,
@@ -130,7 +143,7 @@ pub(super) struct Playtime {
 	total_sessions: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct OwnedItemsPerUser {
 	total_owned_items: i64,
 	average_per_user: f64,
@@ -139,7 +152,7 @@ pub(super) struct OwnedItemsPerUser {
 	distribution: OwnedItemsDistribution,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct OwnedItemsDistribution {
 	#[serde(rename = "0")]
 	zero: i64,
@@ -176,12 +189,22 @@ pub(super) async fn endpoint(
 	Query(period): Query<AnalyticsPeriod>,
 ) -> Result<Json<AnalyticsOverviewResponse>, AnalyticsError> {
 	let period = period.validate()?;
+	// try_get_with also collapses concurrent misses into one load
+	let overview = OVERVIEWS
+		.try_get_with(period, load(&state.database, period))
+		.await?;
+
+	Ok(Json(overview))
+}
+
+async fn load(
+	database: &DatabaseConnection,
+	period: AnalyticsPeriod,
+) -> Result<AnalyticsOverviewResponse, DbErr> {
 	let up_to_end = AnalyticsPeriod {
 		start: None,
 		end: period.end,
 	};
-
-	let database = &state.database;
 
 	// The same rolling window as the daily series, ending on the period's last day.
 	let window_end = period.end.unwrap_or_else(|| Utc::now().date_naive());
@@ -207,7 +230,8 @@ pub(super) async fn endpoint(
 				"total_sessions",
 			)
 			.into_model::<PlaytimeAggregate>()
-			.one(database);
+			.one(database)
+			.await?;
 	let last_30d = AnalyticsDaily::find()
 		.select_only()
 		.column_as(
@@ -219,40 +243,33 @@ pub(super) async fn endpoint(
 		.filter(analytics_daily::Column::Day.gte(window_start))
 		.filter(analytics_daily::Column::Day.lte(window_end))
 		.into_model::<PlaytimeAggregate>()
-		.one(database);
-
-	let (
-		total_users,
-		new_users,
-		monthly_active_users,
-		active_in_period,
-		linked_accounts,
-		owned_counts,
-		items_acquired,
-		playtime_totals,
-		last_30d,
-	) = tokio::try_join!(
-		count_first_logins(database, None, period.end_timestamp_exclusive()),
-		count_first_logins(
-			database,
-			period.start_timestamp(),
-			period.end_timestamp_exclusive(),
+		.one(database)
+		.await?;
+	let total_users =
+		count_first_logins(database, None, period.end_timestamp_exclusive()).await?;
+	let new_users = count_first_logins(
+		database,
+		period.start_timestamp(),
+		period.end_timestamp_exclusive(),
+	)
+	.await?;
+	let monthly_active_users = active_players(Some(window_start), Some(window_end))
+		.count(database)
+		.await?;
+	let active_in_period = active_players(period.start, period.end)
+		.count(database)
+		.await?;
+	let linked_accounts = linked_account_totals(database, period.end).await?;
+	let owned_counts = owned_items_histogram(database, up_to_end).await?;
+	let items_acquired = count_acquired(
+		database,
+		filter_timestamp_period(
+			OwnershipGrant::find(),
+			ownership_grant::Column::GrantedAt,
+			period,
 		),
-		active_players(Some(window_start), Some(window_end)).count(database),
-		active_players(period.start, period.end).count(database),
-		linked_account_totals(database, period.end),
-		owned_items_histogram(database, up_to_end),
-		count_acquired(
-			database,
-			filter_timestamp_period(
-				OwnershipGrant::find(),
-				ownership_grant::Column::GrantedAt,
-				period,
-			),
-		),
-		playtime_totals,
-		last_30d,
-	)?;
+	)
+	.await?;
 	let total_users = total_users as i64;
 	let new_users = new_users as i64;
 	let monthly_active_users = monthly_active_users as i64;
@@ -273,7 +290,7 @@ pub(super) async fn endpoint(
 		total_playtime_seconds as f64 / active_in_period as f64
 	};
 
-	Ok(Json(AnalyticsOverviewResponse {
+	Ok(AnalyticsOverviewResponse {
 		period,
 		total_users,
 		new_users,
@@ -298,5 +315,5 @@ pub(super) async fn endpoint(
 				eleven_plus: owned_counts.eleven_plus,
 			},
 		},
-	}))
+	})
 }

@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Link accounts · Polyfrost Support</title>
+<style>
+:root {
+	--bg: #f4f6fa;
+	--card: #ffffff;
+	--text: #141821;
+	--muted: #5b6475;
+	--accent: #1f6feb;
+	--accent-text: #ffffff;
+	--border: #dde2ec;
+	--danger: #c93c37;
+	color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #0f1218;
+		--card: #171b23;
+		--text: #e8ecf3;
+		--muted: #9aa3b5;
+		--accent: #4c8dff;
+		--accent-text: #0b0e13;
+		--border: #262c38;
+		--danger: #ff7b72;
+	}
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	min-height: 100vh;
+	display: grid;
+	place-items: center;
+	padding: 16px;
+	background: var(--bg);
+	color: var(--text);
+	font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main {
+	width: 100%;
+	max-width: 440px;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: 14px;
+	padding: 28px 24px;
+	text-align: center;
+}
+h1 { font-size: 1.25rem; margin: 0 0 8px; }
+p { color: var(--muted); margin: 0 0 20px; }
+.accounts { display: flex; justify-content: center; gap: 28px; margin: 8px 0 24px; }
+.account { display: grid; justify-items: center; gap: 6px; min-width: 0; }
+.account img { width: 64px; height: 64px; border-radius: 12px; background: var(--border); image-rendering: pixelated; }
+.account img.round { border-radius: 50%; image-rendering: auto; }
+.account span { font-weight: 600; overflow-wrap: anywhere; }
+.account small { color: var(--muted); }
+.actions { display: grid; gap: 10px; }
+button, a.button {
+	display: block;
+	width: 100%;
+	padding: 11px 16px;
+	border-radius: 10px;
+	border: 1px solid var(--border);
+	background: transparent;
+	color: var(--text);
+	font: inherit;
+	font-weight: 600;
+	text-decoration: none;
+	cursor: pointer;
+}
+button.primary, a.button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button:disabled { opacity: 0.6; cursor: default; }
+.code {
+	font: 700 2rem/1 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+	letter-spacing: 0.3em;
+	padding: 16px 0 16px 0.3em;
+	border: 1px dashed var(--border);
+	border-radius: 10px;
+	margin: 0 0 20px;
+	user-select: all;
+}
+.error { color: var(--danger); margin-top: 16px; min-height: 1.5em; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+	<h1 id="heading">Loading…</h1>
+	<p id="text"></p>
+	<div class="accounts" id="accounts" hidden>
+		<div class="account" id="discord-account" hidden>
+			<img class="round" id="discord-avatar" alt="">
+			<span id="discord-name"></span>
+			<small>Discord</small>
+		</div>
+		<div class="account" id="minecraft-account" hidden>
+			<img id="minecraft-head" alt="">
+			<span id="minecraft-name"></span>
+			<small>Minecraft</small>
+		</div>
+	</div>
+	<div class="code" id="code" hidden></div>
+	<div class="actions" id="actions"></div>
+	<div class="error" id="error" role="alert"></div>
+</main>
+<script>
+(() => {
+	const PENDING_KEY = "polyfrost-support-ms";
+	const $ = (id) => document.getElementById(id);
+	const params = new URLSearchParams(location.search);
+	let linkState = params.get("state");
+
+	function base64url(bytes) {
+		return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+	}
+
+	function randomString() {
+		return base64url(crypto.getRandomValues(new Uint8Array(32)));
+	}
+
+	async function challenge(verifier) {
+		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+		return base64url(new Uint8Array(digest));
+	}
+
+	function showError(message) {
+		$("error").textContent = message || "";
+	}
+
+	function button(label, primary, onClick) {
+		const element = document.createElement("button");
+		element.type = "button";
+		element.textContent = label;
+		if (primary) element.className = "primary";
+		element.addEventListener("click", async () => {
+			element.disabled = true;
+			showError("");
+			try {
+				await onClick();
+			} catch (error) {
+				showError(error.message || "Something went wrong. Try again.");
+			} finally {
+				element.disabled = false;
+			}
+		});
+		return element;
+	}
+
+	function render(view) {
+		$("heading").textContent = view.heading || "";
+		$("text").textContent = view.text || "";
+		$("actions").replaceChildren();
+		$("code").hidden = true;
+		const discord = view.discord;
+		const minecraft = view.minecraft;
+		$("discord-account").hidden = !discord;
+		$("minecraft-account").hidden = !minecraft;
+		$("accounts").hidden = !discord && !minecraft;
+		if (discord) {
+			$("discord-name").textContent = "@" + discord.username;
+			$("discord-avatar").src = discord.avatar || "https://cdn.discordapp.com/embed/avatars/0.png";
+		}
+		if (minecraft) {
+			$("minecraft-name").textContent = minecraft.name;
+			$("minecraft-head").src = "https://mc-heads.net/avatar/" + minecraft.uuid + "/64";
+		}
+		switch (view.step) {
+			case "discord_sign_in":
+				$("heading").textContent = "Link your accounts";
+				$("text").textContent = "First, sign in with Discord.";
+				$("actions").append(button("Sign in with Discord", true, async () => {
+					location.assign("/support/link/discord?state=" + encodeURIComponent(linkState));
+				}));
+				break;
+			case "microsoft_sign_in":
+				$("heading").textContent = "Link your accounts";
+				$("text").textContent = "Now sign in with the Microsoft account you play Minecraft with.";
+				$("actions").append(button("Sign in with Microsoft", true, () => startMicrosoft(view.microsoft)));
+				break;
+			case "confirm":
+				$("heading").textContent = "Link Discord @" + discord.username + " to Minecraft account " + minecraft.name + "?";
+				$("text").textContent = "Nothing is saved until you press Link.";
+				$("actions").append(button("Link", true, pressLink));
+				break;
+			case "code":
+				$("heading").textContent = "Almost done";
+				$("text").textContent = "Enter this code in the game to finish linking.";
+				$("code").textContent = view.code;
+				$("code").hidden = false;
+				poll();
+				break;
+			case "done":
+				$("heading").textContent = "Accounts linked";
+				$("text").textContent = discord && minecraft
+					? "Discord @" + discord.username + " is now linked to " + minecraft.name + ". You can close this tab."
+					: "You can close this tab.";
+				break;
+			case "refused":
+				$("accounts").hidden = true;
+				break;
+		}
+	}
+
+	async function api(path, options) {
+		const response = await fetch(path, options);
+		const body = await response.json().catch(() => ({}));
+		if (!response.ok) throw new Error(body.message || "Something went wrong. Try again.");
+		return body;
+	}
+
+	async function load() {
+		if (!linkState) {
+			render({ step: "refused", heading: "This link has expired", text: "Links work for 15 minutes. Press Link Minecraft account in your Polyfrost Support DM to get a new one." });
+			return;
+		}
+		render(await api("/support/link/session?state=" + encodeURIComponent(linkState)));
+	}
+
+	let polling = false;
+	function poll() {
+		if (polling) return;
+		polling = true;
+		const timer = setInterval(async () => {
+			try {
+				const view = await api("/support/link/session?state=" + encodeURIComponent(linkState));
+				if (view.step !== "code") {
+					clearInterval(timer);
+					polling = false;
+					render(view);
+				}
+			} catch (error) {
+				showError(error.message);
+			}
+		}, 3000);
+	}
+
+	async function pressLink() {
+		render(await api("/support/link", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ state: linkState }),
+		}));
+	}
+
+	async function startMicrosoft(config) {
+		if (!config || !config.client_id) throw new Error("Microsoft sign-in isn't set up yet. Try again later.");
+		const pending = { state: randomString(), verifier: randomString(), linkState, redirectUri: config.redirect_uri, clientId: config.client_id };
+		sessionStorage.setItem(PENDING_KEY, JSON.stringify(pending));
+		const url = new URL("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize");
+		url.search = new URLSearchParams({
+			client_id: config.client_id,
+			response_type: "code",
+			response_mode: "query",
+			redirect_uri: config.redirect_uri,
+			scope: "XboxLive.signin",
+			state: pending.state,
+			code_challenge: await challenge(pending.verifier),
+			code_challenge_method: "S256",
+			prompt: "select_account",
+		}).toString();
+		location.assign(url);
+	}
+
+	const XBOX_ERRORS = {
+		2148916227: "That Xbox account is banned.",
+		2148916233: "That Microsoft account has no Xbox profile. Sign in at minecraft.net once to create one.",
+		2148916235: "Xbox Live isn't available in your country.",
+		2148916236: "That account needs adult verification on the Xbox site.",
+		2148916237: "That account needs adult verification on the Xbox site.",
+		2148916238: "That's a child account. An adult has to add it to a Microsoft family first.",
+	};
+
+	async function xbox(url, body) {
+		const response = await fetch(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Accept: "application/json" },
+			body: JSON.stringify(body),
+		});
+		const json = await response.json().catch(() => ({}));
+		if (!response.ok) throw new Error(XBOX_ERRORS[json.XErr] || "Xbox Live refused that account.");
+		return json;
+	}
+
+	async function finishMicrosoft() {
+		const raw = sessionStorage.getItem(PENDING_KEY);
+		sessionStorage.removeItem(PENDING_KEY);
+		history.replaceState(null, "", "/support/link/microsoft");
+		if (!raw) throw new Error("Microsoft sign-in took too long. Open the link again.");
+		const pending = JSON.parse(raw);
+		linkState = pending.linkState;
+		history.replaceState(null, "", "/support/link?state=" + encodeURIComponent(linkState));
+		if (params.get("state") !== pending.state) throw new Error("Microsoft sign-in didn't match. Try again.");
+		if (params.get("error")) throw new Error(params.get("error_description") || "Microsoft sign-in was cancelled.");
+		const tokenResponse = await fetch("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", {
+			method: "POST",
+			body: new URLSearchParams({
+				client_id: pending.clientId,
+				grant_type: "authorization_code",
+				code: params.get("code"),
+				redirect_uri: pending.redirectUri,
+				code_verifier: pending.verifier,
+			}),
+		});
+		const microsoft = await tokenResponse.json();
+		if (!tokenResponse.ok) throw new Error(microsoft.error_description || "Microsoft sign-in didn't work. Try again.");
+		const xbl = await xbox("https://user.auth.xboxlive.com/user/authenticate", {
+			Properties: { AuthMethod: "RPS", SiteName: "user.auth.xboxlive.com", RpsTicket: "d=" + microsoft.access_token },
+			RelyingParty: "http://auth.xboxlive.com",
+			TokenType: "JWT",
+		});
+		const xsts = await xbox("https://xsts.auth.xboxlive.com/xsts/authorize", {
+			Properties: { SandboxId: "RETAIL", UserTokens: [xbl.Token] },
+			RelyingParty: "rp://api.minecraftservices.com/",
+			TokenType: "JWT",
+		});
+		render(await api("/support/link/minecraft", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ state: linkState, user_hash: xsts.DisplayClaims.xui[0].uhs, xsts_token: xsts.Token }),
+		}));
+	}
+
+	const microsoftReturn = location.pathname.endsWith("/microsoft") && (params.has("code") || params.has("error"));
+	(microsoftReturn ? finishMicrosoft().catch(async (error) => {
+		await load().catch(() => {});
+		showError(error.message);
+	}) : load()).catch((error) => {
+		$("heading").textContent = "Something went wrong";
+		showError(error.message);
+	});
+})();
+</script>
+</body>
+</html>

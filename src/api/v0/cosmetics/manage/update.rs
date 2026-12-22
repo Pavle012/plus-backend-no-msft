@@ -10,8 +10,14 @@ use sea_orm::{
 };
 use serde::Deserialize;
 
+use entities::sea_orm_active_enums::LinkProvider;
+
 use crate::{
-	api::{ApiState, permissions::{Require, perm}},
+	api::{
+		ApiState,
+		permissions::{Require, perm},
+		v0::cosmetics::grant::backfill_link_unlocks,
+	},
 	paynow::{PayNowError, catalog, models::UpsertProduct},
 	store::{
 		product_settings::Key,
@@ -72,6 +78,10 @@ struct UpdateRequest {
 	/// The cosmetic's list price in USD major units. Sales and coupons are run
 	/// from `/v1/admin/discounts`, not from here.
 	new_price: Option<f32>,
+	/// When present, sets (or clears with null) the account link that unlocks
+	/// every variant for free. Setting it grants it to everyone already linked.
+	#[serde(default, deserialize_with = "serde_with::rust::double_option::deserialize")]
+	unlock_link: Option<Option<LinkProvider>>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -83,8 +93,10 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 first when the cosmetic was uploaded without a price. Discounts are \
 			 not set here: run a sale or a coupon from `/v1/admin/discounts`. \
 			 For a grouped cosmetic, name/enabled apply to \
-			 the group and price changes propagate to every variant. Admin \
-			 password required.",
+			 the group and price changes propagate to every variant. \
+			 `unlock_link` makes it free to anyone who links that account, \
+			 granted to already linked players right away. Admin password \
+			 required.",
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::NO_CONTENT.as_u16() }, (), _>(|res| {
@@ -246,6 +258,10 @@ async fn endpoint(
 			active.description = Set(description.clone());
 			changed = true;
 		}
+		if let Some(unlock_link) = body.unlock_link {
+			active.unlock_link = Set(unlock_link);
+			changed = true;
+		}
 		if let Some(price) = &price_update {
 			active.store_product_id = Set(Some(price.store_product_id.clone()));
 			active.base_price = Set(Some(price.base_price));
@@ -317,6 +333,17 @@ async fn endpoint(
 			&[body.cosmetic_id],
 		)
 		.await;
+	}
+
+	// Last, so a failure here can't skip the PayNow sync. Enabling counts too:
+	// disabled cosmetics are left out of the grant.
+	let unlock_link = match body.unlock_link {
+		Some(unlock_link) => unlock_link,
+		None if body.enabled == Some(true) => cosmetic.unlock_link,
+		None => None,
+	};
+	if let Some(provider) = unlock_link {
+		backfill_link_unlocks(&state, provider).await?;
 	}
 
 	Ok(StatusCode::NO_CONTENT)

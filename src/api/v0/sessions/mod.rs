@@ -6,8 +6,13 @@ pub(in crate::api) use invites::{SessionInvite, invite_to_session};
 use aide::{OperationIo, axum::ApiRouter};
 use axum::{http::StatusCode, response::IntoResponse};
 use chrono::Duration;
-use entities::sea_orm_active_enums::SessionInviteStatus;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use entities::{game_sessions, prelude::*, sea_orm_active_enums::SessionInviteStatus, user};
+use sea_orm::{
+	ColumnTrait, EntityTrait, QueryFilter,
+	prelude::DateTimeWithTimeZone,
+	sea_query::{Expr, Query},
+};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::api::ApiState;
@@ -28,7 +33,7 @@ pub enum SessionError {
 	PlayerMissing,
 	#[error("You cannot perform this action on yourself")]
 	SelfTarget,
-	#[error("That player is blocked, or has blocked you")]
+	#[error("Couldn't send an invite.")]
 	Blocked,
 	#[error(
 		"Multiplayer session invites may only be sent to friends, per the \
@@ -106,49 +111,51 @@ async fn expire_sessions_of_host(
 	state: &ApiState,
 	host: uuid::Uuid,
 ) -> Result<(), SessionError> {
-	use entities::{game_sessions, prelude::*};
-	use sea_orm::{prelude::DateTimeWithTimeZone, sea_query::Expr};
-
-	let host = find_user_by_uuid(state, host).await?;
 	let now = chrono::Utc::now();
 
-	let sessions = GameSessions::find()
-		.filter(game_sessions::Column::HostId.eq(host.id))
-		.filter(game_sessions::Column::ExpiresAt.gt(now))
-		.all(&state.database)
-		.await?;
-	if sessions.is_empty() {
-		return Ok(());
-	}
-
-	let ids = sessions
-		.iter()
-		.map(|session| session.id)
-		.collect::<Vec<_>>();
-
-	GameSessions::update_many()
+	// One statement, as every disconnect runs it and few players ever host.
+	let ids = GameSessions::update_many()
 		.col_expr(
 			game_sessions::Column::ExpiresAt,
 			Expr::value(DateTimeWithTimeZone::from(now)),
 		)
-		.filter(game_sessions::Column::Id.is_in(ids.clone()))
-		.exec(&state.database)
-		.await?;
+		.filter(
+			game_sessions::Column::HostId.in_subquery(
+				Query::select()
+					.column(user::Column::Id)
+					.from(user::Entity)
+					.and_where(user::Column::MinecraftUuid.eq(host))
+					.to_owned(),
+			),
+		)
+		.filter(game_sessions::Column::ExpiresAt.gt(now))
+		.exec_with_returning(&state.database)
+		.await?
+		.into_iter()
+		.map(|session| session.id)
+		.collect::<Vec<_>>();
+	if ids.is_empty() {
+		return Ok(());
+	}
 
 	for id in &ids {
 		crate::api::v1::party::cancel_hosted_joins_for_session(state, *id).await;
 	}
 
+	let sessions = ids.len();
 	let expired = invites::expire_invites_for_sessions(state, ids).await?;
 	info!(
-		host = %host.minecraft_uuid,
-		sessions = sessions.len(),
+		%host,
+		sessions,
 		invites = expired,
 		"Expired hosted sessions after their host disconnected"
 	);
 
 	Ok(())
 }
+
+/// When everyone leaves at once, these queue here and not on the pool.
+static EXPIRIES: Semaphore = Semaphore::const_new(4);
 
 pub(in crate::api) fn expire_sessions_after_grace(state: &ApiState, host: uuid::Uuid) {
 	let state = state.clone();
@@ -166,6 +173,7 @@ pub(in crate::api) fn expire_sessions_after_grace(state: &ApiState, host: uuid::
 			return;
 		}
 
+		let _permit = EXPIRIES.acquire().await;
 		if let Err(error) = expire_sessions_of_host(&state, host).await {
 			warn!("Unable to expire hosted sessions for {host}: {error}");
 		}

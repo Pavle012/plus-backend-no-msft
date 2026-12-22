@@ -12,10 +12,10 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use entities::{
-	cosmetic, ownership_grant,
+	cosmetic, linked_account, ownership_grant,
 	prelude::*,
 	sea_orm_active_enums::{
-		CosmeticType, OwnershipEventKind, TransactionProvider, TransactionStatus,
+		CosmeticType, LinkProvider, OwnershipEventKind, TransactionProvider, TransactionStatus,
 	},
 	transaction, user,
 };
@@ -331,6 +331,42 @@ pub(in crate::api) fn split_emotes<'a>(cosmetics: impl Iterator<Item = &'a cosme
 	)
 }
 
+/// Tells each player's clients about the cosmetics they were just given,
+/// keyed by player id. Runs after the grants are committed, so a failure is
+/// only logged.
+pub(in crate::api) async fn notify_given(state: &ApiState, given: &HashMap<i32, Vec<i32>>) {
+	if let Err(error) = try_notify_given(state, given).await {
+		tracing::warn!(%error, "could not notify players of given cosmetics");
+	}
+}
+
+async fn try_notify_given(
+	state: &ApiState,
+	given: &HashMap<i32, Vec<i32>>,
+) -> Result<(), DbErr> {
+	if given.is_empty() {
+		return Ok(());
+	}
+	let ids: HashSet<i32> = given.values().flatten().copied().collect();
+	let cosmetics: HashMap<i32, cosmetic::Model> = Cosmetic::find()
+		.filter(cosmetic::Column::Id.is_in(ids))
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|cosmetic| (cosmetic.id, cosmetic))
+		.collect();
+	for player in User::find()
+		.filter(user::Column::Id.is_in(given.keys().copied()))
+		.all(&state.database)
+		.await?
+	{
+		let (cosmetic_ids, emote_ids) =
+			split_emotes(given[&player.id].iter().filter_map(|id| cosmetics.get(id)));
+		notify(state, player.minecraft_uuid, &cosmetic_ids, &emote_ids, false).await;
+	}
+	Ok(())
+}
+
 pub(in crate::api) async fn notify(
 	state: &ApiState,
 	player: Uuid,
@@ -347,4 +383,94 @@ pub(in crate::api) async fn notify(
 		}
 	})
 	.await;
+}
+
+/// Grants every enabled cosmetic unlocked by linking `provider` to every
+/// player who has linked it.
+pub(in crate::api) async fn backfill_link_unlocks(
+	state: &ApiState,
+	provider: LinkProvider,
+) -> Result<(), DbErr> {
+	let linked: Vec<i32> = LinkedAccount::find()
+		.filter(linked_account::Column::Provider.eq(provider))
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|link| link.user_id)
+		.collect();
+	// Chunks keep each transaction's player locks short and its binds under
+	// PostgreSQL's limit.
+	for chunk in linked.chunks(1000) {
+		grant_link_unlocks(state, provider, chunk).await?;
+	}
+	Ok(())
+}
+
+/// Grants every enabled cosmetic unlocked by linking `provider` to those of
+/// `player_ids` that don't hold a link grant for it yet, then tells their
+/// clients. A purchase doesn't count, so a later refund keeps the item.
+pub(in crate::api) async fn grant_link_unlocks(
+	state: &ApiState,
+	provider: LinkProvider,
+	player_ids: &[i32],
+) -> Result<(), DbErr> {
+	if player_ids.is_empty() {
+		return Ok(());
+	}
+	let txn = state.database.begin().await?;
+	let cosmetics = Cosmetic::find()
+		.filter(cosmetic::Column::UnlockLink.eq(provider))
+		.filter(cosmetic::Column::Enabled.eq(true))
+		.filter(super::in_enabled_group())
+		.all(&txn)
+		.await?;
+	if cosmetics.is_empty() {
+		return Ok(());
+	}
+	let ids: Vec<i32> = cosmetics.iter().map(|cosmetic| cosmetic.id).collect();
+
+	ownership::lock_players(&txn, player_ids.iter().copied()).await?;
+	let owned: HashSet<(i32, i32)> = OwnershipGrant::find()
+		.filter(ownership_grant::Column::PlayerId.is_in(player_ids.iter().copied()))
+		.filter(ownership_grant::Column::CosmeticId.is_in(ids.clone()))
+		.filter(ownership_grant::Column::Provider.eq(TransactionProvider::AccountLink))
+		.filter(ownership_grant::Column::Active.eq(true))
+		.all(&txn)
+		.await?
+		.into_iter()
+		.map(|row| (row.player_id, row.cosmetic_id))
+		.collect();
+	let uuids: HashMap<i32, Uuid> = User::find()
+		.filter(user::Column::Id.is_in(player_ids.iter().copied()))
+		.all(&txn)
+		.await?
+		.into_iter()
+		.map(|player| (player.id, player.minecraft_uuid))
+		.collect();
+
+	let mut granted = Vec::new();
+	for &player_id in player_ids {
+		let missing: Vec<&cosmetic::Model> =
+			cosmetics.iter().filter(|cosmetic| !owned.contains(&(player_id, cosmetic.id))).collect();
+		let Some(&uuid) = uuids.get(&player_id) else { continue };
+		if missing.is_empty() {
+			continue;
+		}
+		let missing_ids: Vec<i32> = missing.iter().map(|cosmetic| cosmetic.id).collect();
+		record_grant(
+			&txn,
+			player_id,
+			&missing_ids,
+			TransactionProvider::AccountLink,
+			json!({ "reason": "account_link", "provider": provider }),
+		)
+		.await?;
+		granted.push((uuid, split_emotes(missing.into_iter())));
+	}
+	txn.commit().await?;
+
+	for (uuid, (cosmetic_ids, emote_ids)) in granted {
+		notify(state, uuid, &cosmetic_ids, &emote_ids, false).await;
+	}
+	Ok(())
 }

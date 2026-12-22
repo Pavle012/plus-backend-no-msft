@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+	collections::{HashMap, HashSet},
+	sync::Arc,
+};
 
 use aide::{
 	OperationIo,
@@ -12,11 +15,13 @@ use axum::{
 	response::IntoResponse,
 };
 use entities::{
-	cosmetic, cosmetic_group, player_equipped_cosmetic,
-	prelude::*, sea_orm_active_enums::BodySlot, user,
+	cosmetic, player_equipped_cosmetic, prelude::*, user,
 };
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+	ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, Select,
+	sea_query::{Expr, Query as SubQuery, extension::postgres::PgFunc},
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -25,13 +30,11 @@ use crate::api::{
 	state::PlayerRuntimeState,
 	v0::{
 		account::OptionalAuthenticationExtractor,
-		cosmetics::{CosmeticInfo, group_cosmetics, load_assets, load_groups, may_wear},
+		cosmetics::{Catalog, CosmeticInfo, Groups, group_cosmetics, may_wear},
 	},
 };
 
 const MAX_IDS: usize = 100;
-
-type Groups = HashMap<i32, (cosmetic_group::Model, Vec<BodySlot>)>;
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum ResponseError {
@@ -43,6 +46,8 @@ pub enum ResponseError {
 	Malformed,
 	#[error("Unable to fetch cosmetic data from database: {0}")]
 	DatabaseFetch(#[from] DbErr),
+	#[error("Unable to fetch the cosmetic catalog from database: {0}")]
+	Catalog(#[from] Arc<DbErr>),
 	#[error("Unable to read assets from object storage: {0}")]
 	S3(#[from] s3::error::S3Error),
 }
@@ -54,7 +59,9 @@ impl IntoResponse for ResponseError {
 				Self::NoIds | Self::TooManyIds | Self::Malformed => {
 					StatusCode::BAD_REQUEST
 				}
-				Self::DatabaseFetch(_) | Self::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::DatabaseFetch(_) | Self::Catalog(_) | Self::S3(_) => {
+					StatusCode::INTERNAL_SERVER_ERROR
+				}
 			},
 			self,
 		)
@@ -114,45 +121,31 @@ async fn endpoint(
 ) -> Result<Json<Response>, ResponseError> {
 	let ids = parse_ids(&query.ids)?;
 
-	let found = Cosmetic::find()
-		.filter(cosmetic::Column::Id.is_in(ids))
-		.find_with_related(CosmeticAllowedSlot)
-		.all(&state.database)
-		.await?;
-	let groups = load_groups(&state.database).await?;
+	let catalog = Catalog::of(&state).await?;
+	let groups = &catalog.groups;
+	let found = catalog
+		.rows(&ids)
+		.into_iter()
+		.map(|(cosmetic, asset, cover, slots)| (cosmetic, (asset, cover, slots)))
+		.collect::<Vec<_>>();
 
-	let hidden = hidden_ids(&found, &groups);
+	let hidden = hidden_ids(&found, groups);
 	let shared = if hidden.is_empty() {
 		HashSet::new()
 	} else {
 		shared_hidden(&state, authenticated, &hidden).await?
 	};
 
-	let found = visible_rows(found, &groups, &shared);
-	if found.is_empty() {
-		return Ok(Json(Response::default()));
-	}
-
-	let assets = load_assets(&state.database, found.iter().map(|(c, _)| c)).await?;
-	let rows = found
+	let rows = visible_rows(found, groups, &shared)
 		.into_iter()
-		.map(|(cosmetic, allowed)| {
-			let asset = cosmetic.asset_id.and_then(|id| assets.get(&id).cloned());
-			let cover_asset = cosmetic
-				.cover_asset_id
-				.and_then(|id| assets.get(&id).cloned());
-			let allowed_slots = allowed.into_iter().map(|s| s.slot).collect();
-			(cosmetic, asset, cover_asset, allowed_slots)
-		})
+		.map(|(cosmetic, (asset, cover, slots))| (cosmetic, asset, cover, slots))
 		.collect();
-
 	let cosmetics = group_cosmetics(
 		rows,
 		groups,
 		state.asset_cache.clone(),
 		state.s3_bucket.clone(),
 		&state.s3_public_url,
-		false,
 	)
 	.await?;
 
@@ -213,7 +206,7 @@ fn visible_rows<T>(
 }
 
 fn worn_live(
-	runtime: &HashMap<Uuid, PlayerRuntimeState>,
+	runtime: &HashMap<Uuid, Box<PlayerRuntimeState>>,
 	hidden: &[i32],
 ) -> HashSet<i32> {
 	runtime
@@ -224,6 +217,25 @@ fn worn_live(
 		.collect()
 }
 
+fn worn_among(ids: Vec<i32>) -> Select<Cosmetic> {
+	let worn = SubQuery::select()
+		.expr(Expr::val(1))
+		.from(player_equipped_cosmetic::Entity)
+		.and_where(
+			Expr::col((
+				player_equipped_cosmetic::Entity,
+				player_equipped_cosmetic::Column::CosmeticId,
+			))
+			.equals((cosmetic::Entity, cosmetic::Column::Id)),
+		)
+		.to_owned();
+	Cosmetic::find()
+		.select_only()
+		.column(cosmetic::Column::Id)
+		.filter(cosmetic::Column::Id.into_expr().eq(PgFunc::any(ids)))
+		.filter(Expr::exists(worn))
+}
+
 async fn shared_hidden(
 	state: &ApiState,
 	authenticated: Option<Uuid>,
@@ -231,19 +243,10 @@ async fn shared_hidden(
 ) -> Result<HashSet<i32>, DbErr> {
 	let mut shared = worn_live(&*state.realtime.player_runtime.read().await, hidden);
 
-	for &id in hidden {
-		if shared.contains(&id) {
-			continue;
-		}
-		let worn = PlayerEquippedCosmetic::find()
-			.select_only()
-			.column(player_equipped_cosmetic::Column::CosmeticId)
-			.filter(player_equipped_cosmetic::Column::CosmeticId.eq(id))
-			.limit(1)
-			.into_tuple::<i32>()
-			.one(&state.database)
-			.await?;
-		shared.extend(worn);
+	let unseen =
+		hidden.iter().copied().filter(|id| !shared.contains(id)).collect::<Vec<_>>();
+	if !unseen.is_empty() {
+		shared.extend(worn_among(unseen).into_tuple::<i32>().all(&state.database).await?);
 	}
 
 	if let Some(uuid) = authenticated
@@ -257,7 +260,7 @@ async fn shared_hidden(
 				.select_only()
 				.column(cosmetic::Column::Id)
 				.filter(may_wear(player.id))
-				.filter(cosmetic::Column::Id.is_in(hidden.to_vec()))
+				.filter(cosmetic::Column::Id.into_expr().eq(PgFunc::any(hidden.to_vec())))
 				.into_tuple::<i32>()
 				.all(&state.database)
 				.await?,
@@ -324,7 +327,7 @@ mod tests {
 		let groups = groups();
 		let wearing = |ids: &[i32]| {
 			let equipped = ids.iter().zip([BodySlot::Cape, BodySlot::Hat]).map(|(id, slot)| (slot, *id)).collect();
-			HashMap::from([(Uuid::new_v4(), PlayerRuntimeState { equipped, ..Default::default() })])
+			HashMap::from([(Uuid::new_v4(), Box::new(PlayerRuntimeState { equipped, ..Default::default() }))])
 		};
 		let found = || vec![cosmetic(10, true, None), cosmetic(11, true, Some(1)), cosmetic(20, false, None), cosmetic(21, true, Some(2))];
 

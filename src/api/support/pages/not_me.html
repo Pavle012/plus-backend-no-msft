@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Unlink accounts · Polyfrost Support</title>
+<style>
+:root {
+	--bg: #f4f6fa;
+	--card: #ffffff;
+	--text: #141821;
+	--muted: #5b6475;
+	--accent: #1f6feb;
+	--accent-text: #ffffff;
+	--border: #dde2ec;
+	--danger: #c93c37;
+	color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #0f1218;
+		--card: #171b23;
+		--text: #e8ecf3;
+		--muted: #9aa3b5;
+		--accent: #4c8dff;
+		--accent-text: #0b0e13;
+		--border: #262c38;
+		--danger: #ff7b72;
+	}
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	min-height: 100vh;
+	display: grid;
+	place-items: center;
+	padding: 16px;
+	background: var(--bg);
+	color: var(--text);
+	font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main {
+	width: 100%;
+	max-width: 440px;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: 14px;
+	padding: 28px 24px;
+	text-align: center;
+}
+h1 { font-size: 1.25rem; margin: 0 0 8px; }
+p { color: var(--muted); margin: 0 0 20px; }
+.accounts { display: flex; justify-content: center; gap: 28px; margin: 8px 0 24px; }
+.account { display: grid; justify-items: center; gap: 6px; min-width: 0; }
+.account img { width: 64px; height: 64px; border-radius: 12px; background: var(--border); image-rendering: pixelated; }
+.account img.round { border-radius: 50%; image-rendering: auto; }
+.account span { font-weight: 600; overflow-wrap: anywhere; }
+.account small { color: var(--muted); }
+.actions { display: grid; gap: 10px; }
+button {
+	display: block;
+	width: 100%;
+	padding: 11px 16px;
+	border-radius: 10px;
+	border: 1px solid var(--border);
+	background: transparent;
+	color: var(--text);
+	font: inherit;
+	font-weight: 600;
+	cursor: pointer;
+}
+button.danger { background: var(--danger); border-color: var(--danger); color: #ffffff; }
+button:disabled { opacity: 0.6; cursor: default; }
+.error { color: var(--danger); margin-top: 16px; min-height: 1.5em; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+	<h1 id="heading">Loading…</h1>
+	<p id="text"></p>
+	<div class="accounts" id="accounts" hidden>
+		<div class="account">
+			<img class="round" id="discord-avatar" alt="">
+			<span id="discord-name"></span>
+			<small>Discord</small>
+		</div>
+		<div class="account">
+			<img id="minecraft-head" alt="">
+			<span id="minecraft-name"></span>
+			<small>Minecraft</small>
+		</div>
+	</div>
+	<div class="actions" id="actions" hidden>
+		<button type="button" class="danger" id="unlink">Unlink</button>
+		<button type="button" id="keep">Keep them linked</button>
+	</div>
+	<div class="error" id="error" role="alert"></div>
+</main>
+<script>
+(() => {
+	const $ = (id) => document.getElementById(id);
+	const token = new URLSearchParams(location.search).get("t") || "";
+	history.replaceState(null, "", "/support/link/not-me");
+
+	function finish(heading, text) {
+		$("heading").textContent = heading;
+		$("text").textContent = text;
+		$("accounts").hidden = true;
+		$("actions").hidden = true;
+	}
+
+	function expired() {
+		finish("This link has expired", "It was already used, or these accounts aren't linked anymore.");
+	}
+
+	async function load() {
+		if (!token) return expired();
+		const response = await fetch("/support/link/not-me/info?t=" + encodeURIComponent(token));
+		if (response.status === 410 || response.status === 400) return expired();
+		const info = await response.json().catch(() => ({}));
+		if (!response.ok) throw new Error(info.message || "Something went wrong. Try again.");
+		$("heading").textContent = "Unlink these accounts?";
+		$("text").textContent = "Discord @" + info.discord_name + " is linked to Minecraft account " + info.minecraft_name + ".";
+		$("discord-name").textContent = "@" + info.discord_name;
+		$("discord-avatar").src = info.discord_avatar || "https://cdn.discordapp.com/embed/avatars/0.png";
+		$("minecraft-name").textContent = info.minecraft_name;
+		$("minecraft-head").src = "https://mc-heads.net/avatar/" + info.minecraft_uuid + "/64";
+		$("accounts").hidden = false;
+		$("actions").hidden = false;
+	}
+
+	$("unlink").addEventListener("click", async () => {
+		$("unlink").disabled = true;
+		$("keep").disabled = true;
+		$("error").textContent = "";
+		try {
+			const response = await fetch("/support/link/not-me", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ t: token }),
+			});
+			if (response.status === 410) return expired();
+			if (!response.ok) {
+				const body = await response.json().catch(() => ({}));
+				throw new Error(body.message || "Something went wrong. Try again.");
+			}
+			finish("Accounts unlinked", "We told the team, and they'll check your tickets. You can close this tab.");
+		} catch (error) {
+			$("error").textContent = error.message;
+			$("unlink").disabled = false;
+			$("keep").disabled = false;
+		}
+	});
+
+	$("keep").addEventListener("click", () => {
+		finish("Nothing changed", "Your accounts are still linked. You can close this tab.");
+	});
+
+	load().catch((error) => {
+		$("heading").textContent = "Something went wrong";
+		$("error").textContent = error.message;
+	});
+})();
+</script>
+</body>
+</html>

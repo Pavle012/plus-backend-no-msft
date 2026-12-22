@@ -14,8 +14,10 @@ use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, Set};
 use serde::Serialize;
 
+use super::list::COLLECTIONS;
 use crate::api::{
 	ApiState,
+	admin_audit,
 	permissions::{Require, perm},
 	v0::collections::{StoreAssetError, store_asset},
 };
@@ -194,6 +196,8 @@ async fn endpoint(
 	}
 	.insert(&state.database)
 	.await?;
+	COLLECTIONS.invalidate(&()).await;
+	admin_audit::note_target("collection_id", collection.id);
 
 	Ok((
 		StatusCode::CREATED,

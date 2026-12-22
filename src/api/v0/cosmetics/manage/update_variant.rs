@@ -110,8 +110,8 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Updates a single variant's label, skin model, order, and allowed body \
 			 slots without touching its siblings. Group-wide fields (name, price, \
-			 description) are set from `/update`. Re-render the cover from \
-			 `/render-cover` after changing the skin model. Requires `MANAGE_COSMETICS`.",
+			 description) are set from `/update`. Upload a new cover with \
+			 `/set-cover` after changing the skin model. Requires `MANAGE_COSMETICS`.",
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::NO_CONTENT.as_u16() }, (), _>(|res| {

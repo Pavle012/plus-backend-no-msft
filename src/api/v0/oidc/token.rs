@@ -6,8 +6,8 @@ use aide::{
 use axum::{
 	Json,
 	extract::State,
-	http::{StatusCode, header::AUTHORIZATION},
-	response::IntoResponse,
+	http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+	response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -16,7 +16,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::api::{ApiState, v0::oidc::TOKEN_TTL_SECS};
+use crate::api::{
+	ApiState,
+	oauth::{self, FormOrJson, TokenForm},
+	v0::oidc::TOKEN_TTL_SECS,
+};
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum TokenError {
@@ -49,15 +53,6 @@ impl IntoResponse for TokenError {
 	}
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TokenRequest {
-	grant_type: String,
-	code: String,
-	client_id: String,
-	redirect_uri: String,
-	code_verifier: String,
-}
-
 #[derive(Debug, Serialize, JsonSchema)]
 struct TokenResponse {
 	access_token: String,
@@ -88,7 +83,12 @@ fn token_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Redeems a code minted by /oidc/authorize (one-time use) for a \
 			 signed RS256 id_token/access_token pair, after verifying the PKCE \
-			 code_verifier.",
+			 code_verifier. Takes form or JSON fields. For MCP clients it also \
+			 takes `grant_type=refresh_token`: an MCP code or refresh token gives \
+			 an opaque access token for `/mcp` (1 hour) and a refresh token (30 \
+			 days, replaced on every use; a reused one disconnects the client). \
+			 Confidential MCP clients authenticate with HTTP Basic or \
+			 `client_secret`.",
 		)
 		.tag("oidc")
 }
@@ -103,6 +103,8 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
 		.api_route("/oidc/token", post_with(self::token, self::token_doc))
 		.api_route("/oidc/userinfo", get_with(self::userinfo, self::userinfo_doc))
+		.api_route("/oidc/register", post_with(oauth::register, oauth::register_doc))
+		.api_route("/oidc/revoke", post_with(oauth::revoke, oauth::revoke_doc))
 }
 
 fn pkce_matches(verifier: &str, challenge: &str) -> bool {
@@ -110,24 +112,41 @@ fn pkce_matches(verifier: &str, challenge: &str) -> bool {
 	URL_SAFE_NO_PAD.encode(digest) == challenge
 }
 
-#[tracing::instrument(level = "debug", skip(state, body), fields(client_id = %body.client_id))]
+#[tracing::instrument(level = "debug", skip_all)]
 async fn token(
 	State(state): State<ApiState>,
-	Json(body): Json<TokenRequest>,
-) -> Result<Json<TokenResponse>, TokenError> {
-	if body.grant_type != "authorization_code" {
+	headers: HeaderMap,
+	FormOrJson(body): FormOrJson<TokenForm>,
+) -> Response {
+	match oauth::grant_tokens(&state, &headers, &body).await {
+		Ok(Some(response)) => response,
+		Ok(None) => eos_token(&state, body).await.into_response(),
+		Err(error) => error.into_response(),
+	}
+}
+
+async fn eos_token(state: &ApiState, body: TokenForm) -> Result<Json<TokenResponse>, TokenError> {
+	if body.grant_type.as_deref() != Some("authorization_code") {
 		return Err(TokenError::UnsupportedGrant);
 	}
 
-	let Some(authorization) = state.oidc_codes.redeem(&body.code).await else {
+	let Some(authorization) = state
+		.oidc_codes
+		.redeem(body.code.as_deref().unwrap_or_default())
+		.await
+	else {
 		return Err(TokenError::InvalidCode);
 	};
 
-	if authorization.client_id != body.client_id || authorization.redirect_uri != body.redirect_uri
+	if body.client_id.as_deref() != Some(authorization.client_id.as_str())
+		|| body.redirect_uri.as_deref() != Some(authorization.redirect_uri.as_str())
 	{
 		return Err(TokenError::Mismatch);
 	}
-	if !pkce_matches(&body.code_verifier, &authorization.code_challenge) {
+	if !pkce_matches(
+		body.code_verifier.as_deref().unwrap_or_default(),
+		&authorization.code_challenge,
+	) {
 		return Err(TokenError::PkceFailed);
 	}
 

@@ -14,7 +14,6 @@ pub(super) mod players;
 pub(super) mod sessions;
 pub(super) mod social;
 mod special_chat;
-pub(super) mod support;
 mod tags;
 mod transactions;
 pub(super) mod websocket;
@@ -43,6 +42,5 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(sessions::setup_router().await)
 		.merge(social::setup_router().await)
 		.merge(special_chat::setup_router().await)
-		.merge(support::router())
 		.merge(websocket::setup_router().await)
 }

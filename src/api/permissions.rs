@@ -12,6 +12,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Que
 
 use crate::api::{
 	ApiState,
+	admin_audit::{self, Actor, Via},
 	api_tokens::{OPENAPI_SECURITY_NAME, TOKEN_HEADER},
 	rate_limit::{ClientAddress, address_key},
 	v0::account::{AuthenticatedPlayer, TokenAccess, has_player_credential},
@@ -50,6 +51,16 @@ pub(crate) mod perm {
 	/// Wearing any cosmetic, hidden ones included, without owning it. Never implied by
 	/// `ADMINISTRATOR`.
 	pub(crate) const EQUIP_ANY_COSMETIC: u64 = 1 << 16;
+	pub(crate) const VIEW_SUPPORT: u64 = 1 << 17;
+	pub(crate) const MANAGE_SUPPORT: u64 = 1 << 18;
+	pub(crate) const MANAGE_SUPPORT_RULES: u64 = 1 << 19;
+	pub(crate) const ASSIGN_SUPPORT: u64 = 1 << 20;
+	pub(crate) const SUPPORT_DEV: u64 = 1 << 21;
+	pub(crate) const SUPPORT_AGENT: u64 = 1 << 22;
+	pub(crate) const MODERATE_CHAT: u64 = 1 << 23;
+	pub(crate) const VIEW_REPORTS: u64 = 1 << 24;
+	pub(crate) const VIEW_ISSUES: u64 = 1 << 25;
+	pub(crate) const MANAGE_ISSUES: u64 = 1 << 26;
 
 	/// Everything that works from the catalogue, which may therefore read it.
 	pub(crate) const CATALOG_READERS: u64 = MANAGE_STORE
@@ -220,11 +231,12 @@ fn denied(caller: &Caller) -> Response {
 
 /// Who is calling and every flag they hold. `required` only decides whether
 /// an API token may be used at all.
-async fn authenticate(
+pub(in crate::api) async fn authenticate(
 	parts: &mut Parts,
 	state: &ApiState,
 	required: u64,
 ) -> Result<(Caller, u64), Response> {
+	admin_audit::note_gated();
 	// A key only counts when no player credential is sent, so a service
 	// that forwards a player's token alongside its own acts as the player.
 	if !has_player_credential(parts)
@@ -263,6 +275,7 @@ async fn key_caller(
 	let Some(resolved) = state.api_tokens.resolve(key, address_key(ip)).await else {
 		return Err((StatusCode::UNAUTHORIZED, "Invalid or revoked API token").into_response());
 	};
+	admin_audit::note_actor(Actor::Token(resolved.id), Via::Api);
 	if required & KEY_FORBIDDEN != 0 {
 		return Err(forbidden("API token does not have permission"));
 	}
@@ -289,6 +302,7 @@ impl<const P: u64> OperationInput for RequirePlayer<P> {
 		operation: &mut aide::openapi::Operation,
 	) {
 		Require::<P>::operation_input(ctx, operation);
+		operation.extensions.insert("x-player-only".into(), true.into());
 	}
 }
 

@@ -35,7 +35,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	api::{ApiState, permissions::{Require, perm}},
+	api::{ApiState, admin_audit, permissions::{Require, perm}},
 	store::{
 		pricing::{Targets, normalise_code},
 		storefront,
@@ -346,8 +346,8 @@ fn remove_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Delete a sale or coupon")
 		.description(
 			"Deletes a discount and its targets. The redemption trail goes with \
-			 it, so prefer disabling one that has already been used. Admin \
-			 password required.",
+			 it, so prefer disabling one that has already been used. Requires \
+			 `MANAGE_DISCOUNTS`.",
 		)
 		.tag("discounts")
 }
@@ -515,6 +515,7 @@ async fn create(
 	let txn = state.database.begin().await?;
 	let model = insert(&txn, &body, code).await?;
 	txn.commit().await?;
+	admin_audit::note_target("discount_id", model.id);
 
 	let model = mirror(&state, None, model).await?;
 	Ok(Json(view(model, body.targets)))

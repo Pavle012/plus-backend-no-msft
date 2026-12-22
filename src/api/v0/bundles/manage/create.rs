@@ -16,7 +16,7 @@ use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use uuid::Uuid;
 
 use crate::{
-	api::{ApiState, permissions::{Require, perm}, v0::bundles::BundleInfo},
+	api::{ApiState, admin_audit, permissions::{Require, perm}, v0::bundles::BundleInfo},
 	paynow::{PayNowError, catalog},
 	store::{
 		product_settings::Key,
@@ -115,9 +115,10 @@ struct BundleUploadRequest {
 	collection: Option<i32>,
 	/// The price in USD major units (e.g. `9.99`). Required to create the Stripe
 	/// product and price.
-	base_price: Option<f32>,
+	base_price: f32,
 	/// The ids of the cosmetics (and emotes) this bundle contains (repeat the
 	/// field for multiple).
+	#[schemars(default)]
 	cosmetic_id: Vec<i32>,
 }
 
@@ -262,6 +263,7 @@ async fn endpoint(
 	}
 	.insert(&state.database)
 	.await?;
+	admin_audit::note_target("bundle_id", bundle.id);
 
 	let product_id = state
 		.paynow

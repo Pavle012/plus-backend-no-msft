@@ -11,8 +11,11 @@ use serde::Serialize;
 
 use crate::api::{
 	ApiState,
+	message_privacy::seal,
+	v0::account::Impersonated,
 	v0::groups::{
 		ChatPlayer, GroupError, find_user_by_uuid, special_chat_cooldown_target, special_chat_cooldown_until,
+		unread::push_for_group,
 	},
 	v0::social::is_blocked_either_way,
 	v0::websocket::{send_to_owner, structs::ClientBoundPacket},
@@ -63,6 +66,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 async fn get_or_create_special_chat_group(
 	state: &ApiState,
 	player: &entities::user::Model,
+	look_only: bool,
 ) -> Result<Option<(bool, entities::groups::Model, Vec<entities::user::Model>)>, SpecialChatError>
 {
 	use entities::{
@@ -131,12 +135,13 @@ async fn get_or_create_special_chat_group(
 				.collect::<Vec<_>>();
 
 			for target in &targets {
-				if !existing_member_ids.contains(&target.id) {
+				if !look_only && !existing_member_ids.contains(&target.id) {
 					GroupMembers::insert(group_members::ActiveModel {
 						group_id: Set(*group_id),
 						user_id: Set(target.id),
 						role: Set(GroupMemberRole::Member),
 						joined_at: ActiveValue::NotSet,
+						..Default::default()
 					})
 					.exec_without_returning(&txn)
 					.await
@@ -164,7 +169,7 @@ async fn get_or_create_special_chat_group(
 		.await
 		.map_err(GroupError::from)?;
 
-	if pending_target || converted.is_some() {
+	if look_only || pending_target || converted.is_some() {
 		txn.rollback().await.map_err(GroupError::from)?;
 		return Ok(None);
 	}
@@ -186,6 +191,7 @@ async fn get_or_create_special_chat_group(
 			user_id: Set(member_id),
 			role: Set(GroupMemberRole::Member),
 			joined_at: ActiveValue::NotSet,
+			..Default::default()
 		})
 		.exec_without_returning(&txn)
 		.await
@@ -201,6 +207,7 @@ async fn get_or_create_special_chat_group(
 async fn status(
 	State(state): State<ApiState>,
 	ChatPlayer { player, .. }: ChatPlayer,
+	Impersonated(impersonation): Impersonated,
 ) -> Result<Json<SpecialChatStatus>, SpecialChatError> {
 	use entities::{group_messages, prelude::*};
 
@@ -214,7 +221,7 @@ async fn status(
 		}));
 	}
 
-	let Some((created, group, targets)) = get_or_create_special_chat_group(&state, &player).await?
+	let Some((created, group, targets)) = get_or_create_special_chat_group(&state, &player, impersonation.is_some()).await?
 	else {
 		return Ok(Json(SpecialChatStatus { group_id: None, cooldown_until: None, is_special_chat_target }));
 	};
@@ -225,7 +232,7 @@ async fn status(
 		let message = GroupMessages::insert(group_messages::ActiveModel {
 			group_id: Set(group.id),
 			sender_id: Set(sender.id),
-			content: Set(opening_message.to_string()),
+			content: Set(seal(&state, opening_message)),
 			sent_at: ActiveValue::NotSet,
 			edited_at: Set(None),
 			deleted_at: Set(None),
@@ -235,14 +242,19 @@ async fn status(
 		.exec_with_returning(&state.database)
 		.await
 		.map_err(GroupError::from)?;
+		push_for_group(&state, group.id);
 
-		send_to_owner(&state, player.minecraft_uuid, || ClientBoundPacket::GroupMessageReceived {
-			group_id: group.id,
-			message_id: message.id,
-			sender: sender.minecraft_uuid,
-			content: message.content.clone(),
-			session_invite_id: None,
-			session_invite_status: None,
+		send_to_owner(&state, player.minecraft_uuid, || {
+			ClientBoundPacket::GroupMessageReceived {
+				group_id: group.id,
+				message_id: message.id,
+				sender: sender.minecraft_uuid,
+				content: opening_message.to_owned(),
+				sent_at: message.sent_at,
+				session_invite_id: None,
+				session_invite_status: None,
+				sent_by_staff: false,
+			}
 		})
 		.await;
 	}

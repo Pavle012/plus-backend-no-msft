@@ -76,7 +76,10 @@ fn lookup_player_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminLookupPlayer")
 		.summary("Find a signed-in player by username")
 		.description(
-			"Resolves a case-insensitive exact username to the UUID of a player 			 the backend already knows. Read only: it never asks Mojang and never 			 creates a player. When several players have held the name, the 			 newest one wins. Requires `MANAGE_COSMETICS` or `VIEW_PLAYERS`."
+			"Resolves a case-insensitive exact username to the UUID of a player \
+			 the backend already knows. Read only: it never asks Mojang and never \
+			 creates a player. When several players have held the name, the \
+			 newest one wins. Requires `MANAGE_COSMETICS` or `VIEW_PLAYERS`."
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::BAD_REQUEST.as_u16() }, String, _>(|res| {
@@ -247,11 +250,10 @@ async fn player_cosmetics(
 
 	let equipped = PlayerEquippedCosmetic::find()
 		.filter(player_equipped_cosmetic::Column::PlayerId.eq(player.id))
-		.find_also_related(Cosmetic)
 		.all(db)
 		.await?
 		.into_iter()
-		.filter_map(|(row, cosmetic)| cosmetic.map(|_| (row.slot, row.cosmetic_id)))
+		.map(|row| (row.slot, row.cosmetic_id))
 		.collect();
 
 	let discoveries = PlayerSetDiscovery::find()
@@ -279,7 +281,9 @@ async fn player_cosmetics(
 			.one(db)
 			.await?
 	);
-	let live = live_state(state.realtime.player_runtime.read().await.get(&uuid));
+	let live = live_state(
+		state.realtime.player_runtime.read().await.get(&uuid).map(Box::as_ref),
+	);
 
 	Ok(Json(PlayerCosmeticsResponse {
 		uuid,

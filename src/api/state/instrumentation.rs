@@ -1,5 +1,5 @@
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -12,6 +12,12 @@ use sea_orm::{
 };
 use tracing::warn;
 
+use crate::api::{
+	client_features::{self, FeatureCounts},
+	state::ClientFeature,
+	v0::account::ClientKind,
+};
+
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const VIEW_MAP_CAP: usize = 20_000;
 
@@ -19,6 +25,7 @@ const VIEW_MAP_CAP: usize = 20_000;
 struct Buffer {
 	views: HashMap<i32, u32>,
 	dropped: u64,
+	features: FeatureCounts,
 }
 
 /// Buffered in memory so a request never waits on an analytics write.
@@ -38,6 +45,35 @@ impl Instrumentation {
 		}
 
 		*buffer.views.entry(cosmetic_id).or_default() += 1;
+	}
+
+	pub fn record_client_features(
+		&self,
+		kind: ClientKind,
+		features: &HashSet<ClientFeature>,
+	) {
+		if let Ok(mut buffer) = self.0.lock() {
+			client_features::tally(&mut buffer.features, kind, features);
+		}
+	}
+
+	fn take_features(&self) -> FeatureCounts {
+		self.0
+			.lock()
+			.map(|mut buffer| std::mem::take(&mut buffer.features))
+			.unwrap_or_default()
+	}
+
+	/// Keeps counts that could not be written for the next flush.
+	fn restore_features(&self, counts: FeatureCounts) {
+		let Ok(mut buffer) = self.0.lock() else {
+			return;
+		};
+		for (key, (with, without)) in counts {
+			let entry = buffer.features.entry(key).or_default();
+			entry.0 += with;
+			entry.1 += without;
+		}
 	}
 
 	fn take(&self) -> Option<(HashMap<i32, u32>, u64)> {
@@ -66,6 +102,14 @@ async fn flush_loop(database: DatabaseConnection, instrumentation: Instrumentati
 
 	loop {
 		interval.tick().await;
+
+		let features = instrumentation.take_features();
+		if !features.is_empty()
+			&& let Err(error) = client_features::flush(&database, &features).await
+		{
+			warn!("Unable to flush client feature counts: {error}");
+			instrumentation.restore_features(features);
+		}
 
 		let Some((views, dropped)) = instrumentation.take() else {
 			continue;

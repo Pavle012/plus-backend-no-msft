@@ -1,6 +1,8 @@
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, HashMap},
+	sync::LazyLock,
+	time::Duration,
 };
 
 use aide::transform::TransformOperation;
@@ -10,10 +12,12 @@ use axum::{
 };
 use chrono::{Days, NaiveDate, Utc};
 use entities::{daily_playtime, player_geo, prelude::*, user};
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, EntityTrait, FromQueryResult, QueryFilter as _, QuerySelect as _,
-	QueryTrait as _, prelude::DateTimeWithTimeZone,
+	ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
+	QueryFilter as _, QuerySelect as _, QueryTrait as _,
+	prelude::DateTimeWithTimeZone,
 };
 use serde::Serialize;
 
@@ -32,7 +36,15 @@ const LAST_OFFSET: u64 = 30;
 const PLAYTIME_BUCKETS: [i64; 6] = [0, 900, 3600, 3 * 3600, 10 * 3600, 25 * 3600];
 const SESSION_BUCKETS: [i64; 6] = [0, 300, 900, 1800, 3600, 2 * 3600];
 
-#[derive(Debug, Serialize, JsonSchema)]
+static ENGAGEMENT: LazyLock<Cache<(NaiveDate, NaiveDate), EngagementResponse>> =
+	LazyLock::new(|| {
+		Cache::builder()
+			.max_capacity(64)
+			.time_to_live(Duration::from_secs(15 * 60))
+			.build()
+	});
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct EngagementResponse {
 	start: NaiveDate,
 	end: NaiveDate,
@@ -43,7 +55,7 @@ pub(super) struct EngagementResponse {
 	by_country: Vec<Bucket>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct Bucket {
 	/// Seconds for the numeric breakdowns, a country code for `by_country`.
 	from: String,
@@ -97,7 +109,7 @@ pub(super) fn engagement_doc(op: TransformOperation) -> TransformOperation {
 			 A retention figure only counts players for whom that day has passed, so \
 			 `eligible` shrinks for recent cohorts. Country is the player's last known \
 			 location. `start` and `end` bound the first-login days and default like \
-			 `/analytics/daily`.",
+			 `/analytics/daily`. Results are cached for 15 minutes.",
 		)
 		.tag("analytics")
 }
@@ -110,13 +122,27 @@ pub(super) async fn engagement_endpoint(
 ) -> Result<Json<EngagementResponse>, AnalyticsError> {
 	let today = Utc::now().date_naive();
 	let (start, end) = resolve_series_bounds(period.validate()?, today)?;
+
+	Ok(Json(
+		ENGAGEMENT
+			.try_get_with((start, end), load(&state.database, start, end, today))
+			.await?,
+	))
+}
+
+async fn load(
+	database: &DatabaseConnection,
+	start: NaiveDate,
+	end: NaiveDate,
+	today: NaiveDate,
+) -> Result<EngagementResponse, DbErr> {
 	let cohort = first_logins(Some(start_of_day(start)), Some(end_exclusive(end)));
 
 	let members = cohort
 		.clone()
 		.column(user::Column::FirstLoginAt)
 		.into_tuple::<(i32, DateTimeWithTimeZone)>()
-		.all(&state.database)
+		.all(database)
 		.await?;
 	let activity = DailyPlaytime::find()
 		.filter(daily_playtime::Column::PlayerId.in_subquery(cohort.clone().into_query()))
@@ -132,7 +158,7 @@ pub(super) async fn engagement_endpoint(
 		.column(daily_playtime::Column::TotalSeconds)
 		.column(daily_playtime::Column::SessionCount)
 		.into_model::<Activity>()
-		.all(&state.database)
+		.all(database)
 		.await?;
 	let countries: HashMap<i32, String> = PlayerGeo::find()
 		.filter(player_geo::Column::PlayerId.in_subquery(cohort.into_query()))
@@ -140,7 +166,7 @@ pub(super) async fn engagement_endpoint(
 		.column(player_geo::Column::PlayerId)
 		.column(player_geo::Column::Country)
 		.into_tuple::<(i32, String)>()
-		.all(&state.database)
+		.all(database)
 		.await?
 		.into_iter()
 		.collect();
@@ -173,7 +199,7 @@ pub(super) async fn engagement_endpoint(
 		.filter(|journey| elapsed(journey.first_day, today) >= FIRST_WEEK)
 		.collect();
 
-	Ok(Json(EngagementResponse {
+	Ok(EngagementResponse {
 		start,
 		end,
 		players: journeys.len().try_into().unwrap_or(i64::MAX),
@@ -188,7 +214,7 @@ pub(super) async fn engagement_endpoint(
 			}
 		}),
 		by_country: by_country(&journeys, today),
-	}))
+	})
 }
 
 /// Whole days between the first login's day and today, today excluded.

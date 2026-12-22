@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+	collections::{BTreeMap, HashMap},
+	sync::LazyLock,
+	time::Duration,
+};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -12,6 +16,7 @@ use entities::{
 	sea_orm_active_enums::TransactionProvider,
 	transaction, user,
 };
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, JoinType,
@@ -30,8 +35,22 @@ use crate::{
 
 /// Days after an event that retention looks at.
 const RETENTION_DAYS: u64 = 7;
+const CACHED_FOR: Duration = Duration::from_secs(5 * 60);
 
-#[derive(Debug, Serialize, JsonSchema)]
+static SUMMARIES: LazyLock<Cache<(), Vec<EventSummary>>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(1)
+		.time_to_live(CACHED_FOR)
+		.build()
+});
+static DETAILS: LazyLock<Cache<i32, EventDetail>> = LazyLock::new(|| {
+	Cache::builder()
+		.max_capacity(64)
+		.time_to_live(CACHED_FOR)
+		.build()
+});
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct EventSummary {
 	id: i32,
 	name: String,
@@ -58,7 +77,7 @@ pub(super) struct EventSummary {
 	new_players_claimed: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct SlotClaims {
 	slot: String,
 	/// Null for a slot claimed before it was removed from the event.
@@ -69,7 +88,7 @@ pub(super) struct SlotClaims {
 	last_claim_at: Option<DateTimeWithTimeZone>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct DayClaims {
 	day: NaiveDate,
 	claims: i64,
@@ -77,7 +96,7 @@ pub(super) struct DayClaims {
 	players: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct GrantedCosmetic {
 	/// Set for a grouped cosmetic; its variants count as one.
 	cosmetic_group_id: Option<i32>,
@@ -88,7 +107,7 @@ pub(super) struct GrantedCosmetic {
 	players: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct EventRetention {
 	/// The days after the event that count as coming back.
 	from: NaiveDate,
@@ -104,7 +123,7 @@ pub(super) struct EventRetention {
 	non_participant_rate: Option<f64>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct EventDetail {
 	#[serde(flatten)]
 	summary: EventSummary,
@@ -134,7 +153,8 @@ pub(super) fn events_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Get event participation")
 		.description(&format!(
 			"Every event, latest first, with its participation.\n\n\
-			 {ACTIVE_DEFINITION}\n\nRequires `VIEW_ANALYTICS`."
+			 {ACTIVE_DEFINITION}\n\nResults are cached for five minutes. \
+			 Requires `VIEW_ANALYTICS`."
 		))
 		.tag("analytics")
 }
@@ -149,8 +169,8 @@ pub(super) fn event_doc(op: TransformOperation) -> TransformOperation {
 			 so a reward a player already owned still counts. Retention compares \
 			 active players who claimed with those who did not: the share of each \
 			 that played again in the {RETENTION_DAYS} UTC days after `last_day`. \
-			 It is null until those days have all passed.\n\nRequires \
-			 `VIEW_ANALYTICS`."
+			 It is null until those days have all passed.\n\nResults are cached \
+			 for five minutes. Requires `VIEW_ANALYTICS`."
 		))
 		.tag("analytics")
 }
@@ -160,17 +180,25 @@ pub(super) async fn events_endpoint(
 	State(state): State<ApiState>,
 	_auth: PrivateAnalyticsAuth,
 ) -> Result<Json<Vec<EventSummary>>, AnalyticsError> {
+	Ok(Json(
+		SUMMARIES
+			.try_get_with((), load_summaries(&state.database))
+			.await?,
+	))
+}
+
+async fn load_summaries(db: &DatabaseConnection) -> Result<Vec<EventSummary>, DbErr> {
 	let events = Event::find()
 		.order_by_desc(event::Column::StartsAt)
-		.all(&state.database)
+		.all(db)
 		.await?;
 
 	let mut summaries = Vec::with_capacity(events.len());
 	for event in events {
-		summaries.push(summarize(&state.database, event).await?);
+		summaries.push(summarize(db, event).await?);
 	}
 
-	Ok(Json(summaries))
+	Ok(summaries)
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -184,6 +212,15 @@ pub(super) async fn event_endpoint(
 		.one(db)
 		.await?
 		.ok_or(AnalyticsError::NotFound)?;
+
+	Ok(Json(DETAILS.try_get_with(id, load_detail(db, event)).await?))
+}
+
+async fn load_detail(
+	db: &DatabaseConnection,
+	event: event::Model,
+) -> Result<EventDetail, DbErr> {
+	let id = event.id;
 	// Settings are validated on save, so this only drops windows, not claims.
 	let windows = slot_windows(&event).unwrap_or_default();
 	let summary = summarize(db, event).await?;
@@ -259,14 +296,14 @@ pub(super) async fn event_endpoint(
 	let cosmetics = granted_cosmetics(db, id).await?;
 	let retention = retention(db, id, &summary, today).await?;
 
-	Ok(Json(EventDetail {
+	Ok(EventDetail {
 		cosmetics_granted: cosmetics.iter().map(|cosmetic| cosmetic.players).sum(),
 		cosmetics,
 		claims_per_day: per_day.into_values().collect(),
 		slots,
 		retention,
 		summary,
-	}))
+	})
 }
 
 fn claimers(event_id: i32) -> SelectStatement {

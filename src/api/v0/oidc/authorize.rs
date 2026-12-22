@@ -1,13 +1,16 @@
 use aide::{
 	OperationIo,
-	axum::{ApiRouter, routing::post_with},
+	axum::{ApiRouter, routing::get_with},
 	transform::TransformOperation,
 };
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{ApiState, v0::account::AuthenticatedPlayer, v0::oidc::AuthorizationCode};
+use crate::api::{
+	ApiState, oauth::authorize_page, v0::account::AuthenticatedPlayer,
+	v0::oidc::AuthorizationCode,
+};
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum AuthorizeError {
@@ -48,8 +51,25 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 		.tag("oidc")
 }
 
+fn browser_doc(op: TransformOperation) -> TransformOperation {
+	op.id("oauthAuthorize")
+		.summary("Start an MCP client's staff sign-in")
+		.description(
+			"The OAuth 2.1 authorization endpoint for MCP clients: `response_type=code`, \
+			 a registered `client_id` and `redirect_uri`, `code_challenge` with \
+			 `code_challenge_method=S256`, and optional `state` and `resource`. Sends \
+			 the browser to the panel's connect page, where a signed-in staff member \
+			 allows or denies the app. A bad client or redirect URI shows an error \
+			 page; other problems go back to the app as OAuth errors.",
+		)
+		.tag("oidc")
+}
+
 pub(super) fn router() -> ApiRouter<ApiState> {
-	ApiRouter::new().api_route("/oidc/authorize", post_with(self::endpoint, self::endpoint_doc))
+	ApiRouter::new().api_route(
+		"/oidc/authorize",
+		get_with(authorize_page, browser_doc).post_with(self::endpoint, self::endpoint_doc),
+	)
 }
 
 #[tracing::instrument(level = "debug", skip(state))]

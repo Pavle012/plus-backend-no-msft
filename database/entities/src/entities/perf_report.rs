@@ -58,6 +58,8 @@ pub struct Model {
 	pub gc_millis: Option<i64>,
 	#[sea_orm(column_type = "JsonBinary", nullable)]
 	pub afk: Option<Json>,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub spikes: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

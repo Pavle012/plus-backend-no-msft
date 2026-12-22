@@ -208,14 +208,21 @@ pub(super) async fn revoke_codes(
 						.eq(redemption.gift_code_id.to_string()),
 				)
 				.into_query();
-			OwnershipGrant::update_many()
-				.col_expr(ownership_grant::Column::Active, Expr::value(false))
-				.filter(ownership_grant::Column::PlayerId.eq(player.id))
-				.filter(ownership_grant::Column::Provider.eq(TransactionProvider::GiftCode))
-				.filter(ownership_grant::Column::Active.eq(true))
-				.filter(ownership_grant::Column::TransactionId.in_subquery(from_this_code))
-				.exec(&txn)
-				.await?;
+			// Includes variants added to a group after the code was redeemed.
+			cosmetic_ids.extend(
+				OwnershipGrant::update_many()
+					.col_expr(ownership_grant::Column::Active, Expr::value(false))
+					.filter(ownership_grant::Column::PlayerId.eq(player.id))
+					.filter(ownership_grant::Column::Provider.eq(TransactionProvider::GiftCode))
+					.filter(ownership_grant::Column::Active.eq(true))
+					.filter(ownership_grant::Column::TransactionId.in_subquery(from_this_code))
+					.exec_with_returning(&txn)
+					.await?
+					.into_iter()
+					.map(|grant| grant.cosmetic_id),
+			);
+			cosmetic_ids.sort_unstable();
+			cosmetic_ids.dedup();
 
 			let mut gone: Vec<i32> = ownership::settle(&txn, player.id, &cosmetic_ids)
 				.await?

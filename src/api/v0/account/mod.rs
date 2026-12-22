@@ -8,6 +8,8 @@ mod perf;
 mod shared_emotes;
 mod status;
 
+use std::sync::Arc;
+
 use aide::{OperationInput, axum::ApiRouter, openapi::SecurityRequirement};
 use axum::{
 	extract::FromRequestParts,
@@ -26,7 +28,14 @@ use pasetors::{
 use reqwest::header::AUTHORIZATION;
 use uuid::Uuid;
 
-use crate::{api::ApiState, database::DatabaseUserExt};
+use crate::{
+	api::{
+		ApiState,
+		admin_audit::{self, Actor, Via},
+		impersonation::{self, Impersonation, Refusal},
+	},
+	database::DatabaseUserExt,
+};
 use entities::{prelude::*, user};
 
 pub const OPENAPI_SECURITY_NAME: &str = "Bearer Token";
@@ -52,7 +61,7 @@ pub struct OptionalAuthenticationExtractor(pub Option<Uuid>);
 #[derive(Debug)]
 pub struct AuthenticatedPlayer(pub user::Model);
 /// What kind of client a token was issued to, as claimed at login.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ClientKind {
 	Game,
 	#[default]
@@ -111,6 +120,8 @@ const ACCESS_CLAIM: &str = "access";
 /// Unix seconds of the Mojang login a token descends from. Only `/login`
 /// stamps it, so only its tokens (and their refreshes) can be refreshed.
 const AUTH_TIME_CLAIM: &str = "auth_time";
+const STAFF_CLAIM: &str = "staff";
+const STAFF_TOKEN_CLAIM: &str = "staff_token";
 
 /// What a token was minted for. Permission-gated endpoints only take
 /// `Dashboard` tokens, so a token the game or a launcher holds (or that a mod
@@ -253,6 +264,47 @@ pub(crate) fn mint_token(
 	access: TokenAccess,
 	authenticated_at: Option<DateTime<Utc>>,
 ) -> Result<String, pasetors::errors::Error> {
+	mint_with(state, uuid, is_game_client, ttl, access, authenticated_at, None, None)
+}
+
+pub(crate) fn mint_special_chat_token(
+	state: &ApiState,
+	uuid: Uuid,
+	ttl: std::time::Duration,
+	staff: Actor,
+) -> Result<String, pasetors::errors::Error> {
+	mint_with(
+		state,
+		uuid,
+		false,
+		ttl,
+		TokenAccess::SpecialChat,
+		None,
+		Some(staff),
+		None,
+	)
+}
+
+pub(crate) fn mint_impersonation_token(
+	state: &ApiState,
+	uuid: Uuid,
+	ttl: std::time::Duration,
+	impersonation: &Impersonation,
+) -> Result<String, pasetors::errors::Error> {
+	mint_with(state, uuid, false, ttl, TokenAccess::Player, None, None, Some(impersonation))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_with(
+	state: &ApiState,
+	uuid: Uuid,
+	is_game_client: bool,
+	ttl: std::time::Duration,
+	access: TokenAccess,
+	authenticated_at: Option<DateTime<Utc>>,
+	staff: Option<Actor>,
+	impersonation: Option<&Impersonation>,
+) -> Result<String, pasetors::errors::Error> {
 	let mut claims = Claims::new()?;
 	claims.set_expires_in(&ttl)?;
 	claims.subject(&uuid.as_hyphenated().to_string())?;
@@ -263,18 +315,38 @@ pub(crate) fn mint_token(
 	if let Some(authenticated_at) = authenticated_at {
 		claims.add_additional(AUTH_TIME_CLAIM, authenticated_at.timestamp())?;
 	}
+	match staff {
+		Some(Actor::Player(id)) => claims.add_additional(STAFF_CLAIM, id)?,
+		Some(Actor::Token(id)) => claims.add_additional(STAFF_TOKEN_CLAIM, id)?,
+		None => {}
+	}
+	if let Some(impersonation) = impersonation {
+		impersonation.add_claims(&mut claims)?;
+	}
 
 	local::encrypt(&state.paseto_key, &claims, None, PASETO_IMPLICIT_ASSERT)
 }
 
+#[derive(Clone)]
+struct ValidatedClaims {
+	token: Arc<str>,
+	claims: Arc<Claims>,
+}
+
 /// Decrypts and validates the request's token, handing back its claims.
 fn token_claims(
-	parts: &Parts,
+	parts: &mut Parts,
 	state: &ApiState,
-) -> Result<Claims, (StatusCode, &'static str)> {
+) -> Result<Arc<Claims>, (StatusCode, &'static str)> {
 	let token = request_token(parts, state)?;
 
-	local::decrypt(
+	if let Some(validated) = parts.extensions.get::<ValidatedClaims>()
+		&& *validated.token == *token
+	{
+		return Ok(validated.claims.clone());
+	}
+
+	let claims = local::decrypt(
 		&state.paseto_key,
 		&UntrustedToken::<Local, V4>::try_from(token)
 			.map_err(|_| INVALID_AUTHORIZATION_ERR)?,
@@ -285,27 +357,123 @@ fn token_claims(
 	.map_err(|_| INVALID_AUTHORIZATION_ERR)?
 	.payload_claims()
 	.cloned()
-	.ok_or(MISSING_AUTHORIZATION_ERR)
+	.map(Arc::new)
+	.ok_or(MISSING_AUTHORIZATION_ERR)?;
+
+	let token = token.into();
+	parts.extensions.insert(ValidatedClaims {
+		token,
+		claims: claims.clone(),
+	});
+	Ok(claims)
 }
 
-impl FromRequestParts<ApiState> for AuthenticationExtractor {
+fn full_path(parts: &Parts) -> &str {
+	parts
+		.extensions
+		.get::<axum::extract::OriginalUri>()
+		.map_or(parts.uri.path(), |original| original.0.path())
+}
+
+async fn check_impersonation(
+	parts: &mut Parts,
+	state: &ApiState,
+	impersonation: Impersonation,
+) -> Result<(), Response> {
+	let via = state
+		.impersonations
+		.via_if_live(&state.database, impersonation.id)
+		.await
+		.map_err(|error| {
+			crate::api::error_response(StatusCode::INTERNAL_SERVER_ERROR, error)
+		})?
+		.ok_or_else(|| Refusal::Ended.into_response())?;
+	let path = full_path(parts);
+	let refusal = impersonation::refusal(impersonation.mode, &parts.method, path);
+	if refusal.is_some() || impersonation::is_write(&parts.method, path) {
+		admin_audit::note_impersonation(
+			impersonation.staff_id,
+			impersonation::audit_via(via),
+			impersonation.id,
+		);
+	}
+	if let Some(refusal) = refusal {
+		return Err(refusal.into_response());
+	}
+	parts.extensions.insert(impersonation);
+	Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Impersonated(pub Option<Impersonation>);
+
+impl OperationInput for Impersonated {}
+
+impl FromRequestParts<ApiState> for Impersonated {
 	type Rejection = Response;
 
 	async fn from_request_parts(
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		if let Some(impersonation) = parts.extensions.get::<Impersonation>() {
+			return Ok(Self(Some(*impersonation)));
+		}
+		Ok(Self(
+			token_claims(parts, state)
+				.ok()
+				.and_then(|claims| Impersonation::from_claims(&claims))
+				.and_then(Result::ok),
+		))
+	}
+}
 
-		if TokenAccess::from_claims(&claims) == TokenAccess::SpecialChat {
+#[derive(Debug, Clone, Copy)]
+pub struct NotImpersonated;
+
+impl OperationInput for NotImpersonated {}
+
+impl FromRequestParts<ApiState> for NotImpersonated {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		let Ok(claims) = token_claims(parts, state) else {
+			return Ok(Self);
+		};
+		match Impersonation::from_claims(&claims) {
+			Some(Ok(impersonation)) => {
+				check_impersonation(parts, state, impersonation).await?;
+				Err(Refusal::Blocked.into_response())
+			}
+			Some(Err(())) => Err(INVALID_AUTHORIZATION_ERR.into_response()),
+			None => Ok(Self),
+		}
+	}
+}
+
+impl AuthenticationExtractor {
+	async fn subject(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<(Uuid, TokenAccess), Response> {
+		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		let access = TokenAccess::from_claims(&claims);
+
+		if access == TokenAccess::SpecialChat {
 			// Nested routers strip their prefix from `uri`; check the full path.
-			let path = parts
-				.extensions
-				.get::<axum::extract::OriginalUri>()
-				.map_or(parts.uri.path(), |original| original.0.path());
+			let path = full_path(parts);
 			if !special_chat_allows(&parts.method, path) {
 				return Err(OUT_OF_SCOPE_ERR.into_response());
 			}
+		}
+
+		match Impersonation::from_claims(&claims) {
+			Some(Ok(impersonation)) => check_impersonation(parts, state, impersonation).await?,
+			Some(Err(())) => return Err(INVALID_AUTHORIZATION_ERR.into_response()),
+			None => {}
 		}
 
 		let sub = claims
@@ -315,8 +483,19 @@ impl FromRequestParts<ApiState> for AuthenticationExtractor {
 			.ok_or(MISSING_AUTHORIZATION_ERR.into_response())?;
 
 		Uuid::parse_str(sub)
-			.map(Self)
+			.map(|uuid| (uuid, access))
 			.map_err(|_| MISSING_AUTHORIZATION_ERR.into_response())
+	}
+}
+
+impl FromRequestParts<ApiState> for AuthenticationExtractor {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		Self::subject(parts, state).await.map(|(uuid, _)| Self(uuid))
 	}
 }
 
@@ -342,8 +521,37 @@ impl FromRequestParts<ApiState> for TokenAccess {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		Ok(Self::from_claims(
-			&token_claims(parts, state).map_err(IntoResponse::into_response)?,
+		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		Ok(Self::from_claims(&claims))
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenStaff(pub Option<Actor>);
+
+impl OperationInput for TokenStaff {}
+
+impl FromRequestParts<ApiState> for TokenStaff {
+	type Rejection = Response;
+
+	async fn from_request_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+	) -> Result<Self, Self::Rejection> {
+		let claims = token_claims(parts, state).map_err(IntoResponse::into_response)?;
+		if TokenAccess::from_claims(&claims) != TokenAccess::SpecialChat {
+			return Ok(Self(None));
+		}
+		let id = |claim: &str| {
+			claims
+				.get_claim(claim)
+				.and_then(serde_json::Value::as_i64)
+				.and_then(|id| i32::try_from(id).ok())
+		};
+		Ok(Self(
+			id(STAFF_CLAIM)
+				.map(Actor::Player)
+				.or_else(|| id(STAFF_TOKEN_CLAIM).map(Actor::Token)),
 		))
 	}
 }
@@ -402,9 +610,7 @@ impl FromRequestParts<ApiState> for AuthenticatedPlayer {
 		parts: &mut Parts,
 		state: &ApiState,
 	) -> Result<Self, Self::Rejection> {
-		let uuid = AuthenticationExtractor::from_request_parts(parts, state)
-			.await?
-			.0;
+		let (uuid, access) = AuthenticationExtractor::subject(parts, state).await?;
 		let player = User::get_or_create(&state.database, uuid)
 			.await
 			.map_err(|e| {
@@ -415,8 +621,13 @@ impl FromRequestParts<ApiState> for AuthenticatedPlayer {
 					.into_response()
 			})?;
 
+		state.realtime.welcome_stranger(uuid).await;
+
 		if player.blacklisted {
 			return Err(BLACKLISTED_ERR.into_response());
+		}
+		if access == TokenAccess::Dashboard {
+			admin_audit::note_actor(Actor::Player(player.id), Via::Panel);
 		}
 
 		Ok(Self(player))

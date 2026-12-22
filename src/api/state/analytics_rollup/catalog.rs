@@ -191,7 +191,7 @@ fn tally(
 			TransactionProvider::AdminGrant => {
 				item.granted.insert(grant.player_id);
 			}
-			TransactionProvider::Event | TransactionProvider::GiftCode => {
+			TransactionProvider::Event | TransactionProvider::GiftCode | TransactionProvider::AccountLink => {
 				item.event.insert(grant.player_id);
 			}
 			_ => {}
@@ -254,6 +254,20 @@ pub(super) struct Snapshot {
 	pub items: Vec<analytics_item_snapshot::ActiveModel>,
 	pub cosmetics: Vec<analytics_cosmetic_snapshot::ActiveModel>,
 	pub slots: Vec<analytics_slot_snapshot::ActiveModel>,
+}
+
+/// Whether the week already has a snapshot computed after `at`.
+pub(super) async fn snapshot_since(
+	txn: &DatabaseTransaction,
+	week: NaiveDate,
+	at: DateTimeWithTimeZone,
+) -> Result<bool, DbErr> {
+	Ok(AnalyticsItemSnapshot::find()
+		.filter(analytics_item_snapshot::Column::WeekStart.eq(week))
+		.filter(analytics_item_snapshot::Column::ComputedAt.gt(at))
+		.one(txn)
+		.await?
+		.is_some())
 }
 
 /// Past weeks cannot be reconstructed, so only the current week is written.

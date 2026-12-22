@@ -10,7 +10,7 @@ feature-depth = 1
 ignore = []
 
 [licenses]
-# All licenses allowed here MUST be Polyform Shield compatible
+# All licenses allowed here MUST be AGPL-3.0 compatible
 # Aka, should be permissive with redistribution and sublicensing grants
 allow = [
     "BSD-2-Clause",

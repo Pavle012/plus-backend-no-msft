@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aide::{
 	axum::{
@@ -16,7 +16,7 @@ use chrono::{DateTime, FixedOffset};
 use entities::{
 	prelude::*,
 	relationships,
-	sea_orm_active_enums::{PlayerStatus, RelationshipKind},
+	sea_orm_active_enums::{GroupAddsFrom, PlayerStatus, RelationshipKind},
 	user,
 };
 use schemars::JsonSchema;
@@ -27,10 +27,14 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
-		state::effective_status,
+		state::{Activity, CustomStatus, PresenceView, effective_status},
 		v0::{
 			account::AuthenticatedPlayer,
-			social::{SocialError, canonical_pair, find_user_by_uuid},
+			social::{
+				SocialError, activity::last_seen_of, canonical_pair, find_user_by_uuid,
+				presence::forget_friends,
+				settings::{load_friend_settings, load_social_settings_for},
+			},
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
 	},
@@ -49,6 +53,12 @@ pub struct Friend {
 	/// Kept for older clients
 	online: bool,
 	status: PlayerStatus,
+	custom_status: Option<CustomStatus>,
+	activity: Option<Activity>,
+	last_seen_at: Option<DateTime<FixedOffset>>,
+	notify_online: bool,
+	best_friend: bool,
+	accepts_group_adds: bool,
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -141,19 +151,73 @@ async fn load(
 		.map(|user| (user.id, (user.minecraft_uuid, user.status_override)))
 		.collect();
 
-	let online = state.realtime.connections_by_owner.read().await;
+	let settings =
+		load_friend_settings(&state.database, player_id, others.keys().copied()).await?;
+	let closed_to_adds: HashSet<i32> =
+		load_social_settings_for(&state.database, others.keys().copied())
+			.await?
+			.into_iter()
+			.filter(|(_, social)| social.group_adds_from == GroupAddsFrom::Nobody)
+			.map(|(id, _)| id)
+			.collect();
+	let online: HashSet<Uuid> = {
+		let connections_by_owner = state.realtime.connections_by_owner.read().await;
+		others
+			.values()
+			.filter(|(uuid, _)| connections_by_owner.contains_key(uuid))
+			.map(|(uuid, _)| *uuid)
+			.collect()
+	};
+	let presences: HashMap<Uuid, PresenceView> = {
+		let runtimes = state.realtime.player_runtime.read().await;
+		others
+			.iter()
+			.map(|(_, (uuid, status_override))| {
+				let runtime = runtimes.get(uuid);
+				let mut presence = PresenceView::of(online.contains(uuid), runtime.map(Box::as_ref));
+				if runtime.is_none() {
+					presence.status =
+						effective_status(online.contains(uuid), *status_override);
+				}
+				(*uuid, presence)
+			})
+			.collect()
+	};
+	let last_seen = last_seen_of(
+		&state.database,
+		others
+			.iter()
+			.filter(|(_, (uuid, _))| {
+				presences
+					.get(uuid)
+					.is_some_and(|presence| presence.status == PlayerStatus::Offline)
+			})
+			.map(|(id, _)| *id)
+			.collect(),
+	)
+	.await?;
 
 	let items = rows
 		.into_iter()
 		.filter_map(|row| {
-			let (uuid, status_override) = others.get(&other_id(&row, player_id))?;
-			let status = effective_status(online.contains_key(uuid), *status_override);
+			let friend_id = other_id(&row, player_id);
+			let (uuid, _) = others.get(&friend_id)?;
+			let presence = presences.get(uuid)?;
+			let status = presence.status;
+			let (notify_online, best_friend) =
+				settings.get(&friend_id).copied().unwrap_or((true, false));
 			Some(Friend {
 				player: *uuid,
 				kind: row.kind,
 				since: row.created_at,
 				online: status != PlayerStatus::Offline,
 				status,
+				custom_status: presence.custom_status.clone(),
+				activity: presence.activity.clone(),
+				last_seen_at: last_seen.get(&friend_id).copied(),
+				notify_online,
+				best_friend,
+				accepts_group_adds: !closed_to_adds.contains(&friend_id),
 			})
 		})
 		.collect();
@@ -179,6 +243,7 @@ async fn remove(
 	if result.rows_affected == 0 {
 		return Err(SocialError::NotFriends);
 	}
+	forget_friends(&state, &[player.minecraft_uuid, target.minecraft_uuid]);
 
 	send_to_owner(&state, target.minecraft_uuid, || {
 		ClientBoundPacket::FriendRemoved {

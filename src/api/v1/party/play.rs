@@ -21,12 +21,14 @@ use uuid::Uuid;
 use super::{
 	PartyError,
 	models::{PlayDestination, PlayEndReason, PlayReason, PlayResponse},
-	roster::{current_party, member_uuids, members_of, require_leader, require_party},
+	roster::{
+		current_party, lock_party, member_uuids, members_of, require_leader, require_party,
+	},
 };
 use crate::api::{
 	ApiState,
 	v0::{
-		account::AuthenticatedPlayer,
+		account::{AuthenticatedPlayer, Impersonated},
 		sessions::{SessionError, SessionInvite, invite_to_session, load_session},
 		social::{are_friends, is_blocked_either_way},
 		websocket::{
@@ -128,7 +130,7 @@ pub(in crate::api) async fn start_play_together(
 		.validate()
 		.map_err(WebsocketError::InvalidPlayTogether)?;
 
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(state, player, None).await?;
 	let (party, _) = current_party(state, player.id)
 		.await?
 		.ok_or(WebsocketError::NotInParty)?;
@@ -189,7 +191,7 @@ pub(in crate::api) async fn cancel_play_together(
 	player: &user::Model,
 	id: Uuid,
 ) -> Result<(), WebsocketError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(state, player, None).await?;
 	let (party, _) = current_party(state, player.id)
 		.await?
 		.ok_or(WebsocketError::NotInParty)?;
@@ -284,9 +286,10 @@ pub(super) fn session_error(error: SessionError) -> PartyError {
 async fn invite_party(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
+	Impersonated(impersonation): Impersonated,
 	Path(session_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<Vec<SessionInvite>>), PartyError> {
-	let _guard = state.party.lock().await;
+	let _guards = lock_party(&state, &player, None).await?;
 
 	let (party, _) = require_party(&state, player.id).await?;
 	require_leader(&party, &player)?;
@@ -319,7 +322,7 @@ async fn invite_party(
 		}
 		let friends = are_friends(&state, player.id, member.id).await?;
 		invites.push(
-			invite_to_session(&state, &player, &session, &member, friends)
+			invite_to_session(&state, &player, &session, &member, friends, impersonation)
 				.await
 				.map_err(session_error)?,
 		);

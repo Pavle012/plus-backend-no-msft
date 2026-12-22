@@ -138,6 +138,8 @@ impl SyncError {
 	}
 }
 
+const UNAVAILABLE_RETRY_AFTER_SECS: u64 = 300;
+
 impl IntoResponse for SyncError {
 	fn into_response(self) -> Response {
 		let status = self.status();
@@ -161,8 +163,14 @@ impl IntoResponse for SyncError {
 		}
 
 		let mut response = (status, Json(body)).into_response();
-		if let Self::RateLimited(wait) = self
-			&& let Ok(value) = HeaderValue::from_str(&wait.as_secs().max(1).to_string())
+		// Sync being off is a config state, not a blip: tell clients to wait it out
+		let retry_after = match self {
+			Self::RateLimited(wait) => Some(wait.as_secs().max(1)),
+			Self::Unavailable => Some(UNAVAILABLE_RETRY_AFTER_SECS),
+			_ => None,
+		};
+		if let Some(secs) = retry_after
+			&& let Ok(value) = HeaderValue::from_str(&secs.to_string())
 		{
 			response.headers_mut().insert(header::RETRY_AFTER, value);
 		}

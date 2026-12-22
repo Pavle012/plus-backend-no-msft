@@ -2,12 +2,12 @@ use aide::{axum::routing::get_with, transform::TransformOperation};
 use axum::{Json, extract::{Path, State}};
 use schemars::JsonSchema;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
 use entities::sea_orm_active_enums::LinkProvider;
 
-use super::PlayerError;
+use super::{PlayerError, mojang::fetch_profile_by_username};
 use crate::{
 	api::{
 		ApiState, permissions::{Require, perm},
@@ -86,29 +86,6 @@ async fn by_link(
 	}))
 }
 
-#[derive(Deserialize)]
-struct MojangProfile {
-	id: String,
-	name: String,
-}
-
-async fn fetch_mojang_profile(state: &ApiState, username: &str) -> Option<MojangProfile> {
-	let response = state
-		.client
-		.get(format!(
-			"https://mowojang.matdoes.dev/users/profiles/minecraft/{username}"
-		))
-		.send()
-		.await
-		.ok()?;
-
-	if !response.status().is_success() {
-		return None;
-	}
-
-	response.json::<MojangProfile>().await.ok()
-}
-
 #[tracing::instrument(level = "debug", skip(state))]
 async fn endpoint(
 	State(state): State<ApiState>,
@@ -141,18 +118,19 @@ pub(in crate::api) async fn resolve_username(
 		});
 	}
 
-	let profile = fetch_mojang_profile(state, username)
+	let profile = fetch_profile_by_username(&state.client, username)
 		.await
+		.ok()
+		.flatten()
 		.ok_or(PlayerError::PlayerMissing)?;
-	let uuid = Uuid::parse_str(&profile.id).map_err(|_| PlayerError::PlayerMissing)?;
 
-	let player = User::get_or_create(&state.database, uuid).await?;
+	let player = User::get_or_create(&state.database, profile.id).await?;
 	if player.username.as_deref() != Some(profile.name.as_str()) {
 		User::set_username(&state.database, player.id, &profile.name).await?;
 	}
 
 	Ok(LookupResponse {
-		id: uuid,
+		id: profile.id,
 		username: profile.name,
 	})
 }

@@ -1,5 +1,7 @@
 mod list;
 
+pub(super) use list::CATEGORIES;
+
 use aide::axum::ApiRouter;
 
 use crate::api::ApiState;

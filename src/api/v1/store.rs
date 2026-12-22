@@ -137,6 +137,8 @@ struct CatalogCosmetic {
 	tag_ids: Vec<i32>,
 	created_at: String,
 	variant_key: Option<String>,
+	/// The account whose linking grants this cosmetic for free.
+	unlock_link: Option<LinkProvider>,
 	asset_id: Option<i32>,
 	slots: Vec<BodySlot>,
 	color_slots: Vec<CatalogColorSlot>
@@ -267,6 +269,7 @@ async fn catalog(
 						.unwrap_or_default()
 				),
 				variant_key: c.variant_key,
+				unlock_link: c.unlock_link,
 				asset_id: c.asset_id,
 				id: c.id,
 				name: c.name,
@@ -691,6 +694,7 @@ mod tests {
 			tag_ids: Vec::new(),
 			created_at: "2026-11-25T12:00:00+00:00".to_owned(),
 			variant_key: Some("rainbow".to_owned()),
+			unlock_link: None,
 			asset_id: Some(40),
 			slots: vec![BodySlot::Nameplate],
 			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()])

@@ -21,6 +21,7 @@ use crate::api::{
 	ApiState,
 	state::{effective_status, shows_badge},
 	v0::account::AuthenticatedPlayer,
+	v0::social::presence::{PresenceCause, presence_changed},
 	v0::websocket::announce_presence,
 };
 
@@ -139,6 +140,7 @@ async fn endpoint(
 	}
 	if status_changed {
 		crate::api::v1::party::refresh_party(&state, owner).await;
+		presence_changed(&state, owner, PresenceCause::Override).await;
 	}
 
 	Ok(NoContent)

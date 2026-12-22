@@ -1,12 +1,19 @@
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+	cmp::Ordering,
+	collections::HashMap,
+	sync::{Arc, atomic::Ordering as AtomicOrdering},
+};
 
 use aide::{
-	OperationIo,
+	OperationIo, OperationOutput,
 	axum::{ApiRouter, routing::get_with},
+	generate::GenContext,
+	openapi::{self, Operation},
 	transform::TransformOperation,
 };
 use axum::{
 	Json,
+	body::Bytes,
 	extract::{Query, State},
 	http::{HeaderValue, StatusCode, header},
 	response::IntoResponse,
@@ -21,7 +28,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::api::{
 	ApiState,
 	v0::cosmetics::{
-		BucketKey, CosmeticInfo, group_cosmetics, in_enabled_group, is_redundant_variant,
+		BucketKey, CosmeticInfo, group_cosmetics, in_enabled_group,
 		load_assets, load_groups,
 	},
 };
@@ -32,6 +39,10 @@ pub enum ResponseError {
 	DatabaseFetch(#[from] sea_orm::error::DbErr),
 	#[error("Unable to read assets from object storage: {0}")]
 	S3(#[from] s3::error::S3Error),
+	#[error("Unable to serialize cosmetics: {0}")]
+	Serialize(#[from] serde_json::Error),
+	#[error("{0}")]
+	Shared(Arc<ResponseError>),
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -54,6 +65,8 @@ impl IntoResponse for ResponseError {
 			match self {
 				ResponseError::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
 				ResponseError::DatabaseFetch(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				ResponseError::Serialize(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				ResponseError::Shared(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
 		)
@@ -64,6 +77,33 @@ impl IntoResponse for ResponseError {
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct Response {
 	cosmetics: Vec<CosmeticInfo>,
+}
+
+/// An already serialized [`Response`].
+struct SerializedResponse(Bytes);
+
+impl IntoResponse for SerializedResponse {
+	fn into_response(self) -> axum::response::Response {
+		([(header::CONTENT_TYPE, "application/json")], self.0).into_response()
+	}
+}
+
+impl OperationOutput for SerializedResponse {
+	type Inner = Response;
+
+	fn operation_response(
+		ctx: &mut GenContext,
+		operation: &mut Operation,
+	) -> Option<openapi::Response> {
+		Json::<Response>::operation_response(ctx, operation)
+	}
+
+	fn inferred_responses(
+		ctx: &mut GenContext,
+		operation: &mut Operation,
+	) -> Vec<(Option<u16>, openapi::Response)> {
+		Json::<Response>::inferred_responses(ctx, operation)
+	}
 }
 
 /// The direction results are returned in.
@@ -162,9 +202,21 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 async fn endpoint(
 	State(state): State<ApiState>,
 	Query(filters): Query<ListFilters>,
-) -> Result<Json<Response>, ResponseError> {
-	let mut response = Response::default();
+) -> Result<SerializedResponse, ResponseError> {
+	let generation = state.catalog_generation.load(AtomicOrdering::Relaxed);
+	// try_get_with also collapses concurrent misses into one load
+	state
+		.cosmetics_list
+		.try_get_with(format!("{generation} {filters:?}"), load(&state, filters))
+		.await
+		.map(SerializedResponse)
+		.map_err(ResponseError::Shared)
+}
 
+async fn load(
+	state: &ApiState,
+	filters: ListFilters,
+) -> Result<Bytes, ResponseError> {
 	{
 		use entities::{cosmetic, prelude::*};
 
@@ -195,9 +247,6 @@ async fn endpoint(
 
 		let mut keys: HashMap<BucketKey, SortKey> = HashMap::new();
 		for (cosmetic, ..) in &rows {
-			if is_redundant_variant(cosmetic) {
-				continue;
-			}
 			keys.entry(BucketKey::of(cosmetic, &groups))
 				.and_modify(|key| key.add(cosmetic))
 				.or_insert_with(|| SortKey::from_cosmetic(cosmetic));
@@ -205,11 +254,10 @@ async fn endpoint(
 
 		let mut cosmetics = group_cosmetics(
 			rows,
-			groups,
+			&groups,
 			state.asset_cache.clone(),
 			state.s3_bucket.clone(),
 			&state.s3_public_url,
-			true,
 		)
 		.await?;
 
@@ -248,8 +296,6 @@ async fn endpoint(
 			}
 		});
 
-		response.cosmetics = cosmetics;
-	};
-
-	Ok(Json(response))
+		Ok(serde_json::to_vec(&Response { cosmetics })?.into())
+	}
 }

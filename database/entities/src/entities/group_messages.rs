@@ -1,5 +1,6 @@
 //! `SeaORM` Entity
 
+use super::sea_orm_active_enums::MessageDeletedBy;
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
@@ -16,6 +17,9 @@ pub struct Model {
 	pub idempotency_key: Option<Uuid>,
 	pub session_invite_id: Option<i32>,
 	pub sent_by_id: Option<i32>,
+	pub deleted_by: Option<MessageDeletedBy>,
+	pub impersonation_id: Option<Uuid>,
+	pub sent_by_token_id: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

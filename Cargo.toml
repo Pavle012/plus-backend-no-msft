@@ -47,12 +47,16 @@ version = "0.23.35"
 default-features = false
 features = ["ring", "std", "tls12", "logging"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [package]
 name = "plus-backend"
 version = "0.1.0"
 edition.workspace = true
 repository.workspace = true
-license-file = "LICENSE.md"
+license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
@@ -78,6 +82,7 @@ tower-http = { version = "0.6.6", features = [
 	"compression-br",
 	"compression-gzip",
 	"set-header",
+	"timeout",
 ] }
 sea-orm.workspace = true
 reqwest.workspace = true
@@ -95,6 +100,7 @@ rand = { version = "0.9.2" }
 base64 = { version = "0.22.1" }
 sha2 = { version = "0.10.9" }
 hmac = { version = "0.12.1" }
+aes-gcm = { version = "0.10.3" }
 rsa = { version = "0.9.8", features = ["sha2"] }
 jsonwebtoken = { version = "9.3.1" }
 rand_core = { version = "0.6.4" }
@@ -104,8 +110,12 @@ zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
 futures = "0.3.32"
 regex = "1.12.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
-webp-animation = { version = "0.10", features = ["static"] }
 plusrenderer = { git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.3.1" }
+rmcp = { version = "3.11.0", default-features = false, features = [
+	"server",
+	"transport-streamable-http-server",
+	"elicitation",
+] }
 
 [features]
 nameplate-engine = []

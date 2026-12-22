@@ -10,7 +10,7 @@ use entities::{
 };
 use sea_orm::{
 	ActiveValue, DbErr, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
-	Set,
+	Set, Statement,
 	prelude::*,
 	sea_query::{Alias, Expr, Func, OnConflict, SimpleExpr},
 };
@@ -129,6 +129,12 @@ impl DatabaseUserExt for User {
 					minecraft_uuid: ActiveValue::Set(minecraft_uuid),
 					..Default::default()
 				})
+				// Somebody else may have created them since the lookup.
+				.on_conflict(
+					OnConflict::column(user::Column::MinecraftUuid)
+						.update_column(user::Column::MinecraftUuid)
+						.to_owned(),
+				)
 				.exec_with_returning(db)
 				.await?
 			}
@@ -599,34 +605,20 @@ pub(crate) async fn flush_playtime_windows(
 		return Ok(());
 	}
 
-	let rows = buckets.into_iter().map(|(player_id, day, seconds)| {
-		daily_playtime::ActiveModel {
-			player_id: Set(player_id),
-			day: Set(day),
-			total_seconds: Set(seconds),
-			// Only the `end_session` path may bump this.
-			session_count: Set(0),
-		}
-	});
+	let (players, days, seconds): (Vec<i32>, Vec<NaiveDate>, Vec<i64>) =
+		buckets.into_iter().collect();
 
-	DailyPlaytime::insert_many(rows)
-		.on_conflict(
-			OnConflict::columns([
-				daily_playtime::Column::PlayerId,
-				daily_playtime::Column::Day,
-			])
-			.value(
-				daily_playtime::Column::TotalSeconds,
-				Expr::col((daily_playtime::Entity, daily_playtime::Column::TotalSeconds))
-					.add(Expr::col((
-						Alias::new("excluded"),
-						daily_playtime::Column::TotalSeconds,
-					))),
-			)
-			.to_owned(),
-		)
-		.exec_without_returning(db)
-		.await?;
+	// Arrays, as a row of binds per player runs into Postgres' 65,535 limit.
+	// Only the `end_session` path may bump `session_count`.
+	db.execute(Statement::from_sql_and_values(
+		db.get_database_backend(),
+		"INSERT INTO daily_playtime (player_id, day, total_seconds, session_count) \
+		 SELECT player_id, day, seconds, 0 FROM unnest($1::int4[], $2::date[], $3::int8[]) \
+		 AS bucket(player_id, day, seconds) ON CONFLICT (player_id, day) DO UPDATE SET \
+		 total_seconds = daily_playtime.total_seconds + excluded.total_seconds",
+		[players.into(), days.into(), seconds.into()],
+	))
+	.await?;
 
 	Ok(())
 }

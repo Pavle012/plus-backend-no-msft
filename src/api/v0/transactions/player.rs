@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use aide::{OperationIo, transform::TransformOperation};
 use axum::{
 	Json,
@@ -5,9 +7,16 @@ use axum::{
 	http::StatusCode,
 	response::IntoResponse,
 };
-use entities::sea_orm_active_enums::{TransactionProvider, TransactionStatus};
+use entities::{
+	prelude::*,
+	sea_orm_active_enums::{TransactionProvider, TransactionStatus},
+	transaction, user,
+};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+	ColumnTrait, EntityTrait, QueryFilter, QuerySelect,
+	sea_query::extension::postgres::PgFunc,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -80,8 +89,6 @@ pub(super) async fn endpoint(
 	access: TokenAccess,
 	Query(query): Query<TransactionsQuery>,
 ) -> Result<Json<TransactionsResponse>, TransactionsError> {
-	use entities::{prelude::*, transaction, user};
-
 	let target_uuid = query.player.unwrap_or(authenticated.minecraft_uuid);
 	// Someone else's purchases need VIEW_PLAYERS through the dashboard.
 	if target_uuid != authenticated.minecraft_uuid
@@ -103,48 +110,46 @@ pub(super) async fn endpoint(
 		return Err(TransactionsError::PlayerMissing);
 	};
 
-	use futures::future::try_join_all;
 	let transactions_raw = Transaction::find()
 		.filter(transaction::Column::PlayerId.eq(player.id))
 		.all(&state.database)
 		.await?;
 
-	// this case should never happen since this endpoint is pulling all
-	// transactions made by user
-	// instead: you should be calling on a specific transaction id that you get from
-	// getting your own cosmetics, and fetch that one
-	let transactions = try_join_all(transactions_raw.into_iter().map(|transaction| {
-		let db = &state.database;
-		async move {
-			let buyer = if let Some(recipient) = transaction.buyer {
-				User::find_by_id(recipient)
-					.one(db)
-					.await?
-					.map(|rec| rec.minecraft_uuid)
-			} else {
-				None
-			};
+	let buyer_ids = transactions_raw.iter().filter_map(|row| row.buyer).collect::<Vec<_>>();
+	let buyers = if buyer_ids.is_empty() {
+		HashMap::new()
+	} else {
+		User::find()
+			.select_only()
+			.columns([user::Column::Id, user::Column::MinecraftUuid])
+			.filter(user::Column::Id.into_expr().eq(PgFunc::any(buyer_ids)))
+			.into_tuple::<(i32, Uuid)>()
+			.all(&state.database)
+			.await?
+			.into_iter()
+			.collect::<HashMap<_, _>>()
+	};
 
-			Ok::<_, TransactionsError>(TransactionInfo {
-				id: transaction.id,
-				provider: transaction.provider,
-				provider_transaction_id: transaction.provider_transaction_id,
-				status: transaction.status,
-				raw_metadata: transaction.raw_metadata,
-				buyer,
-				amount_minor: transaction
-					.amount_minor
-					.filter(|_| transaction.buyer.is_none_or(|id| id == player.id)),
-				currency: transaction
-					.currency
-					.filter(|_| transaction.buyer.is_none_or(|id| id == player.id)),
-				discount_minor: transaction
-					.discount_minor
-					.filter(|_| transaction.buyer.is_none_or(|id| id == player.id)),
-			})
-		}
-	}))
-	.await?;
+	let transactions = transactions_raw
+		.into_iter()
+		.map(|transaction| TransactionInfo {
+			id: transaction.id,
+			provider: transaction.provider,
+			provider_transaction_id: transaction.provider_transaction_id,
+			status: transaction.status,
+			raw_metadata: transaction.raw_metadata,
+			buyer: transaction.buyer.and_then(|id| buyers.get(&id).copied()),
+			amount_minor: transaction
+				.amount_minor
+				.filter(|_| transaction.buyer.is_none_or(|id| id == player.id)),
+			currency: transaction
+				.currency
+				.filter(|_| transaction.buyer.is_none_or(|id| id == player.id)),
+			discount_minor: transaction
+				.discount_minor
+				.filter(|_| transaction.buyer.is_none_or(|id| id == player.id)),
+		})
+		.collect();
 
 	Ok(Json(TransactionsResponse { transactions }))
 }

@@ -1,22 +1,10 @@
-use std::{io::Cursor, sync::Arc};
-
-use image::{ImageFormat, RgbaImage};
 use plusrenderer::{
 	container::MANIFEST,
 	issues::{Issue, IssueCode, Level, Mode, path},
-	nameplate::{
-		LoadOptions, Loaded, NameplateAsset, Skip, Source,
-		layout::reference_inputs,
-		load,
-		raster::{RasterOptions, raster},
-	},
+	nameplate::{LoadOptions, Loaded, Skip, Source, load},
 };
 
-use super::{EngineError, EngineIssue, IssueLevel, NameplateEngine};
-
-const COVER_LINES: u8 = 2;
-const COVER_NAME_WIDTH: i32 = 96;
-const COVER_SCALE: u8 = 4;
+use super::{EngineIssue, IssueLevel, NameplateEngine};
 
 pub(crate) struct Core;
 
@@ -28,70 +16,6 @@ impl NameplateEngine for Core {
 			| Loaded::Invalid(issues) => issues.into_iter().map(engine_issue).collect(),
 			Loaded::Skipped(skip) => vec![engine_issue(skipped(skip))],
 		}
-	}
-
-	fn cover(
-		bundle: &[u8],
-		variant_key: Option<&str>,
-	) -> Result<Option<Vec<u8>>, EngineError> {
-		let asset = loaded_asset(bundle)?;
-		let variant = match variant_key {
-			None => 0,
-			Some(key) => asset
-				.variants
-				.iter()
-				.position(|variant| variant.key == key)
-				.ok_or_else(|| {
-					EngineError(format!("The bundle has no variant named {key:?}"))
-				})?,
-		};
-		let variant = u16::try_from(variant)
-			.map_err(|_| EngineError("The bundle has too many variants".to_string()))?;
-		let block = reference_inputs()
-			.into_iter()
-			.find(|input| {
-				input.line_count == COVER_LINES
-					&& input.name_width == COVER_NAME_WIDTH
-					&& !input.badge
-			})
-			.ok_or_else(|| EngineError("The engine has no cover layout".to_string()))?;
-		let options = RasterOptions {
-			variant,
-			block,
-			scale: COVER_SCALE,
-			..RasterOptions::default()
-		};
-		let Some(drawn) = raster(&asset, &options) else {
-			return Ok(None);
-		};
-		let image = drawn.image;
-		if image.width == 0 || image.height == 0 {
-			return Ok(None);
-		}
-		let image = RgbaImage::from_raw(image.width, image.height, image.rgba)
-			.ok_or_else(|| {
-				EngineError("The cover raster has the wrong size".to_string())
-			})?;
-		let mut png = Cursor::new(Vec::new());
-		image
-			.write_to(&mut png, ImageFormat::Png)
-			.map_err(|error| {
-				EngineError(format!("Unable to encode the cover: {error}"))
-			})?;
-		Ok(Some(png.into_inner()))
-	}
-}
-
-fn loaded_asset(bundle: &[u8]) -> Result<Arc<NameplateAsset>, EngineError> {
-	match load(Source::Zip(bundle), &LoadOptions::default()) {
-		Loaded::Asset { asset, .. } => Ok(asset),
-		Loaded::Draft { issues, .. } | Loaded::Invalid(issues) => Err(EngineError(
-			format!("The bundle does not load: {}", describe(&issues)),
-		)),
-		Loaded::Skipped(skip) => Err(EngineError(format!(
-			"The bundle does not load: {}",
-			describe(&[skipped(skip)])
-		))),
 	}
 }
 
@@ -106,15 +30,6 @@ pub(crate) fn skipped(skip: Skip) -> Issue {
 				.name("missing", &missing.join(", "))
 		}
 	}
-}
-
-fn describe(issues: &[Issue]) -> String {
-	issues
-		.iter()
-		.filter(|issue| issue.level == Level::Error)
-		.map(|issue| format!("{} at {}", issue.code.as_str(), issue.path))
-		.collect::<Vec<_>>()
-		.join("; ")
 }
 
 pub(crate) fn engine_issue(issue: Issue) -> EngineIssue {
@@ -133,8 +48,6 @@ pub(crate) fn engine_issue(issue: Issue) -> EngineIssue {
 
 #[cfg(test)]
 mod tests {
-	use image::{ImageFormat, load_from_memory_with_format};
-
 	use super::Core;
 	use crate::api::v0::cosmetics::{
 		engine::tests::{nested, zip},
@@ -184,24 +97,5 @@ mod tests {
 			NameplateBundle::read(&nested("wardrobe_plate/", KIT)),
 			Err(NameplateBundleError::NestedManifest(name)) if name == "wardrobe_plate/manifest.json"
 		));
-	}
-
-	#[test]
-	fn covers_are_pngs_that_follow_the_variant() {
-		let kit = zip(KIT);
-		let png = Core::cover(&kit, None).expect("the cover renders").expect("the kit draws a cover");
-		let image = load_from_memory_with_format(&png, ImageFormat::Png).expect("a PNG").to_rgba8();
-		let (width, height) = image.dimensions();
-		assert!((96..=2048).contains(&width) && (18..=1024).contains(&height), "{width}x{height}");
-		assert!(width > height);
-		let drawn = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
-		assert!(drawn * 4 >= (width * height) as usize, "{drawn}");
-
-		let ember = Core::cover(&kit, Some("ember")).expect("renders");
-		let frost = Core::cover(&kit, Some("frost")).expect("renders");
-		assert_eq!(Some(png), ember);
-		assert_ne!(ember, frost);
-		assert!(Core::cover(&kit, Some("lava")).is_err());
-		assert!(Core::cover(&broken_kit(), None).is_err());
 	}
 }

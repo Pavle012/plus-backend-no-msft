@@ -15,7 +15,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 use super::{AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth};
-use crate::api::{ApiState, permissions::Caller};
+use crate::api::{ApiState, admin_audit, permissions::Caller};
 
 const MAX_TITLE: usize = 100;
 const MAX_BODY: usize = 2000;
@@ -211,7 +211,8 @@ pub(super) async fn create_note_endpoint(
 		Caller::Player(player) => Some(player.id),
 		Caller::Key { .. } => None,
 	});
-	row.insert(&state.database).await.map_err(unknown_tag)?;
+	let note = row.insert(&state.database).await.map_err(unknown_tag)?;
+	admin_audit::note_target("note_id", note.id);
 
 	Ok(StatusCode::NO_CONTENT)
 }
@@ -254,10 +255,11 @@ pub(super) async fn create_tag_endpoint(
 	_auth: PrivateAnalyticsAuth,
 	Json(body): Json<TagBody>,
 ) -> Result<StatusCode, AnalyticsError> {
-	checked_tag(body, ActiveValue::NotSet)?
+	let tag = checked_tag(body, ActiveValue::NotSet)?
 		.insert(&state.database)
 		.await
 		.map_err(tag_conflict)?;
+	admin_audit::note_target("note_tag_id", tag.id);
 
 	Ok(StatusCode::NO_CONTENT)
 }

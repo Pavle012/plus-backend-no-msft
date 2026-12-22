@@ -10,14 +10,16 @@ use entities::{
 	gift_code, gift_code_attempt, gift_code_group_claim, gift_code_redemption, prelude::*,
 	sea_orm_active_enums::TransactionProvider, user,
 };
+use futures::future::join_all;
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
-	PaginatorTrait, QueryFilter, QuerySelect, Set, SqlErr, Statement, TransactionTrait,
-	sea_query::OnConflict,
+	PaginatorTrait, QueryFilter, QuerySelect, RuntimeErr, Set, SqlErr, Statement,
+	TransactionTrait, sea_query::OnConflict,
 };
 use serde::Deserialize;
 use serde_json::{from_value, json, to_value};
+use tokio::sync::Semaphore;
 
 use super::{
 	EventError,
@@ -37,6 +39,11 @@ use crate::{
 const MAX_LOGGED_INPUT: usize = 64;
 const GUESSES_PER_HOUR: i64 = 20;
 const ADDRESS_LOCK_TIMEOUT_MS: u64 = 3_000;
+const CODE_LOCK_TIMEOUT_MS: u64 = 3_000;
+/// Redemptions of one popular code queue here instead of holding every
+/// pooled connection while they wait for its row.
+static REDEEMING: Semaphore = Semaphore::const_new(6);
+const LOCK_NOT_AVAILABLE: &str = "55P03";
 const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -155,6 +162,7 @@ async fn redeem(
 			.collect(),
 	};
 
+	let redeeming = REDEEMING.acquire().await;
 	let txn = state.database.begin().await?;
 	let address_wait = match &caller.ip_hash {
 		Some(hash) => address_wait(&txn, hash).await?,
@@ -189,11 +197,17 @@ async fn redeem(
 		Err(rejection) => record_failure(&txn, &caller, &target, rejection.outcome).await?,
 	}
 	txn.commit().await?;
+	drop(redeeming);
 
 	let (rewards, granted) = result.map_err(|rejection| rejection.error)?;
-	for (reward, granted) in rewards.iter().zip(&granted) {
-		deliver(&state, player.minecraft_uuid, reward, granted).await;
-	}
+	// All at once: awaited in turn, a dropped request would lose the later ones.
+	join_all(
+		rewards
+			.iter()
+			.zip(&granted)
+			.map(|(reward, granted)| deliver(&state, player.minecraft_uuid, reward, granted)),
+	)
+	.await;
 	Ok(Json(granted))
 }
 
@@ -268,11 +282,24 @@ async fn attempt(
 		),
 		None => None,
 	};
+	txn.execute_unprepared(&format!(
+		"SET LOCAL lock_timeout = '{CODE_LOCK_TIMEOUT_MS}ms'"
+	))
+	.await?;
 	let code = GiftCode::find_by_id(found.id)
 		.lock_exclusive()
 		.one(txn)
-		.await?
+		.await
+		.map_err(|error| {
+			if lock_timed_out(&error) {
+				Rejection::new(Outcome::RateLimited, EventError::RateLimited(BUSY_WAIT))
+			} else {
+				error.into()
+			}
+		})?
 		.ok_or_else(unknown)?;
+	txn.execute_unprepared("SET LOCAL lock_timeout = DEFAULT")
+		.await?;
 	let settings = Settings::of(&code, group.as_ref());
 
 	let now = Utc::now().fixed_offset();
@@ -379,6 +406,16 @@ async fn attempt(
 	})?;
 
 	Ok((rewards, granted))
+}
+
+fn lock_timed_out(error: &DbErr) -> bool {
+	let DbErr::Query(RuntimeErr::SqlxError(error)) = error else {
+		return false;
+	};
+	error
+		.as_database_error()
+		.and_then(|error| error.code())
+		.is_some_and(|code| code == LOCK_NOT_AVAILABLE)
 }
 
 async fn record(

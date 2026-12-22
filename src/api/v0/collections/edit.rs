@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde::Serialize;
 
+use super::list::COLLECTIONS;
 use crate::api::{
 	ApiState,
 	permissions::{Require, perm},
@@ -206,6 +207,7 @@ async fn endpoint(
 	}
 
 	let collection = active.update(&state.database).await?;
+	COLLECTIONS.invalidate(&()).await;
 
 	Ok(Json(EditResponse {
 		id: collection.id,

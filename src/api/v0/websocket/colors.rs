@@ -8,7 +8,7 @@ use entities::{
 };
 use sea_orm::{
 	ColumnTrait as _, ConnectionTrait, DbErr, EntityTrait as _, QueryFilter as _,
-	Set, TransactionTrait,
+	QuerySelect as _, Set, TransactionTrait, sea_query::extension::postgres::PgFunc,
 };
 use uuid::Uuid;
 
@@ -449,36 +449,43 @@ pub(crate) async fn load_owned_palettes(
 	db: &impl ConnectionTrait,
 	player_id: i32,
 ) -> Result<OwnedPalettes, DbErr> {
+	let stored = load_colors(db, player_id).await?;
+	if stored == StoredColors::default() {
+		return Ok(OwnedPalettes::default());
+	}
 	let owned = Cosmetic::find()
+		.select_only()
+		.column(cosmetic::Column::Id)
 		.filter(may_wear(player_id))
+		.into_tuple::<i32>()
 		.all(db)
 		.await?
 		.into_iter()
-		.map(|cosmetic| cosmetic.id)
 		.collect::<HashSet<_>>();
-	if owned.is_empty() {
-		return Ok(OwnedPalettes::default());
-	}
-	Ok(load_colors(db, player_id).await?.owned_palettes(&owned))
+	Ok(stored.owned_palettes(&owned))
 }
 
 pub(crate) async fn load_colors_for_players(
 	db: &impl ConnectionTrait,
-	players: &[Uuid],
+	players: &HashMap<i32, Uuid>,
 ) -> Result<HashMap<Uuid, StoredColors>, DbErr> {
 	if players.is_empty() {
 		return Ok(HashMap::new());
 	}
 
+	let ids = players.keys().copied().collect::<Vec<_>>();
 	let mut rows: HashMap<Uuid, Vec<player_cosmetic_colors::Model>> = HashMap::new();
-	for (row, user) in PlayerCosmeticColors::find()
-		.find_also_related(User)
-		.filter(user::Column::MinecraftUuid.is_in(players.to_vec()))
+	for row in PlayerCosmeticColors::find()
+		.filter(
+			player_cosmetic_colors::Column::PlayerId
+				.into_expr()
+				.eq(PgFunc::any(ids)),
+		)
 		.all(db)
 		.await?
 	{
-		if let Some(user) = user {
-			rows.entry(user.minecraft_uuid).or_default().push(row);
+		if let Some(player) = players.get(&row.player_id) {
+			rows.entry(*player).or_default().push(row);
 		}
 	}
 

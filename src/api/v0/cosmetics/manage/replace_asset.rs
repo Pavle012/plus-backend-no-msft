@@ -17,9 +17,10 @@ use sea_orm::{
 };
 use serde::Serialize;
 
-use super::create::{UploadError, automatic_nameplate_cover, parse_skip_player, store_cosmetic_file};
+use super::create::{UploadError, store_cosmetic_file};
 use crate::api::{
 	ApiState,
+	admin_audit,
 	permissions::{Require, perm},
 	v0::cosmetics::{
 		engine::BundleAnalysis, limits::REPLACE_ASSET_BODY_LIMIT, nameplate::EngineIssue,
@@ -74,9 +75,10 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Replace a cosmetic's file")
 		.description(
 			"Uploads a new model, texture, or emote bundle for an existing cosmetic \
-			 (or a single variant) and re-renders its cover, keeping its id, \
-			 ownership, and product. The previous asset is left in storage. Admin \
-			 password required.",
+			 (or a single variant), keeping its id, cover, ownership, and product. \
+			 The animated preview is dropped since it shows the old file; upload a \
+			 fresh cover with /set-cover. The previous asset is left in storage. \
+			 Requires `MANAGE_COSMETICS`.",
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::OK.as_u16() }, Json<ReplaceAssetResponse>, _>(
@@ -123,9 +125,6 @@ struct ReplaceAssetRequest {
 	cosmetic_id: i32,
 	#[schemars(with = "String")]
 	file: String,
-	/// Render the cover and preview without the player model (default true for
-	/// pets, else false). Not for emotes.
-	skip_player: Option<bool>,
 }
 
 impl OperationInput for FileUpload {
@@ -167,7 +166,6 @@ async fn endpoint(
 
 	let mut cosmetic_id = None;
 	let mut file_data = None;
-	let mut skip_player = None;
 	let mut content_type = None;
 	let mut extension = "png".to_string();
 
@@ -175,9 +173,6 @@ async fn endpoint(
 		match field.name() {
 			Some("cosmetic_id") => {
 				cosmetic_id = field.text().await?.trim().parse::<i32>().ok();
-			}
-			Some("skip_player") => {
-				skip_player = parse_skip_player(&field.text().await?)?;
 			}
 			Some("file") => {
 				if let Some(file_name) = field.file_name()
@@ -193,6 +188,7 @@ async fn endpoint(
 	}
 
 	let cosmetic_id = cosmetic_id.ok_or(ReplaceAssetError::InvalidId)?;
+	admin_audit::note_target("cosmetic_id", cosmetic_id);
 	let data = file_data.ok_or(UploadError::MissingFile)?;
 
 	let Some(cosmetic) = Cosmetic::find_by_id(cosmetic_id)
@@ -217,14 +213,9 @@ async fn endpoint(
 		.map(|row| row.variant_key.as_deref())
 		.collect();
 
-	let slots = super::render_cover::cosmetic_slots(&state.database, &cosmetic).await?;
 	let stored = store_cosmetic_file(
 		&state,
 		&cosmetic.r#type,
-		&slots,
-		cosmetic.model_variant.as_deref(),
-		None,
-		skip_player,
 		data,
 		extension,
 		content_type,
@@ -232,40 +223,15 @@ async fn endpoint(
 	)
 	.await?;
 	let asset = stored.asset;
+	let cover_asset_id = cosmetic.cover_asset_id;
 
-	let mut covers = Vec::new();
-	if let Some(bundle) = &stored.nameplate {
-		for row in std::iter::once(&cosmetic).chain(&shared) {
-			if let Some(cover) =
-				automatic_nameplate_cover(&state, bundle.clone(), row.variant_key.clone())
-					.await
-			{
-				covers.push((row.id, cover));
-			}
-		}
-	}
-	let own_cover = covers
-		.iter()
-		.find(|(id, _)| *id == cosmetic.id)
-		.map(|(_, cover)| *cover);
-
-	// A failed render keeps the old cover and preview rather than none.
-	let (cover_asset_id, preview_asset_id) = next_renders(
-		stored.renders,
-		own_cover,
-		stored.render_skipped,
-		cosmetic.cover_asset_id,
-		cosmetic.preview_asset_id,
-	);
-	let cosmetic_id = cosmetic.id;
 	let shared_asset_id = match cosmetic.r#type {
 		CosmeticType::Nameplate => cosmetic.asset_id,
 		_ => None,
 	};
 	let mut active: cosmetic::ActiveModel = cosmetic.into();
 	active.asset_id = Set(Some(asset.id));
-	active.cover_asset_id = Set(cover_asset_id);
-	active.preview_asset_id = Set(preview_asset_id);
+	active.preview_asset_id = Set(None);
 
 	let txn = state.database.begin().await?;
 	let updated = active.update(&txn).await?;
@@ -277,13 +243,6 @@ async fn endpoint(
 			.exec(&txn)
 			.await?;
 	}
-	for (id, cover) in covers.into_iter().filter(|(id, _)| *id != cosmetic_id) {
-		Cosmetic::update_many()
-			.col_expr(cosmetic::Column::CoverAssetId, Expr::value(cover))
-			.filter(cosmetic::Column::Id.eq(id))
-			.exec(&txn)
-			.await?;
-	}
 	txn.commit().await?;
 
 	crate::api::v0::cosmetics::notify_catalog_updated(&state);
@@ -292,32 +251,17 @@ async fn endpoint(
 		cosmetic_id: updated.id,
 		asset_id: asset.id,
 		cover_asset_id,
-		preview_asset_id,
+		preview_asset_id: None,
 		warnings: stored.warnings,
 		analysis: stored.analysis,
 	}))
-}
-
-fn next_renders(
-	rendered: Option<(i32, Option<i32>)>,
-	own_cover: Option<i32>,
-	render_skipped: bool,
-	cover: Option<i32>,
-	preview: Option<i32>,
-) -> (Option<i32>, Option<i32>) {
-	let kept_preview = if render_skipped { None } else { preview };
-	match (rendered, own_cover) {
-		(Some((cover, preview)), _) => (Some(cover), preview),
-		(None, Some(cover)) => (Some(cover), kept_preview),
-		(None, None) => (cover, kept_preview),
-	}
 }
 
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
 
-	use super::{ReplaceAssetResponse, next_renders};
+	use super::ReplaceAssetResponse;
 	use crate::api::v0::cosmetics::nameplate::{EngineIssue, IssueLevel};
 
 	#[test]
@@ -351,13 +295,5 @@ mod tests {
 			"names": { "layer": "frame" }
 		}]);
 		assert_eq!(response(vec![warning]), warned);
-	}
-
-	#[test]
-	fn renders_replace_the_cover_and_preview_unless_they_failed() {
-		assert_eq!(next_renders(None, None, true, Some(3), Some(4)), (Some(3), None));
-		assert_eq!(next_renders(None, None, false, Some(3), Some(4)), (Some(3), Some(4)));
-		assert_eq!(next_renders(Some((8, None)), None, false, Some(3), Some(4)), (Some(8), None));
-		assert_eq!(next_renders(Some((8, Some(9))), None, false, Some(3), Some(4)), (Some(8), Some(9)));
 	}
 }

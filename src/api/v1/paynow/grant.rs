@@ -77,6 +77,25 @@ pub(super) async fn grant_lines(
 	for line in lines {
 		recipients.push(User::get_or_create(txn, recipient_of(line, context.player)).await?.id);
 	}
+	// Groups before players, the order `create` takes them in, so a variant
+	// uploaded mid-checkout is either granted here or copied from these grants.
+	let product_ids: Vec<String> = lines.iter().map(|line| line.product_id.clone()).collect();
+	let mut group_ids: Vec<i32> = resolve_products(txn, &product_ids, false)
+		.await?
+		.values()
+		.filter_map(|product| match product {
+			Product::CosmeticGroup { group_id, .. } => Some(*group_id),
+			_ => None,
+		})
+		.collect();
+	group_ids.sort_unstable();
+	group_ids.dedup();
+	for group_id in group_ids {
+		CosmeticGroup::find_by_id(group_id)
+			.lock_shared()
+			.one(txn)
+			.await?;
+	}
 	ownership::lock_players(txn, recipients).await?;
 
 	for line in lines {

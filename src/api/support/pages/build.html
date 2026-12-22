@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Test build · Polyfrost Support</title>
+<style>
+:root {
+	--bg: #f4f6fa;
+	--card: #ffffff;
+	--text: #141821;
+	--muted: #5b6475;
+	--accent: #1f6feb;
+	--accent-text: #ffffff;
+	--border: #dde2ec;
+	--danger: #c93c37;
+	color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #0f1218;
+		--card: #171b23;
+		--text: #e8ecf3;
+		--muted: #9aa3b5;
+		--accent: #4c8dff;
+		--accent-text: #0b0e13;
+		--border: #262c38;
+		--danger: #ff7b72;
+	}
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	min-height: 100vh;
+	display: grid;
+	place-items: center;
+	padding: 16px;
+	background: var(--bg);
+	color: var(--text);
+	font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main {
+	width: 100%;
+	max-width: 440px;
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: 14px;
+	padding: 28px 24px;
+}
+h1 { font-size: 1.25rem; margin: 0 0 8px; }
+p { color: var(--muted); margin: 0 0 20px; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0 0 24px; text-align: left; }
+dt { color: var(--muted); }
+dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+dd.hash { font: 0.8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 400; }
+button {
+	display: block;
+	width: 100%;
+	padding: 11px 16px;
+	border-radius: 10px;
+	border: 1px solid var(--accent);
+	background: var(--accent);
+	color: var(--accent-text);
+	font: inherit;
+	font-weight: 600;
+	cursor: pointer;
+}
+button:disabled { opacity: 0.6; cursor: default; }
+.note { color: var(--muted); font-size: 0.9rem; margin: 16px 0 0; }
+.error { color: var(--danger); margin-top: 16px; min-height: 1.5em; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+	<h1 id="heading">Loading…</h1>
+	<p id="text"></p>
+	<dl id="details" hidden>
+		<dt>File</dt><dd id="file"></dd>
+		<dt>Project</dt><dd id="project"></dd>
+		<dt>Size</dt><dd id="size"></dd>
+		<dt>Uploaded by</dt><dd id="uploader"></dd>
+		<dt>Ticket</dt><dd id="ticket"></dd>
+		<dt>SHA-256</dt><dd class="hash" id="hash"></dd>
+	</dl>
+	<button type="button" id="download" hidden>Download</button>
+	<p class="note" id="note" hidden></p>
+	<div class="error" id="error" role="alert"></div>
+</main>
+<script>
+(() => {
+	const $ = (id) => document.getElementById(id);
+	const token = new URLSearchParams(location.search).get("t") || "";
+	const id = location.pathname.split("/").filter(Boolean).pop() || "";
+	const base = "/support/builds/" + encodeURIComponent(id);
+
+	function finish(heading, text) {
+		$("heading").textContent = heading;
+		$("text").textContent = text;
+		$("details").hidden = true;
+		$("download").hidden = true;
+		$("note").hidden = true;
+	}
+
+	function expired() {
+		finish("This link has expired", "Ask in your ticket if you still need this test build.");
+	}
+
+	function bad() {
+		$("heading").textContent = "Don't use this test build";
+		$("text").textContent = "It has a problem. The developer will send a new one in your ticket.";
+		$("download").hidden = true;
+		$("note").hidden = true;
+	}
+
+	function size(bytes) {
+		if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+		if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+		return bytes + " bytes";
+	}
+
+	async function load() {
+		if (!token || !id) return expired();
+		const response = await fetch(base + "/info?t=" + encodeURIComponent(token));
+		if (response.status === 410 || response.status === 400 || response.status === 404) return expired();
+		const info = await response.json().catch(() => ({}));
+		if (!response.ok) throw new Error(info.message || "Something went wrong. Try again.");
+		$("file").textContent = info.file_name;
+		$("project").textContent = info.project;
+		$("size").textContent = size(info.size_bytes);
+		$("uploader").textContent = info.uploaded_by_name || "The Polyfrost team";
+		$("ticket").textContent = "#" + info.ticket_number;
+		$("hash").textContent = info.sha256;
+		$("details").hidden = false;
+		if (info.bad) return bad();
+		$("heading").textContent = "Test build for ticket #" + info.ticket_number;
+		$("text").textContent = "A developer sent you this build to test a fix. Check that the details match what they told you in your ticket.";
+		$("note").textContent = "This link works until " + new Date(info.expires_at).toLocaleDateString() + ".";
+		$("note").hidden = false;
+		$("download").hidden = false;
+	}
+
+	$("download").addEventListener("click", async () => {
+		$("download").disabled = true;
+		$("error").textContent = "";
+		try {
+			const response = await fetch(base + "/download?t=" + encodeURIComponent(token), { method: "POST" });
+			const body = await response.json().catch(() => ({}));
+			if (response.status === 410 && body.error === "bad") return bad();
+			if (response.status === 410) return expired();
+			if (!response.ok || !body.url) throw new Error(body.message || "Something went wrong. Try again.");
+			location.href = body.url;
+		} catch (error) {
+			$("error").textContent = error.message;
+		} finally {
+			$("download").disabled = false;
+		}
+	});
+
+	load().catch((error) => {
+		$("heading").textContent = "Something went wrong";
+		$("error").textContent = error.message;
+	});
+})();
+</script>
+</body>
+</html>
