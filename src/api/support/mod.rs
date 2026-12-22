@@ -34,6 +34,7 @@ mod link;
 mod localized;
 mod logs;
 mod macros;
+mod mclogs;
 mod messages;
 mod outage;
 mod outcomes;

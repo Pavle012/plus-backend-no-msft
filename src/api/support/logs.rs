@@ -145,7 +145,7 @@ fn after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 	line.find(key).map(|at| &line[at + key.len()..])
 }
 
-fn kind_of(lower: &str, file_name: &str) -> Option<LogKind> {
+pub(super) fn kind_of(lower: &str, file_name: &str) -> Option<LogKind> {
 	let name = file_name.to_ascii_lowercase();
 	if name.starts_with("hs_err")
 		|| lower

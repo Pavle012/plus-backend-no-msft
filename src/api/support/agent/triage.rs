@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use entities::{
@@ -15,13 +15,14 @@ use sea_orm::{
 	EntityTrait,
 	QueryFilter,
 	QuerySelect,
+	QueryTrait,
 	sea_query::Expr
 };
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-	api::support::{SupportResult, settings::SupportAgentSettings},
+	api::support::{SupportResult, mclogs, settings::SupportAgentSettings},
 	utils::encryption::MessageCipher
 };
 
@@ -196,7 +197,8 @@ pub(in crate::api) struct Waiting {
 	pub(in crate::api) whisper: bool,
 	pub(in crate::api) first_contact_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) last_contact_at: Option<DateTime<FixedOffset>>,
-	pub(in crate::api) last_complete: bool
+	pub(in crate::api) last_complete: bool,
+	pub(in crate::api) importing_until: Option<DateTime<FixedOffset>>
 }
 
 impl Waiting {
@@ -208,16 +210,18 @@ impl Waiting {
 			return None;
 		}
 		let last = self.last_contact_at?;
-		if self.last_complete {
-			return Some(last);
-		}
-		// Each message restarts the window, so "hello?" would keep pushing the
-		// answer back without a limit from the first one.
-		let window = quiet_window(agent);
-		let limit = self
-			.first_contact_at
-			.map_or(last, |first| first + window.max(LONGEST_WAIT));
-		Some((last + window).min(limit.max(last)))
+		let ready = if self.last_complete {
+			last
+		} else {
+			// Each message restarts the window, so "hello?" would keep pushing the
+			// answer back without a limit from the first one.
+			let window = quiet_window(agent);
+			let limit = self
+				.first_contact_at
+				.map_or(last, |first| first + window.max(LONGEST_WAIT));
+			(last + window).min(limit.max(last))
+		};
+		Some(self.importing_until.map_or(ready, |until| ready.max(until)))
 	}
 }
 
@@ -245,6 +249,7 @@ pub(in crate::api) async fn waiting(
 		.collect();
 	let files = attachment_counts(db, rows.iter().map(|row| row.id).collect()).await?;
 	let mut found = Waiting::default();
+	let mut linked = Vec::new();
 	for row in rows {
 		if row.to_agent {
 			found.whisper = true;
@@ -253,6 +258,11 @@ pub(in crate::api) async fn waiting(
 		}
 		let text = cipher.decrypt(&row.content)?;
 		let attached = files.get(&row.id).copied().unwrap_or(0);
+		let names: Vec<String> =
+			mclogs::ids(&text).iter().map(|id| mclogs::file_name(id)).collect();
+		if !names.is_empty() {
+			linked.push((row.created_at, names));
+		}
 		if found.last_contact_at.is_none_or(|last| row.created_at >= last) {
 			found.last_contact_at = Some(row.created_at);
 			found.last_complete = complete(&text, attached);
@@ -266,7 +276,44 @@ pub(in crate::api) async fn waiting(
 			);
 		}
 	}
+	found.importing_until = importing_until(db, ticket_id, linked).await?;
 	Ok(found)
+}
+
+/// mclo.gs links are imported after the message lands, so a turn waits for the
+/// logs, but never past the import deadline.
+async fn importing_until(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	linked: Vec<(DateTime<FixedOffset>, Vec<String>)>
+) -> SupportResult<Option<DateTime<FixedOffset>>> {
+	if linked.is_empty() {
+		return Ok(None);
+	}
+	let names: Vec<&String> = linked.iter().flat_map(|(_, names)| names).collect();
+	let messages = SupportMessages::find()
+		.select_only()
+		.column(support_messages::Column::Id)
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.into_query();
+	let imported: HashSet<String> = SupportAttachments::find()
+		.select_only()
+		.column(support_attachments::Column::FileName)
+		.filter(support_attachments::Column::MessageId.in_subquery(messages))
+		.filter(support_attachments::Column::FileName.is_in(names))
+		.into_tuple::<String>()
+		.all(db)
+		.await?
+		.into_iter()
+		.collect();
+	let per_link = TimeDelta::from_std(mclogs::IMPORT_PER_LINK).unwrap_or(LONGEST_WAIT);
+	Ok(linked
+		.into_iter()
+		.filter_map(|(sent, names)| {
+			let missing = names.iter().filter(|name| !imported.contains(*name)).count();
+			(missing > 0).then(|| sent + per_link * i32::try_from(missing).unwrap_or(i32::MAX))
+		})
+		.max())
 }
 
 #[cfg(test)]
@@ -297,6 +344,26 @@ mod tests {
 		assert_eq!(ready(30, 50), 60);
 		assert_eq!(ready(180, 170), 180);
 		assert_eq!(ready(180, 200), 200);
+	}
+
+	#[test]
+	fn a_turn_waits_for_linked_logs_to_import() {
+		let sent = DateTime::UNIX_EPOCH.fixed_offset();
+		let agent = SupportAgentSettings::default();
+		let ready = |importing: Option<i64>| {
+			let waiting = Waiting {
+				needs_turn: true,
+				first_contact_at: Some(sent),
+				last_contact_at: Some(sent),
+				last_complete: true,
+				importing_until: importing.map(|secs| sent + TimeDelta::seconds(secs)),
+				..Waiting::default()
+			};
+			(waiting.ready_at(&agent).unwrap() - sent).num_seconds()
+		};
+		assert_eq!(ready(None), 0);
+		assert_eq!(ready(Some(35)), 35);
+		assert_eq!(ready(Some(-5)), 0);
 	}
 
 	#[test]

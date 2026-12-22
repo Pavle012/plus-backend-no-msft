@@ -66,6 +66,7 @@ use crate::{
 			intake::Landing,
 			logs,
 			macros::{self, Changes, MacroActions},
+			mclogs,
 			player::{announce_messages, announce_ticket},
 			projects,
 			realtime,
@@ -713,6 +714,7 @@ async fn first_contact_message(
 
 async fn run_each(state: &ApiState, ticket_id: Uuid, message_ids: Vec<i64>) {
 	for message_id in message_ids {
+		mclogs::attach(state, ticket_id, message_id).await;
 		let intake = match logs::on_message(state, ticket_id, message_id).await {
 			Ok(intake) => intake,
 			Err(error) => {

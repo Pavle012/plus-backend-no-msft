@@ -240,7 +240,8 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 the ACK/RUN classifier should place) and `ready_at`, when the quiet window \
 			 ends and a turn may start. A message that already looks complete (a \
 			 question mark, a file, a link, a pasted log or more than 12 words) has no \
-			 quiet window, so its `ready_at` is when it was sent. Plain \
+			 quiet window, so its `ready_at` is when it was sent, or 13 seconds \
+			 later per mclo.gs link, so the linked logs can be imported first. Plain \
 			 acknowledgements send no event, except during a Solved check. A \
 			 greeting-only ticket sends no `ticket_created` and no `message` while it's \
 			 held; its next contact message arrives as `message`. `resync` means events \
