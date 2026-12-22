@@ -1129,7 +1129,7 @@ async fn finish_intake(
 	let fetched = match discord::download(
 		state.support_runtime.discord_fetch(),
 		&url,
-		settings.support.limits.max_stored_file_bytes
+		attachments::max_file_bytes(&attachment.file_name, &settings.support.limits)
 	)
 	.await
 	{
@@ -1168,19 +1168,21 @@ async fn finish_intake(
 			let used = attachments::used_today(&state.database, &message)
 				.await?
 				.saturating_sub(placeholder_bytes);
-			if used + size > settings.support.limits.daily_ticket_bytes {
+			let daily =
+				attachments::daily_cap(&file_name, settings.support.limits.daily_ticket_bytes);
+			if used + size > daily {
 				active.gone_at = Set(Some(Utc::now().fixed_offset()));
 				active.update(&state.database).await?;
 				let retry_at = attachments::daily_frees_at(
 					&state.database,
 					message.ticket_id,
 					size,
-					settings.support.limits.daily_ticket_bytes,
+					daily,
 					Some(attachment_id)
 				)
 				.await?;
 				let note = copy::daily_bytes(
-					settings.support.limits.daily_ticket_bytes,
+					daily,
 					&file_name,
 					&copy::discord_time(retry_at)
 				);
@@ -1225,7 +1227,7 @@ async fn finish_intake(
 			.await?;
 			return Ok(());
 		}
-		Fetched::Failed(_) => {
+		Fetched::Failed(_) | Fetched::OverDaily(_) => {
 			active.gone_at = Set(Some(Utc::now().fixed_offset()));
 		}
 	}

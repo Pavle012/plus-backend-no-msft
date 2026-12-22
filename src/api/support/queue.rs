@@ -588,14 +588,14 @@ fn discord_notes(
 	}
 	for (file, retry_at) in &claimed.over_daily {
 		notes.push(copy::daily_bytes(
-			settings.limits.daily_ticket_bytes,
+			attachments::daily_cap(file, settings.limits.daily_ticket_bytes),
 			file,
 			&copy::discord_time(*retry_at)
 		));
 	}
 	for file in too_big {
 		notes.push(copy::reference_too_big(
-			settings.limits.max_reference_bytes,
+			attachments::reference_cap(file, &settings.limits),
 			file
 		));
 	}
@@ -753,7 +753,8 @@ pub(super) async fn discord_entries(
 				dm_channel_id: dm_channel_id.to_owned(),
 				failed: false
 			},
-			Fetched::Failed(file) => Entry::Discord {
+			// Fetched again once it lands on a ticket, where storing applies the daily cap.
+			Fetched::Failed(file) | Fetched::OverDaily(file) => Entry::Discord {
 				file,
 				dm_channel_id: dm_channel_id.to_owned(),
 				failed: true

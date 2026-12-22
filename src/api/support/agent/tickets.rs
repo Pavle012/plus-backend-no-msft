@@ -62,6 +62,7 @@ use crate::{
 				AgentTicketPath,
 				HistoryPath,
 				audit::{AuditFinding, open_finding},
+				files,
 				handoff::{self, Handoff, Outcome, hand_off},
 				require_on,
 				tracked::{self, TrackedIssue},
@@ -286,6 +287,7 @@ pub(super) struct AgentAttachment {
 	message_id: i64,
 	kind: SupportAttachmentKind,
 	file_name: String,
+	content_type: String,
 	gone: bool
 }
 
@@ -827,6 +829,7 @@ pub(super) async fn get(
 					Some(Seen::Clean) => attachment.file_name.clone(),
 					_ => copy::SCREEN_WITHHELD.to_owned()
 				},
+				content_type: files::safe_type(&attachment.content_type),
 				gone: attachment.gone_at.is_some()
 			})
 			.collect(),

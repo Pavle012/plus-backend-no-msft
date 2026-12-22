@@ -394,6 +394,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			get_with(files::slice, files::slice_doc)
 		)
 		.api_route(
+			"/agent/support/attachments/{id}/media",
+			get_with(files::media, files::media_doc)
+		)
+		.api_route(
 			"/agent/support/articles",
 			get_with(library::articles, library::articles_doc)
 		)

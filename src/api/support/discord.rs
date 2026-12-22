@@ -733,7 +733,9 @@ pub(super) enum Fetched {
 	Reference(InboundAttachment),
 	WrongType(String),
 	TooBig(String),
-	Failed(InboundAttachment)
+	Failed(InboundAttachment),
+	/// Not downloaded: its reported size wouldn't fit the ticket's daily cap.
+	OverDaily(InboundAttachment)
 }
 
 pub(super) struct Intake {
@@ -749,7 +751,10 @@ impl Intake {
 			.filter(|fetched| {
 				matches!(
 					fetched,
-					Fetched::Stored { .. } | Fetched::Reference(_) | Fetched::Failed(_)
+					Fetched::Stored { .. }
+						| Fetched::Reference(_)
+						| Fetched::Failed(_)
+						| Fetched::OverDaily(_)
 				)
 			})
 			.count()
@@ -837,7 +842,8 @@ pub(super) async fn download_with_retries(
 
 pub(super) fn guess_kind(file_name: &str) -> SupportAttachmentKind {
 	match attachments::extension(file_name).as_deref() {
-		Some("png" | "jpg" | "gif" | "webp") => SupportAttachmentKind::Screenshot,
+		Some("png" | "jpg" | "gif" | "webp" | "mp4" | "mov" | "webm") =>
+			SupportAttachmentKind::Screenshot,
 		_ => attachments::kind_for(file_name, Sniffed::Text)
 	}
 }
@@ -847,7 +853,7 @@ pub(super) async fn prepare_download(
 	bytes: Vec<u8>,
 	settings: &SupportSettings
 ) -> Fetched {
-	if bytes.len() as u64 > settings.limits.max_stored_file_bytes {
+	if bytes.len() as u64 > attachments::max_file_bytes(&file.file_name, &settings.limits) {
 		return Fetched::Reference(file);
 	}
 	let Some(sniffed) = attachments::sniff(&bytes, &file.file_name) else {
@@ -871,7 +877,8 @@ pub(super) async fn prepare_download(
 pub(super) async fn fetch_files(
 	client: &Client,
 	settings: &SupportSettings,
-	files: &[InboundAttachment]
+	files: &[InboundAttachment],
+	mut used_today: u64
 ) -> Intake {
 	let limits = &settings.limits;
 	let mut fetched = Vec::new();
@@ -880,14 +887,22 @@ pub(super) async fn fetch_files(
 		file.file_name = attachments::clean_name(&file.file_name);
 		if !attachments::accepted_name(&file.file_name) {
 			fetched.push(Fetched::WrongType(file.file_name));
-		} else if file.size > limits.max_reference_bytes {
+			continue;
+		}
+		let cap = attachments::max_file_bytes(&file.file_name, limits);
+		if file.size > attachments::reference_cap(&file.file_name, limits) {
 			fetched.push(Fetched::TooBig(file.file_name));
-		} else if file.size > limits.max_stored_file_bytes {
+		} else if file.size > cap {
 			fetched.push(Fetched::Reference(file));
+		} else if !fits_daily(
+			&mut used_today,
+			&file.file_name,
+			file.size,
+			limits.daily_ticket_bytes
+		) {
+			fetched.push(Fetched::OverDaily(file));
 		} else {
-			match download_with_retries(client, &file.url, limits.max_stored_file_bytes)
-				.await
-			{
+			match download_with_retries(client, &file.url, cap).await {
 				Ok(bytes) => fetched.push(prepare_download(file, bytes, settings).await),
 				Err(FetchError::TooBig) => fetched.push(Fetched::Reference(file)),
 				Err(error) => {
@@ -902,6 +917,16 @@ pub(super) async fn fetch_files(
 		sent: files.len(),
 		max: limits.attachments_per_message
 	}
+}
+
+/// Keeps one message from buffering more than a daily cap of files. Storing re-checks
+/// the real sizes, since the ticket's usage can change before then.
+fn fits_daily(used_today: &mut u64, file_name: &str, size: u64, daily: u64) -> bool {
+	if *used_today + size > attachments::daily_cap(file_name, daily) {
+		return false;
+	}
+	*used_today += size;
+	true
 }
 
 pub(super) struct DiscordSource<'a> {
@@ -980,17 +1005,21 @@ async fn store_into(
 				kind
 			} => {
 				let size = prepared.bytes.len() as u64;
-				if used_today + size > settings.limits.daily_ticket_bytes {
+				let daily = attachments::daily_cap(
+					&file.file_name,
+					settings.limits.daily_ticket_bytes
+				);
+				if used_today + size > daily {
 					let retry_at = attachments::daily_frees_at(
 						db,
 						message.ticket_id,
 						size,
-						settings.limits.daily_ticket_bytes,
+						daily,
 						None
 					)
 					.await?;
 					stored.notes.push(copy::daily_bytes(
-						settings.limits.daily_ticket_bytes,
+						daily,
 						&file.file_name,
 						&copy::discord_time(retry_at)
 					));
@@ -1073,9 +1102,29 @@ async fn store_into(
 				wrong_type.push(name);
 				continue;
 			}
+			Fetched::OverDaily(file) => {
+				let daily = attachments::daily_cap(
+					&file.file_name,
+					settings.limits.daily_ticket_bytes
+				);
+				let retry_at = attachments::daily_frees_at(
+					db,
+					message.ticket_id,
+					file.size,
+					daily,
+					None
+				)
+				.await?;
+				stored.notes.push(copy::daily_bytes(
+					daily,
+					&file.file_name,
+					&copy::discord_time(retry_at)
+				));
+				continue;
+			}
 			Fetched::TooBig(name) => {
 				stored.notes.push(copy::reference_too_big(
-					settings.limits.max_reference_bytes,
+					attachments::reference_cap(&name, &settings.limits),
 					&name
 				));
 				continue;
@@ -1098,12 +1147,30 @@ async fn store_into(
 mod tests {
 	use chrono::TimeDelta;
 
-	use super::{cdn_url, typing_gap, url_expires_at};
+	use super::{cdn_url, fits_daily, typing_gap, url_expires_at};
 
 	#[test]
 	fn typing_gaps_grow_with_length_and_stop_at_four_seconds() {
 		assert_eq!(typing_gap("hi"), TimeDelta::milliseconds(870));
 		assert_eq!(typing_gap(&"x".repeat(500)), TimeDelta::seconds(4));
+	}
+
+	#[test]
+	fn skips_downloads_past_the_daily_cap() {
+		const MIB: u64 = 1024 * 1024;
+		let daily = 25 * MIB;
+		let mut used = 10 * MIB;
+		assert!(fits_daily(&mut used, "latest.log", 10 * MIB, daily));
+		assert_eq!(used, 20 * MIB);
+		assert!(!fits_daily(&mut used, "big.png", 6 * MIB, daily));
+		assert_eq!(used, 20 * MIB, "a skipped file doesn't count");
+		assert!(fits_daily(&mut used, "small.png", 5 * MIB, daily));
+		assert!(fits_daily(&mut used, "clip.mp4", 25 * MIB, daily));
+		assert!(!fits_daily(&mut used, "other.webm", MIB, daily));
+
+		let mut fresh = 0;
+		assert!(fits_daily(&mut fresh, "clip.mov", 50 * MIB, daily));
+		assert!(!fits_daily(&mut fresh, "tiny.txt", 1, daily));
 	}
 
 	#[test]

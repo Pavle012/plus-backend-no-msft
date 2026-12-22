@@ -75,8 +75,9 @@ pub(crate) fn alt_unsolved(limit: u32) -> String {
 }
 pub(crate) const ALT_PRESS: &str =
 	"Link your Minecraft account to open a ticket, then press Open a ticket again.";
-pub(crate) const ACCEPTED_TYPES: &str = "Save logs as .log, .txt or .json and pictures \
-                                         as .png, .jpg, .webp or .gif, then send them \
+pub(crate) const ACCEPTED_TYPES: &str = "Save logs as .log, .txt or .json, pictures as \
+                                         .png, .jpg, .webp or .gif and videos as .mp4, \
+                                         .mov or .webm (up to 50 MB), then send them \
                                          again.";
 pub(crate) const LINK_BUTTON: &str = "Link Minecraft account";
 pub(crate) const LINK_BUTTON_PROMPT: &str =

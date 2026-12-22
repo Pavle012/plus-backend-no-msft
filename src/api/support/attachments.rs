@@ -54,7 +54,7 @@ use crate::api::{
 		player::{SupportClient, SupportPlayer, own_ticket},
 		queue::{self, Entry},
 		redaction,
-		settings::SupportSettings,
+		settings::{SupportLimitSettings, SupportSettings},
 		staff::attachments::{image_type, stored_bytes},
 		sweepers
 	}
@@ -63,7 +63,11 @@ use crate::api::{
 const UPLOAD_TTL: Duration = Duration::from_secs(60 * 60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_FILE_NAME: usize = 200;
-const ACCEPTED: &[&str] = &["log", "txt", "json", "png", "jpg", "webp", "gif"];
+const ACCEPTED: &[&str] = &[
+	"log", "txt", "json", "png", "jpg", "webp", "gif", "mp4", "mov", "webm"
+];
+const VIDEOS: &[&str] = &["mp4", "mov", "webm"];
+pub(super) const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 pub(super) const STAFF_UPLOADS: &str = "support/staff-uploads/";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -181,6 +185,31 @@ pub(super) fn accepted_name(file_name: &str) -> bool {
 	extension(file_name).is_some_and(|extension| ACCEPTED.contains(&extension.as_str()))
 }
 
+fn is_video(file_name: &str) -> bool {
+	extension(file_name).is_some_and(|extension| VIDEOS.contains(&extension.as_str()))
+}
+
+pub(super) fn max_file_bytes(file_name: &str, limits: &SupportLimitSettings) -> u64 {
+	if is_video(file_name) {
+		MAX_VIDEO_BYTES
+	} else {
+		limits.max_stored_file_bytes
+	}
+}
+
+pub(super) fn reference_cap(file_name: &str, limits: &SupportLimitSettings) -> u64 {
+	limits.max_reference_bytes.max(max_file_bytes(file_name, limits))
+}
+
+/// One video may fill a ticket's day on its own, even past the daily cap for other files.
+pub(super) fn daily_cap(file_name: &str, daily: u64) -> u64 {
+	if is_video(file_name) {
+		daily.max(MAX_VIDEO_BYTES)
+	} else {
+		daily
+	}
+}
+
 pub(super) fn clean_name(file_name: &str) -> String {
 	let name = file_name
 		.rsplit(['/', '\\'])
@@ -215,7 +244,7 @@ async fn create_upload(
 	if body.size_bytes <= 0 {
 		return Err(SupportError::invalid("size_bytes must be positive"));
 	}
-	if body.size_bytes as u64 > limits.max_stored_file_bytes {
+	if body.size_bytes as u64 > max_file_bytes(&file_name, limits) {
 		return Err(SupportError::unprocessable(
 			"too_big",
 			copy::too_big_in_game(&file_name, player.client == SupportClient::Launcher)
@@ -280,6 +309,9 @@ fn sniffed_type_for_name(file_name: &str) -> &'static str {
 		Some("jpg") => "image/jpeg",
 		Some("webp") => "image/webp",
 		Some("gif") => "image/gif",
+		Some("mp4") => "video/mp4",
+		Some("mov") => "video/quicktime",
+		Some("webm") => "video/webm",
 		Some("json") => "application/json",
 		_ => "text/plain"
 	}
@@ -288,7 +320,22 @@ fn sniffed_type_for_name(file_name: &str) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sniffed {
 	Text,
-	Image(&'static str)
+	Image(&'static str),
+	Video(&'static str)
+}
+
+pub(in crate::api::support) fn video_type(
+	bytes: &[u8],
+	extension: &str
+) -> Option<&'static str> {
+	let atom = bytes.get(4..8)?;
+	match extension {
+		"mp4" if atom == b"ftyp" => Some("video/mp4"),
+		"mov" if matches!(atom, b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free") =>
+			Some("video/quicktime"),
+		"webm" if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) => Some("video/webm"),
+		_ => None
+	}
 }
 
 pub(super) fn sniff(bytes: &[u8], file_name: &str) -> Option<Sniffed> {
@@ -304,6 +351,9 @@ pub(super) fn sniff(bytes: &[u8], file_name: &str) -> Option<Sniffed> {
 	} else {
 		None
 	};
+	if let Some(content_type) = video_type(bytes, &extension) {
+		return Some(Sniffed::Video(content_type));
+	}
 	match (extension.as_str(), image) {
 		("png" | "jpg" | "gif" | "webp", Some((found, content_type)))
 			if found == extension =>
@@ -318,7 +368,7 @@ pub(super) fn sniff(bytes: &[u8], file_name: &str) -> Option<Sniffed> {
 pub(super) fn kind_for(file_name: &str, sniffed: Sniffed) -> SupportAttachmentKind {
 	let lower = file_name.to_ascii_lowercase();
 	match sniffed {
-		Sniffed::Image(_) => SupportAttachmentKind::Screenshot,
+		Sniffed::Image(_) | Sniffed::Video(_) => SupportAttachmentKind::Screenshot,
 		Sniffed::Text if lower.contains("crash") || lower.starts_with("hs_err") =>
 			SupportAttachmentKind::CrashReport,
 		Sniffed::Text if lower.ends_with(".log") => SupportAttachmentKind::Log,
@@ -332,6 +382,31 @@ pub(super) struct Prepared {
 	pub(super) redacted: bool
 }
 
+impl Prepared {
+	/// Media always counts as a screenshot, whatever kind the client claimed, so it never
+	/// reaches the log pipeline.
+	pub(super) fn kind(&self, claimed: SupportAttachmentKind) -> SupportAttachmentKind {
+		if is_media_type(&self.content_type) {
+			SupportAttachmentKind::Screenshot
+		} else {
+			claimed
+		}
+	}
+}
+
+pub(in crate::api::support) fn is_media_type(content_type: &str) -> bool {
+	matches!(
+		content_type,
+		"image/png"
+			| "image/jpeg"
+			| "image/webp"
+			| "image/gif"
+			| "video/mp4"
+			| "video/quicktime"
+			| "video/webm"
+	)
+}
+
 pub(super) async fn prepare(
 	bytes: Vec<u8>,
 	file_name: &str
@@ -340,7 +415,7 @@ pub(super) async fn prepare(
 		return Ok(None);
 	};
 	Ok(match sniffed {
-		Sniffed::Image(content_type) => Some(Prepared {
+		Sniffed::Image(content_type) | Sniffed::Video(content_type) => Some(Prepared {
 			bytes,
 			content_type: content_type.to_owned(),
 			redacted: false
@@ -477,7 +552,7 @@ pub(super) async fn over_daily_held(
 	}
 	let mut over = Vec::new();
 	for row in held {
-		if used + size(&row) > limit {
+		if used + size(&row) > daily_cap(&row.file_name, limit) {
 			over.push(row);
 		} else {
 			used += size(&row);
@@ -595,7 +670,9 @@ async fn take_upload(
 		}
 	};
 	let Some(bytes) =
-		bytes.filter(|bytes| bytes.len() as u64 <= settings.limits.max_stored_file_bytes)
+		bytes.filter(|bytes| {
+			bytes.len() as u64 <= max_file_bytes(&upload.file_name, &settings.limits)
+		})
 	else {
 		return Ok(Taken::Missing(Some(upload)));
 	};
@@ -653,8 +730,8 @@ async fn stash_into(
 					s3_key,
 					file_name: upload.file_name,
 					size_bytes: prepared.bytes.len() as i64,
+					kind: prepared.kind(upload.kind),
 					content_type: prepared.content_type,
-					kind: upload.kind,
 					redacted: prepared.redacted,
 					redaction_version: upload.redaction_version,
 					discord_channel_id: None,
@@ -689,12 +766,13 @@ pub(super) async fn attach_stored(
 	let mut used_today = used_today(db, message).await?;
 	for file in files {
 		let size = file.size_bytes.max(0) as u64;
-		if used_today + size > settings.limits.daily_ticket_bytes {
+		let daily = daily_cap(&file.file_name, settings.limits.daily_ticket_bytes);
+		if used_today + size > daily {
 			let retry_at = daily_frees_at(
 				db,
 				message.ticket_id,
 				size,
-				settings.limits.daily_ticket_bytes,
+				daily,
 				None
 			)
 			.await?;
@@ -791,12 +869,13 @@ async fn claim_into(
 			};
 		claimed.cleanup.push(upload.s3_key);
 		let size = prepared.bytes.len() as u64;
-		if used_today + size > settings.limits.daily_ticket_bytes {
+		let daily = daily_cap(&upload.file_name, settings.limits.daily_ticket_bytes);
+		if used_today + size > daily {
 			let retry_at = daily_frees_at(
 				db,
 				message.ticket_id,
 				size,
-				settings.limits.daily_ticket_bytes,
+				daily,
 				None
 			)
 			.await?;
@@ -813,7 +892,7 @@ async fn claim_into(
 		let row = SupportAttachments::insert(support_attachments::ActiveModel {
 			id: Set(attachment_id),
 			message_id: Set(message.id),
-			kind: Set(upload.kind),
+			kind: Set(prepared.kind(upload.kind)),
 			storage: Set(SupportAttachmentStorage::Stored),
 			s3_key: Set(Some(key)),
 			file_name: Set(upload.file_name),
@@ -838,7 +917,7 @@ pub(super) fn claim_notes(claimed: &Claimed, settings: &SupportSettings) -> Vec<
 	}
 	for (file, retry_at) in &claimed.over_daily {
 		notes.push(copy::daily_bytes(
-			settings.limits.daily_ticket_bytes,
+			daily_cap(file, settings.limits.daily_ticket_bytes),
 			file,
 			&copy::plain_time(*retry_at)
 		));
@@ -885,7 +964,20 @@ async fn sweep_uploads(state: &ApiState) -> SupportResult<()> {
 
 #[cfg(test)]
 mod tests {
-	use super::{Sniffed, accepted_name, clean_name, sniff};
+	use entities::sea_orm_active_enums::SupportAttachmentKind;
+
+	use super::{
+		MAX_VIDEO_BYTES,
+		Sniffed,
+		accepted_name,
+		clean_name,
+		daily_cap,
+		kind_for,
+		max_file_bytes,
+		reference_cap,
+		sniff
+	};
+	use crate::api::support::settings::SupportLimitSettings;
 
 	#[test]
 	fn names_are_checked_by_extension() {
@@ -918,5 +1010,50 @@ mod tests {
 			sniff(b"RIFF1234WEBPVP8 ", "a.webp"),
 			Some(Sniffed::Image("image/webp"))
 		);
+	}
+
+	#[test]
+	fn short_videos_are_accepted_as_media() {
+		let mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0";
+		let webm = b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81";
+		assert!(accepted_name("clip.MP4"));
+		assert!(accepted_name("clip.mov"));
+		assert!(accepted_name("clip.webm"));
+		assert!(!accepted_name("clip.avi"));
+		assert!(!accepted_name("clip.mkv"));
+		assert_eq!(sniff(mp4, "clip.mp4"), Some(Sniffed::Video("video/mp4")));
+		assert_eq!(
+			sniff(b"\0\0\0\x14ftypqt  ", "clip.mov"),
+			Some(Sniffed::Video("video/quicktime"))
+		);
+		assert_eq!(sniff(webm, "clip.webm"), Some(Sniffed::Video("video/webm")));
+		assert_eq!(sniff(webm, "clip.mp4"), None);
+		assert_eq!(sniff(mp4, "latest.log"), None);
+		assert_eq!(sniff(b"[12:00:00] hello", "clip.mp4"), None);
+		assert_eq!(
+			kind_for("clip.mp4", Sniffed::Video("video/mp4")),
+			SupportAttachmentKind::Screenshot
+		);
+	}
+
+	#[test]
+	fn videos_get_a_50_mb_cap_and_other_files_keep_theirs() {
+		let limits = SupportLimitSettings::default();
+		for name in ["clip.mp4", "clip.mov", "clip.webm"] {
+			assert_eq!(max_file_bytes(name, &limits), 50 * 1024 * 1024);
+			assert!(reference_cap(name, &limits) >= MAX_VIDEO_BYTES);
+			assert_eq!(
+				daily_cap(name, limits.daily_ticket_bytes),
+				MAX_VIDEO_BYTES
+			);
+		}
+		for name in ["latest.log", "shot.png", "clip.avi"] {
+			assert_eq!(max_file_bytes(name, &limits), limits.max_stored_file_bytes);
+			assert_eq!(reference_cap(name, &limits), limits.max_reference_bytes);
+			assert_eq!(
+				daily_cap(name, limits.daily_ticket_bytes),
+				limits.daily_ticket_bytes
+			);
+		}
 	}
 }

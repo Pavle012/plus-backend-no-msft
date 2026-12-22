@@ -543,16 +543,17 @@ async fn drop_over_daily(
 	};
 	let mut notes = Vec::new();
 	for row in &over_daily {
+		let daily = attachments::daily_cap(&row.file_name, release.daily_bytes);
 		let retry_at = attachments::daily_frees_at(
 			db,
 			ticket_id,
 			row.size_bytes.max(0) as u64,
-			release.daily_bytes,
+			daily,
 			None
 		)
 		.await?;
 		notes.push(copy::daily_bytes(
-			release.daily_bytes,
+			daily,
 			&row.file_name,
 			&copy::discord_time(retry_at)
 		));

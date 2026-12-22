@@ -25,6 +25,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		attachments,
 		contacts,
 		deliveries,
 		discord::{self, FetchError},
@@ -122,7 +123,11 @@ pub(super) async fn content(
 			bytes
 		}
 	};
-	let (bytes, content_type) = match image_type(&bytes) {
+	let media = image_type(&bytes).or_else(|| {
+		attachments::extension(&attachment.file_name)
+			.and_then(|extension| attachments::video_type(&bytes, &extension))
+	});
+	let (bytes, content_type) = match media {
 		Some(content_type) => (bytes, content_type),
 		None => (
 			redaction::redact_file(String::from_utf8_lossy(&bytes).into_owned())

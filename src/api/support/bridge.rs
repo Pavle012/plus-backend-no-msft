@@ -486,10 +486,22 @@ async fn inbound(
 		return Ok(Json(InboundResult::default()));
 	}
 
+	// Read before any transaction so downloads never hold a connection. A resolved ticket may
+	// hold the message for a choice, which counts its own usage, so it starts from nothing.
+	let ticket = match switcher::wants_new(&contact) {
+		true => None,
+		false => switcher::current(&state.database, &contact).await?
+	};
+	let used_today = match ticket {
+		Some(ticket) if ticket.status != SupportTicketStatus::Resolved =>
+			attachments::stored_today(&state.database, ticket.id).await?,
+		_ => 0
+	};
 	let intake = discord::fetch_files(
 		state.support_runtime.discord_fetch(),
 		settings,
-		&body.attachments
+		&body.attachments,
+		used_today
 	)
 	.await;
 	let source = DiscordSource {
