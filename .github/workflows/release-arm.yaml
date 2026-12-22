@@ -1,0 +1,61 @@
+name: Build & Release ARM64 (Raspberry Pi)
+
+on:
+    workflow_dispatch:
+    push:
+        branches:
+            - main
+
+permissions:
+    contents: write
+
+jobs:
+    build-arm64:
+        runs-on: ubuntu-22.04-arm
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Install build dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+
+            - name: Install Rust toolchain
+              uses: dtolnay/rust-toolchain@1.97
+              with:
+                  targets: aarch64-unknown-linux-gnu
+
+            - name: Cache cargo dependencies
+              uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: arm64-release
+
+            - name: Build release binary
+              run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+
+            - name: Package binary
+              run: |
+                  mkdir -p dist
+                  cp target/aarch64-unknown-linux-gnu/release/plus-backend dist/plus-backend
+                  chmod +x dist/plus-backend
+                  tar -C dist -czf plus-backend-aarch64-unknown-linux-gnu.tar.gz plus-backend
+                  sha256sum plus-backend-aarch64-unknown-linux-gnu.tar.gz > plus-backend-aarch64-unknown-linux-gnu.tar.gz.sha256
+
+            - name: Create GitHub Release
+              uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: arm-${{ github.sha }}
+                  name: "plus-backend ARM64 (${{ github.sha }})"
+                  generate_release_notes: false
+                  body: |
+                      Native `aarch64-unknown-linux-gnu` release build from commit `${{ github.sha }}`.
+
+                      Download & extract on Raspberry Pi:
+                      ```bash
+                      tar -xzf plus-backend-aarch64-unknown-linux-gnu.tar.gz
+                      chmod +x plus-backend
+                      ```
+                  files: |
+                      plus-backend-aarch64-unknown-linux-gnu.tar.gz
+                      plus-backend-aarch64-unknown-linux-gnu.tar.gz.sha256
