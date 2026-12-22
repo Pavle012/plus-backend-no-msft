@@ -421,6 +421,8 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) downgrade_min_sample: u32,
 	pub(crate) persona_test: bool,
 	pub(crate) persona_arm: Option<PersonaArm>,
+	/// Personas whose replies go out on Discord one message per line.
+	pub(crate) split_personas: Vec<String>,
 	pub(crate) legal_check_confirmed: bool,
 	pub(crate) link_allowlist: Vec<String>,
 	pub(crate) shared_hosts: Vec<String>,
@@ -587,6 +589,7 @@ impl Default for SupportAgentSettings {
 			downgrade_min_sample: 20,
 			persona_test: true,
 			persona_arm: None,
+			split_personas: strings(&["Support A", "Support B", "Support C"]),
 			legal_check_confirmed: false,
 			link_allowlist: strings(&[
 				"polyfrost.org",
@@ -809,6 +812,7 @@ impl SupportAgentSettings {
 			&self.data_loss_keywords,
 			&self.money_patterns,
 			&self.secret_patterns,
+			&self.split_personas,
 			&screening.jailbreak_list
 		];
 		let rules = [

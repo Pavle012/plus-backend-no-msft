@@ -57,6 +57,7 @@ use crate::{
 			guardrails,
 			held::{self, LINK_APPROVAL},
 			history::{self, ReasonQuery},
+			persona,
 			player::{announce_messages, announce_ticket},
 			read_log::{self, Reach},
 			staff::{
@@ -199,6 +200,8 @@ async fn release(
 	active.delivery = Set(SupportMessageDelivery::Sent);
 	active.created_at = Set(Utc::now().fixed_offset());
 	let message = active.update(db).await?;
+	let split_lines =
+		persona::splits_lines(&settings.support_agent, persona::name(&ticket));
 	let sent = deliver_held(db, cipher, ticket, message.clone(), Reply {
 		author_kind: SupportAuthorKind::Agent,
 		author_user_id: None,
@@ -209,7 +212,8 @@ async fn release(
 		agent_run_id: message.agent_run_id,
 		keep_status: false,
 		offers_fix: message.offers_fix,
-		files_ask: None
+		files_ask: None,
+		split_lines
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();

@@ -34,11 +34,13 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
+	ActiveEnum,
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
 	DatabaseTransaction,
 	DbBackend,
+	DbErr,
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
@@ -797,7 +799,7 @@ async fn sent(
 				}
 			}
 			if let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id) {
-				let pieces_left = SupportDeliveries::find()
+				let next_piece = SupportDeliveries::find()
 					.filter(support_deliveries::Column::MessageId.eq(message_id))
 					.filter(
 						support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver)
@@ -806,8 +808,14 @@ async fn sent(
 						support_deliveries::Column::Status
 							.eq(SupportDeliveryStatus::Pending)
 					)
-					.count(&txn)
+					.order_by_asc(support_deliveries::Column::CreatedAt)
+					.order_by_asc(support_deliveries::Column::Id)
+					.one(&txn)
 					.await?;
+				let complete = next_piece.is_none();
+				if let Some(next) = next_piece {
+					discord::pace_line(&txn, cipher, next).await?;
+				}
 				let latest_reply = SupportMessages::find()
 					.filter(support_messages::Column::TicketId.eq(ticket_id))
 					.filter(support_messages::Column::Internal.eq(false))
@@ -820,9 +828,7 @@ async fn sent(
 					.order_by_desc(support_messages::Column::Id)
 					.one(&txn)
 					.await?;
-				if pieces_left == 0
-					&& latest_reply.is_some_and(|reply| reply.id == message_id)
-				{
+				if complete && latest_reply.is_some_and(|reply| reply.id == message_id) {
 					SupportTickets::update_many()
 						.col_expr(support_tickets::Column::PendingSince, Expr::value(now))
 						.filter(support_tickets::Column::Id.eq(ticket_id))
@@ -940,6 +946,9 @@ async fn fail(
 			if let Some(discord_user_id) = discord_user_id.as_deref() {
 				panel::clear_greeting_of(&txn, discord_user_id, row.id).await?;
 			}
+			if let Some(message_id) = row.message_id {
+				fail_pending_pieces(&txn, message_id, error).await?;
+			}
 			if let Some(ticket) = match ticket_id {
 				Some(id) => SupportTickets::find_by_id(id).one(&txn).await?,
 				None => None
@@ -1023,6 +1032,31 @@ async fn fail(
 			feed::delivery_failed(state, &ticket).await;
 		}
 	}
+	Ok(())
+}
+
+/// A message is missed as a whole: the pieces after a failed one don't go out,
+/// the ticket gets one failure event and the resend covers every piece.
+pub(super) async fn fail_pending_pieces(
+	db: &impl ConnectionTrait,
+	message_id: i64,
+	error: &str
+) -> Result<(), DbErr> {
+	SupportDeliveries::update_many()
+		.col_expr(
+			support_deliveries::Column::Status,
+			SupportDeliveryStatus::Failed.as_enum()
+		)
+		.col_expr(
+			support_deliveries::Column::AckedAt,
+			Expr::value(Utc::now().fixed_offset())
+		)
+		.col_expr(support_deliveries::Column::LastError, Expr::value(error))
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending))
+		.exec(db)
+		.await?;
 	Ok(())
 }
 

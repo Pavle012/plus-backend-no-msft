@@ -62,6 +62,7 @@ use crate::{
 			kb::{article_for_link, cutoff, is_fresh},
 			macros::{MacroActions, fill_player},
 			messages::{self, NewMessage},
+			persona,
 			player::announce_messages,
 			requests as ticket_requests,
 			settings::SupportAgentSettings,
@@ -130,7 +131,10 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 held reply or a draft carries the resolve and applies it only once it goes \
 			 out (`macro_resolve: waiting`); it's dropped with the reply. The resolve \
 			 passes the same checks as `updateSupportAgentTicket`, and the reply fails \
-			 with it."
+			 with it. On Discord a reply of two to six lines goes out as one message \
+			 per line, spaced like typing: blank lines are dropped, a code block stays \
+			 whole and the buttons go on the last. A player with several open tickets \
+			 gets one message. It's still one reply, and one message in game."
 		)
 		.tag("support-agent")
 }
@@ -506,6 +510,7 @@ pub(super) async fn reply(
 				&asked_files
 			)
 			.await?;
+			let split_lines = persona::splits_lines(agent, persona::name(&ticket));
 			let mut sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
@@ -516,7 +521,8 @@ pub(super) async fn reply(
 				agent_run_id: Some(caller.run_id),
 				keep_status: false,
 				offers_fix: body.offers_fix,
-				files_ask
+				files_ask,
+				split_lines
 			})
 			.await?;
 			let lines = match resolve.clone() {

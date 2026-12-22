@@ -26,6 +26,7 @@ use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
+	Condition,
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
@@ -45,7 +46,7 @@ use crate::{
 	api::support::{
 		SupportResult,
 		attachments::{self, Sniffed},
-		cards::{CARD, Card},
+		cards::{self, CARD, Card},
 		copy,
 		deliveries::{self, Outgoing, SECONDARY, SUCCESS},
 		encrypted::open_delivery_components,
@@ -227,6 +228,10 @@ pub(super) async fn say(
 	{
 		number_if_needed(db, &mut card, &ticket).await?;
 	}
+	// The ticket number and the switcher must be there before the player answers.
+	if card.number.is_some() {
+		card.lines = false;
+	}
 	card.plain = true;
 	let last = card.parts(say.content) - 1;
 	for part in 0..last {
@@ -257,6 +262,34 @@ pub(super) async fn say(
 		extra
 	})
 	.await
+}
+
+fn typing_gap(text: &str) -> TimeDelta {
+	let chars = i64::try_from(text.chars().count()).unwrap_or(i64::MAX);
+	TimeDelta::milliseconds(800 + 35 * chars.min(1_000)).min(TimeDelta::seconds(4))
+}
+
+/// Holds the next line of a reply back for as long as typing it would take.
+pub(super) async fn pace_line(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	next: support_deliveries::Model
+) -> Result<(), DbErr> {
+	let card = Card::from_value(next.payload.get(CARD));
+	if !card.lines {
+		return Ok(());
+	}
+	let text = next
+		.payload
+		.get("content")
+		.and_then(Value::as_str)
+		.and_then(|sealed| cipher.decrypt(sealed).ok())
+		.unwrap_or_default();
+	let due = Utc::now() + typing_gap(&cards::plain(&card, &text));
+	let mut active: support_deliveries::ActiveModel = next.into();
+	active.next_attempt_at = Set(due.fixed_offset());
+	active.update(db).await?;
+	Ok(())
 }
 
 #[cfg(test)]
@@ -297,6 +330,7 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 }
 
 pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
+pub(super) const RESEND: &str = "resend";
 
 /// The Discord message a delivery became. Deliveries acked before it was kept
 /// on them only have it on the support message.
@@ -328,16 +362,15 @@ pub(super) async fn drop_older_solved_buttons(
 	for row in older {
 		let mut payload = row.payload.clone();
 		payload[SOLVED_BUTTONS] = json!(false);
-		if row.status == SupportDeliveryStatus::Pending {
+		if row.status != SupportDeliveryStatus::Sent {
 			payload["components"] = json!([]);
-		} else if row.status == SupportDeliveryStatus::Sent
-			&& let Some(message) = match row.message_id {
-				Some(id) => SupportMessages::find_by_id(id)
-					.filter(support_messages::Column::DeletedAt.is_null())
-					.one(db)
-					.await?,
-				None => None
-			} && let Some(discord_message_id) = sent_as(&row, &message)
+		} else if let Some(message) = match row.message_id {
+			Some(id) => SupportMessages::find_by_id(id)
+				.filter(support_messages::Column::DeletedAt.is_null())
+				.one(db)
+				.await?,
+			None => None
+		} && let Some(discord_message_id) = sent_as(&row, &message)
 		{
 			let latest = SupportDeliveries::find()
 				.filter(support_deliveries::Column::MessageId.eq(message.id))
@@ -607,6 +640,11 @@ pub(super) async fn resend_missed(
 					.gt((now - TimeDelta::days(1)).fixed_offset())
 			)
 			.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Sent))
+			.filter(
+				Condition::any()
+					.add(support_deliveries::Column::LastError.is_null())
+					.add(support_deliveries::Column::LastError.ne(MESSAGE_DELETED))
+			)
 			.filter(Expr::cust("payload ->> 'resend' = 'true'"))
 			.one(db)
 			.await?;
@@ -655,13 +693,17 @@ pub(super) async fn resend_missed(
 			} else {
 				json!([])
 			};
+			let mut extra = json!({ RESEND: true });
+			if let Some(solved) = row.payload.get(SOLVED_BUTTONS) {
+				extra[SOLVED_BUTTONS] = solved.clone();
+			}
 			say(db, cipher, discord_user_id, Say {
 				ticket_id: Some(ticket.id),
 				message_id: row.message_id,
 				content: &text,
 				components,
 				card,
-				extra: json!({ "resend": true })
+				extra
 			})
 			.await?;
 			let mut active: support_deliveries::ActiveModel = row.into();
@@ -1054,7 +1096,15 @@ async fn store_into(
 
 #[cfg(test)]
 mod tests {
-	use super::{cdn_url, url_expires_at};
+	use chrono::TimeDelta;
+
+	use super::{cdn_url, typing_gap, url_expires_at};
+
+	#[test]
+	fn typing_gaps_grow_with_length_and_stop_at_four_seconds() {
+		assert_eq!(typing_gap("hi"), TimeDelta::milliseconds(870));
+		assert_eq!(typing_gap(&"x".repeat(500)), TimeDelta::seconds(4));
+	}
 
 	#[test]
 	fn only_discord_cdn_links_are_fetched() {

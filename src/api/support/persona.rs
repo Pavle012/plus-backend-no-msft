@@ -80,6 +80,11 @@ pub(in crate::api) fn arm_of(persona: &str) -> Option<Arm> {
 	}
 }
 
+/// Whether this persona's agent replies go out on Discord one message per line.
+pub(in crate::api) fn splits_lines(agent: &SupportAgentSettings, persona: &str) -> bool {
+	agent.split_personas.iter().any(|name| name == persona)
+}
+
 pub(in crate::api) fn name(ticket: &support_tickets::Model) -> &str {
 	ticket.persona.as_deref().unwrap_or(copy::DEFAULT_PERSONA)
 }
@@ -88,7 +93,7 @@ pub(in crate::api) fn name(ticket: &support_tickets::Model) -> &str {
 mod tests {
 	use uuid::Uuid;
 
-	use super::{Arm, arm, arm_of, chosen, pick};
+	use super::{Arm, arm, arm_of, chosen, pick, splits_lines};
 	use crate::api::support::settings::{PersonaArm, SupportAgentSettings};
 
 	#[test]
@@ -122,5 +127,17 @@ mod tests {
 		for id in (0..50u128).map(Uuid::from_u128) {
 			assert_eq!(arm_of(chosen(&agent, id, id)), Some(Arm::S));
 		}
+	}
+
+	#[test]
+	fn only_listed_personas_split_their_replies() {
+		let mut agent = SupportAgentSettings::default();
+		for persona in ["Support A", "Support B", "Support C"] {
+			assert!(splits_lines(&agent, persona));
+		}
+		assert!(!splits_lines(&agent, "Frost"));
+		assert!(!splits_lines(&agent, "support a"));
+		agent.split_personas.clear();
+		assert!(!splits_lines(&agent, "Support A"));
 	}
 }

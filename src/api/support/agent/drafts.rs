@@ -70,6 +70,7 @@ use crate::{
 			held,
 			incidents::Joined,
 			issue_sync,
+			persona,
 			player::{announce_messages, announce_ticket},
 			requests as ticket_requests,
 			settings::AgentMode,
@@ -285,6 +286,8 @@ pub(super) async fn deliver(
 					.await?;
 		}
 	}
+	let split_lines =
+		persona::splits_lines(&settings.support_agent, persona::name(&ticket));
 	let sent = deliver_held(db, cipher, ticket, message, Reply {
 		author_kind: SupportAuthorKind::Agent,
 		author_user_id: None,
@@ -295,7 +298,8 @@ pub(super) async fn deliver(
 		agent_run_id: draft.agent_run_id,
 		keep_status: false,
 		offers_fix: draft.offers_fix,
-		files_ask
+		files_ask,
+		split_lines
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();
